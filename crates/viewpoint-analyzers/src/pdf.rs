@@ -118,7 +118,13 @@ impl Analyzer for PdfAnalyzer {
                 .or_else(|| data[start..end].strip_suffix(b"\n"))
                 .unwrap_or(&data[start..end]);
 
-            if raw.len() >= 6
+            let dict_start = pos.saturating_sub(512);
+            let header_window = &data[dict_start..pos];
+            let has_flate = memmem::find(header_window, b"/FlateDecode").is_some()
+                || memmem::find(header_window, b"/Fl").is_some();
+
+            if has_flate
+                && raw.len() >= 6
                 && let Some(inflated) = bounded_zlib(raw, MAX_PDF_INFLATE)
                 && !inflated.is_empty()
             {

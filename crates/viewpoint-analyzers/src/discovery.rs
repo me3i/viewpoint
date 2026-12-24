@@ -199,6 +199,30 @@ fn find_carve_end(data: &[u8], off: usize, id: &str, max_len: usize) -> usize {
             }
             max_end
         }
+        "zip" => {
+            if let Some(pos) = memmem::find(slice, b"PK\x05\x06")
+                && pos + 22 <= slice.len()
+            {
+                let comment_len = u16::from_le_bytes([slice[pos + 20], slice[pos + 21]]) as usize;
+                let end = off + pos + 22 + comment_len;
+                return end.min(max_end);
+            }
+            max_end
+        }
+        "gif" => {
+            if let Some(pos) = slice.iter().rposition(|&b| b == 0x3B)
+                && pos > 12
+            {
+                return off + pos + 1;
+            }
+            max_end
+        }
+        "xz" => {
+            if let Some(pos) = memmem::find(&slice[12.min(slice.len())..], b"YZ") {
+                return off + 12.min(slice.len()) + pos + 2;
+            }
+            max_end
+        }
         _ => max_end,
     }
 }

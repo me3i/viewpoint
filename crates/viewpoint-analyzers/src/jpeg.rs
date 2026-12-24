@@ -225,18 +225,31 @@ impl Analyzer for JpegAnalyzer {
                     });
                     let mut scan = off + seg_len;
                     while scan + 1 < data.len() {
-                        if data[scan] == 0xFF && data[scan + 1] == 0xD9 {
-                            out.structure.push(StructureNode {
-                                name: "EOI".to_string(),
-                                offset: scan as u64,
-                                size: 2,
-                                detail: "End of Image (FF D9)".to_string(),
-                                status: Some("valid".to_string()),
-                                children: Vec::new(),
-                            });
-                            off = scan + 2;
-                            saw_eoi = true;
-                            break;
+                        if data[scan] == 0xFF {
+                            let next = data[scan + 1];
+                            if next == 0xFF {
+                                // Fill byte: stay on second 0xFF.
+                                scan += 1;
+                                continue;
+                            }
+                            if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                                // Byte-stuffed literal 0xFF or restart marker RST0..RST7.
+                                scan += 2;
+                                continue;
+                            }
+                            if next == 0xD9 {
+                                out.structure.push(StructureNode {
+                                    name: "EOI".to_string(),
+                                    offset: scan as u64,
+                                    size: 2,
+                                    detail: "End of Image (FF D9)".to_string(),
+                                    status: Some("valid".to_string()),
+                                    children: Vec::new(),
+                                });
+                                off = scan + 2;
+                                saw_eoi = true;
+                                break;
+                            }
                         }
                         scan += 1;
                     }
