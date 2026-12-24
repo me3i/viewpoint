@@ -1,0 +1,17 @@
+[package]
+name = "viewpoint-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+chrono.workspace = true
+crc32fast.workspace = true
+regex.workspace = true
+memchr.workspace = true
+
+[lints]
+workspace = true

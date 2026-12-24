@@ -1,0 +1,1093 @@
+use std::path::Path;
+
+use crate::model::{FormatCategory, FormatDetection, Identification};
+
+/// Universally identify an artifact using magic bytes, internal structure, text heuristics,
+/// extension mismatch checks, and polyglot detection.
+#[must_use]
+pub fn identify(data: &[u8], name: &str) -> Identification {
+    if data.is_empty() {
+        return Identification {
+            primary: FormatDetection {
+                id: "empty".to_string(),
+                label: "Empty file".to_string(),
+                mime: "application/x-empty".to_string(),
+                category: FormatCategory::Unknown,
+                confidence: 100,
+                evidence: "0 bytes".to_string(),
+            },
+            alternatives: Vec::new(),
+            extension_mismatch: None,
+            is_polyglot: false,
+        };
+    }
+
+    let mut detections = Vec::new();
+    detect_magic(data, &mut detections);
+    detect_text_and_code(data, name, &mut detections);
+
+    if detections.is_empty() {
+        let ext_lower = extension_lower(name);
+        if is_mostly_printable_utf8(data) {
+            detections.push(FormatDetection {
+                id: "text".to_string(),
+                label: "Plain text".to_string(),
+                mime: "text/plain".to_string(),
+                category: FormatCategory::Text,
+                confidence: 65,
+                evidence: format!("Valid UTF-8 printable text (ext: {ext_lower:?})"),
+            });
+        } else {
+            detections.push(FormatDetection {
+                id: "binary".to_string(),
+                label: "Generic binary data".to_string(),
+                mime: "application/octet-stream".to_string(),
+                category: FormatCategory::Binary,
+                confidence: 40,
+                evidence: "No known magic signature matched".to_string(),
+            });
+        }
+    }
+
+    // Sort highest confidence first, keeping deterministic ordering.
+    detections.sort_by(|a, b| b.confidence.cmp(&a.confidence).then(a.id.cmp(&b.id)));
+    detections.dedup_by(|a, b| a.id == b.id);
+
+    let primary = detections.remove(0);
+    let is_polyglot = detections.iter().any(|d| {
+        d.confidence >= 80
+            && d.category != primary.category
+            && !matches!(
+                (primary.id.as_str(), d.id.as_str()),
+                ("jar", "zip")
+                    | ("docx", "zip")
+                    | ("xlsx", "zip")
+                    | ("pptx", "zip")
+                    | ("epub", "zip")
+            )
+    });
+
+    let extension_mismatch = check_extension_mismatch(&primary, name);
+
+    Identification {
+        primary,
+        alternatives: detections,
+        extension_mismatch,
+        is_polyglot,
+    }
+}
+
+fn push(
+    out: &mut Vec<FormatDetection>,
+    id: &str,
+    label: &str,
+    mime: &str,
+    category: FormatCategory,
+    confidence: u8,
+    evidence: impl Into<String>,
+) {
+    out.push(FormatDetection {
+        id: id.to_string(),
+        label: label.to_string(),
+        mime: mime.to_string(),
+        category,
+        confidence,
+        evidence: evidence.into(),
+    });
+}
+
+fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
+    // Images
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        push(
+            out,
+            "png",
+            "PNG image",
+            "image/png",
+            FormatCategory::Image,
+            99,
+            "PNG signature 89 50 4E 47 0D 0A 1A 0A",
+        );
+    }
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        push(
+            out,
+            "jpeg",
+            "JPEG image",
+            "image/jpeg",
+            FormatCategory::Image,
+            98,
+            "JPEG SOI marker FF D8 FF",
+        );
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        push(
+            out,
+            "gif",
+            "GIF image",
+            "image/gif",
+            FormatCategory::Image,
+            98,
+            "GIF87a/GIF89a header",
+        );
+    }
+    if data.starts_with(b"BM") && data.len() >= 14 {
+        push(
+            out,
+            "bmp",
+            "BMP image",
+            "image/bmp",
+            FormatCategory::Image,
+            75,
+            "BM header",
+        );
+    }
+    if data.starts_with(b"II*\x00") || data.starts_with(b"MM\x00*") {
+        push(
+            out,
+            "tiff",
+            "TIFF image",
+            "image/tiff",
+            FormatCategory::Image,
+            90,
+            "TIFF byte-order header",
+        );
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        push(
+            out,
+            "webp",
+            "WebP image",
+            "image/webp",
+            FormatCategory::Image,
+            98,
+            "RIFF/WEBP container",
+        );
+    }
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        let brand = &data[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            push(
+                out,
+                "avif",
+                "AVIF image",
+                "image/avif",
+                FormatCategory::Image,
+                95,
+                "ISOBMFF ftyp avif",
+            );
+        } else if matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+        ) {
+            push(
+                out,
+                "heic",
+                "HEIC/HEIF image",
+                "image/heic",
+                FormatCategory::Image,
+                93,
+                "ISOBMFF ftyp heic/mif1",
+            );
+        } else if matches!(brand, b"M4A " | b"M4B ") {
+            push(
+                out,
+                "m4a",
+                "M4A audio",
+                "audio/mp4",
+                FormatCategory::Media,
+                94,
+                "ISOBMFF ftyp M4A",
+            );
+        } else if brand == b"qt  " {
+            push(
+                out,
+                "mov",
+                "QuickTime MOV video",
+                "video/quicktime",
+                FormatCategory::Media,
+                94,
+                "ISOBMFF ftyp qt",
+            );
+        } else {
+            push(
+                out,
+                "mp4",
+                "MP4 media container",
+                "video/mp4",
+                FormatCategory::Media,
+                88,
+                "ISOBMFF ftyp box",
+            );
+        }
+    }
+    if data.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        push(
+            out,
+            "ico",
+            "ICO icon",
+            "image/x-icon",
+            FormatCategory::Image,
+            70,
+            "ICO directory signature",
+        );
+    }
+    if data.starts_with(b"8BPS") {
+        push(
+            out,
+            "psd",
+            "Adobe Photoshop PSD",
+            "image/vnd.adobe.photoshop",
+            FormatCategory::Image,
+            96,
+            "8BPS header",
+        );
+    }
+
+    // Documents
+    if data.starts_with(b"%PDF-") {
+        push(
+            out,
+            "pdf",
+            "PDF document",
+            "application/pdf",
+            FormatCategory::Document,
+            99,
+            "%PDF- header",
+        );
+    }
+    if data.starts_with(b"{\\rtf") {
+        push(
+            out,
+            "rtf",
+            "Rich Text Format (RTF)",
+            "application/rtf",
+            FormatCategory::Document,
+            95,
+            "{\\rtf header",
+        );
+    }
+
+    // Archives
+    if data.starts_with(b"PK\x03\x04")
+        || data.starts_with(b"PK\x05\x06")
+        || data.starts_with(b"PK\x07\x08")
+    {
+        let window = &data[..data.len().min(65536)];
+        if memmem(window, b"META-INF/MANIFEST.MF") {
+            push(
+                out,
+                "jar",
+                "Java JAR archive",
+                "application/java-archive",
+                FormatCategory::Executable,
+                94,
+                "ZIP with META-INF/MANIFEST.MF",
+            );
+        } else if memmem(window, b"word/document.xml") {
+            push(
+                out,
+                "docx",
+                "Word DOCX document",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                FormatCategory::Document,
+                95,
+                "ZIP with word/document.xml",
+            );
+        } else if memmem(window, b"xl/workbook.xml") {
+            push(
+                out,
+                "xlsx",
+                "Excel XLSX spreadsheet",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                FormatCategory::Document,
+                95,
+                "ZIP with xl/workbook.xml",
+            );
+        } else if memmem(window, b"ppt/presentation.xml") {
+            push(
+                out,
+                "pptx",
+                "PowerPoint PPTX presentation",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                FormatCategory::Document,
+                95,
+                "ZIP with ppt/presentation.xml",
+            );
+        } else if memmem(window, b"mimetypeapplication/epub+zip") {
+            push(
+                out,
+                "epub",
+                "EPUB e-book",
+                "application/epub+zip",
+                FormatCategory::Document,
+                96,
+                "ZIP with EPUB mimetype",
+            );
+        } else if memmem(window, b"mimetypeapplication/vnd.oasis.opendocument.text") {
+            push(
+                out,
+                "odt",
+                "OpenDocument Text (ODT)",
+                "application/vnd.oasis.opendocument.text",
+                FormatCategory::Document,
+                96,
+                "ZIP with ODT mimetype",
+            );
+        }
+        push(
+            out,
+            "zip",
+            "ZIP archive",
+            "application/zip",
+            FormatCategory::Archive,
+            92,
+            "PK local/central header",
+        );
+    }
+    if data.starts_with(&[0x1F, 0x8B, 0x08]) {
+        push(
+            out,
+            "gzip",
+            "GZIP compressed data",
+            "application/gzip",
+            FormatCategory::Archive,
+            97,
+            "GZIP magic 1F 8B 08",
+        );
+    }
+    if data.starts_with(b"BZh") && data.len() >= 4 && (b'1'..=b'9').contains(&data[3]) {
+        push(
+            out,
+            "bzip2",
+            "BZIP2 compressed data",
+            "application/x-bzip2",
+            FormatCategory::Archive,
+            96,
+            "BZh block header",
+        );
+    }
+    if data.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
+        push(
+            out,
+            "xz",
+            "XZ compressed data",
+            "application/x-xz",
+            FormatCategory::Archive,
+            98,
+            "XZ magic FD 37 7A 58 5A 00",
+        );
+    }
+    if data.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        push(
+            out,
+            "zstd",
+            "Zstandard compressed data",
+            "application/zstd",
+            FormatCategory::Archive,
+            98,
+            "Zstd frame magic",
+        );
+    }
+    if data.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        push(
+            out,
+            "7z",
+            "7-Zip archive",
+            "application/x-7z-compressed",
+            FormatCategory::Archive,
+            99,
+            "7z signature",
+        );
+    }
+    if data.starts_with(b"Rar!\x1a\x07") {
+        push(
+            out,
+            "rar",
+            "RAR archive",
+            "application/vnd.rar",
+            FormatCategory::Archive,
+            98,
+            "RAR signature",
+        );
+    }
+    if data.starts_with(b"MSCF") {
+        push(
+            out,
+            "cab",
+            "Microsoft Cabinet (CAB)",
+            "application/vnd.ms-cab-compressed",
+            FormatCategory::Archive,
+            95,
+            "MSCF signature",
+        );
+    }
+    if data.len() >= 265 && &data[257..262] == b"ustar" {
+        push(
+            out,
+            "tar",
+            "TAR archive",
+            "application/x-tar",
+            FormatCategory::Archive,
+            96,
+            "POSIX ustar magic at offset 257",
+        );
+    }
+
+    // Executables
+    if data.starts_with(b"\x7FELF") {
+        push(
+            out,
+            "elf",
+            "ELF executable/object",
+            "application/x-elf",
+            FormatCategory::Executable,
+            99,
+            "ELF magic 7F 45 4C 46",
+        );
+    }
+    if data.starts_with(b"MZ") && data.len() >= 64 {
+        let pe_off = u32::from_le_bytes([data[60], data[61], data[62], data[63]]) as usize;
+        if pe_off + 4 <= data.len() && &data[pe_off..pe_off + 4] == b"PE\x00\x00" {
+            push(
+                out,
+                "pe",
+                "PE/COFF Windows executable",
+                "application/vnd.microsoft.portable-executable",
+                FormatCategory::Executable,
+                99,
+                "MZ header with valid PE signature",
+            );
+        } else {
+            push(
+                out,
+                "dos_mz",
+                "DOS MZ executable",
+                "application/x-dosexec",
+                FormatCategory::Executable,
+                75,
+                "MZ header",
+            );
+        }
+    }
+    if data.len() >= 4 {
+        let magic = &data[0..4];
+        if matches!(
+            magic,
+            b"\xFE\xED\xFA\xCE"
+                | b"\xFE\xED\xFA\xCF"
+                | b"\xCE\xFA\xED\xFE"
+                | b"\xCF\xFA\xED\xFE"
+                | b"\xCA\xFE\xBA\xBE"
+        ) {
+            if magic == b"\xCA\xFE\xBA\xBE" && data.len() >= 8 {
+                let n = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                if n >= 40 {
+                    push(
+                        out,
+                        "java_class",
+                        "Java class bytecode",
+                        "application/java-vm",
+                        FormatCategory::Executable,
+                        92,
+                        "CAFEBABE with Java class version",
+                    );
+                } else {
+                    push(
+                        out,
+                        "macho",
+                        "Mach-O Fat binary",
+                        "application/x-mach-binary",
+                        FormatCategory::Executable,
+                        92,
+                        "CAFEBABE universal binary header",
+                    );
+                }
+            } else {
+                push(
+                    out,
+                    "macho",
+                    "Mach-O binary",
+                    "application/x-mach-binary",
+                    FormatCategory::Executable,
+                    96,
+                    "Mach-O magic",
+                );
+            }
+        }
+    }
+    if data.starts_with(b"\x00asm") && data.len() >= 8 {
+        push(
+            out,
+            "wasm",
+            "WebAssembly module",
+            "application/wasm",
+            FormatCategory::Executable,
+            98,
+            "\\0asm magic",
+        );
+    }
+
+    // Network captures
+    if data.len() >= 24 {
+        let m = &data[0..4];
+        if matches!(
+            m,
+            b"\xD4\xC3\xB2\xA1" | b"\xA1\xB2\xC3\xD4" | b"\x4D\x3C\xB2\xA1" | b"\xA1\xB2\x3C\x4D"
+        ) {
+            push(
+                out,
+                "pcap",
+                "PCAP packet capture",
+                "application/vnd.tcpdump.pcap",
+                FormatCategory::Network,
+                97,
+                "PCAP global header magic",
+            );
+        } else if m == b"\x0A\x0D\x0D\x0A" {
+            push(
+                out,
+                "pcapng",
+                "PCAPNG packet capture",
+                "application/x-pcapng",
+                FormatCategory::Network,
+                98,
+                "PCAPNG SHB magic",
+            );
+        }
+    }
+
+    // Media
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE" {
+        push(
+            out,
+            "wav",
+            "WAV audio",
+            "audio/wav",
+            FormatCategory::Media,
+            98,
+            "RIFF/WAVE header",
+        );
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"AVI " {
+        push(
+            out,
+            "avi",
+            "AVI video",
+            "video/x-msvideo",
+            FormatCategory::Media,
+            98,
+            "RIFF/AVI header",
+        );
+    }
+    if data.starts_with(b"fLaC") {
+        push(
+            out,
+            "flac",
+            "FLAC audio",
+            "audio/flac",
+            FormatCategory::Media,
+            98,
+            "fLaC magic",
+        );
+    }
+    if data.starts_with(b"OggS") {
+        push(
+            out,
+            "ogg",
+            "OGG media container",
+            "application/ogg",
+            FormatCategory::Media,
+            97,
+            "OggS page header",
+        );
+    }
+    if data.starts_with(b"ID3") || (data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0)
+    {
+        let conf = if data.starts_with(b"ID3") { 94 } else { 60 };
+        push(
+            out,
+            "mp3",
+            "MP3 audio",
+            "audio/mpeg",
+            FormatCategory::Media,
+            conf,
+            "ID3 tag or MPEG frame sync",
+        );
+    }
+    if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        let window = &data[..data.len().min(64)];
+        if memmem(window, b"webm") {
+            push(
+                out,
+                "webm",
+                "WebM video",
+                "video/webm",
+                FormatCategory::Media,
+                96,
+                "EBML header with webm doctype",
+            );
+        } else {
+            push(
+                out,
+                "mkv",
+                "Matroska MKV video",
+                "video/x-matroska",
+                FormatCategory::Media,
+                93,
+                "EBML header",
+            );
+        }
+    }
+
+    // Data / Databases
+    if data.starts_with(b"SQLite format 3\x00") {
+        push(
+            out,
+            "sqlite",
+            "SQLite 3 database",
+            "application/vnd.sqlite3",
+            FormatCategory::Data,
+            99,
+            "SQLite format 3 header",
+        );
+    }
+}
+
+fn detect_text_and_code(data: &[u8], name: &str, out: &mut Vec<FormatDetection>) {
+    let sample_len = data.len().min(8192);
+    let sample = &data[..sample_len];
+    if !is_mostly_printable_utf8(sample) {
+        return;
+    }
+    let text = String::from_utf8_lossy(sample);
+    let trimmed = text.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    let ext = extension_lower(name);
+
+    if lower.starts_with("<?xml") {
+        push(
+            out,
+            "xml",
+            "XML document",
+            "application/xml",
+            FormatCategory::Document,
+            90,
+            "<?xml declaration",
+        );
+    }
+    if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
+        push(
+            out,
+            "html",
+            "HTML document",
+            "text/html",
+            FormatCategory::Document,
+            92,
+            "HTML doctype/root tag",
+        );
+    }
+    if lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")) {
+        push(
+            out,
+            "svg",
+            "SVG vector image",
+            "image/svg+xml",
+            FormatCategory::Image,
+            93,
+            "<svg root element",
+        );
+    }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && (trimmed.contains(':') || trimmed.contains(','))
+        && ext == "json"
+    {
+        push(
+            out,
+            "json",
+            "JSON document",
+            "application/json",
+            FormatCategory::Document,
+            88,
+            "JSON syntax + .json extension",
+        );
+    } else if (trimmed.starts_with('{')
+        && trimmed.trim_end().ends_with('}')
+        && trimmed.contains("\":"))
+        || (trimmed.starts_with('[') && trimmed.trim_end().ends_with(']'))
+    {
+        push(
+            out,
+            "json",
+            "JSON document",
+            "application/json",
+            FormatCategory::Document,
+            72,
+            "JSON structural delimiters",
+        );
+    }
+
+    // Shebang detection
+    if let Some(first_line) = trimmed.lines().next()
+        && first_line.starts_with("#!")
+    {
+        let fl = first_line.to_ascii_lowercase();
+        if fl.contains("python") {
+            push(
+                out,
+                "python",
+                "Python script",
+                "text/x-python",
+                FormatCategory::Code,
+                94,
+                format!("shebang: {first_line}"),
+            );
+        } else if fl.contains("node") || fl.contains("deno") || fl.contains("bun") {
+            push(
+                out,
+                "javascript",
+                "JavaScript script",
+                "text/javascript",
+                FormatCategory::Code,
+                92,
+                format!("shebang: {first_line}"),
+            );
+        } else if fl.contains("sh") || fl.contains("bash") || fl.contains("zsh") {
+            push(
+                out,
+                "shell",
+                "Shell script",
+                "text/x-shellscript",
+                FormatCategory::Code,
+                94,
+                format!("shebang: {first_line}"),
+            );
+        } else if fl.contains("ruby") {
+            push(
+                out,
+                "ruby",
+                "Ruby script",
+                "text/x-ruby",
+                FormatCategory::Code,
+                92,
+                format!("shebang: {first_line}"),
+            );
+        } else if fl.contains("php") {
+            push(
+                out,
+                "php",
+                "PHP script",
+                "text/x-php",
+                FormatCategory::Code,
+                92,
+                format!("shebang: {first_line}"),
+            );
+        } else if fl.contains("lua") {
+            push(
+                out,
+                "lua",
+                "Lua script",
+                "text/x-lua",
+                FormatCategory::Code,
+                92,
+                format!("shebang: {first_line}"),
+            );
+        }
+    }
+
+    if lower.starts_with("<?php") {
+        push(
+            out,
+            "php",
+            "PHP script",
+            "text/x-php",
+            FormatCategory::Code,
+            90,
+            "<?php opening tag",
+        );
+    }
+
+    // Extension + content corroboration for code/markup
+    match ext.as_str() {
+        "rs" => push(
+            out,
+            "rust",
+            "Rust source",
+            "text/x-rust",
+            FormatCategory::Code,
+            78,
+            ".rs extension + UTF-8 text",
+        ),
+        "py" => push(
+            out,
+            "python",
+            "Python source",
+            "text/x-python",
+            FormatCategory::Code,
+            78,
+            ".py extension + UTF-8 text",
+        ),
+        "js" | "mjs" | "cjs" => push(
+            out,
+            "javascript",
+            "JavaScript source",
+            "text/javascript",
+            FormatCategory::Code,
+            76,
+            "JS extension + UTF-8 text",
+        ),
+        "ts" | "tsx" => push(
+            out,
+            "typescript",
+            "TypeScript source",
+            "text/typescript",
+            FormatCategory::Code,
+            76,
+            "TS extension + UTF-8 text",
+        ),
+        "c" | "h" => push(
+            out,
+            "c",
+            "C source",
+            "text/x-c",
+            FormatCategory::Code,
+            72,
+            "C extension + UTF-8 text",
+        ),
+        "cpp" | "cc" | "cxx" | "hpp" => push(
+            out,
+            "cpp",
+            "C++ source",
+            "text/x-c++",
+            FormatCategory::Code,
+            72,
+            "C++ extension + UTF-8 text",
+        ),
+        "go" => push(
+            out,
+            "go",
+            "Go source",
+            "text/x-go",
+            FormatCategory::Code,
+            76,
+            ".go extension + UTF-8 text",
+        ),
+        "java" => push(
+            out,
+            "java",
+            "Java source",
+            "text/x-java",
+            FormatCategory::Code,
+            76,
+            ".java extension + UTF-8 text",
+        ),
+        "sh" | "bash" => push(
+            out,
+            "shell",
+            "Shell script",
+            "text/x-shellscript",
+            FormatCategory::Code,
+            76,
+            "shell extension + UTF-8 text",
+        ),
+        "ps1" => push(
+            out,
+            "powershell",
+            "PowerShell script",
+            "text/x-powershell",
+            FormatCategory::Code,
+            78,
+            ".ps1 extension + UTF-8 text",
+        ),
+        "sql" => push(
+            out,
+            "sql",
+            "SQL script",
+            "application/sql",
+            FormatCategory::Code,
+            76,
+            ".sql extension + UTF-8 text",
+        ),
+        "yaml" | "yml" => push(
+            out,
+            "yaml",
+            "YAML document",
+            "application/yaml",
+            FormatCategory::Document,
+            74,
+            "YAML extension + UTF-8 text",
+        ),
+        "csv" => push(
+            out,
+            "csv",
+            "CSV table",
+            "text/csv",
+            FormatCategory::Document,
+            74,
+            ".csv extension + UTF-8 text",
+        ),
+        "md" | "markdown" => push(
+            out,
+            "markdown",
+            "Markdown document",
+            "text/markdown",
+            FormatCategory::Document,
+            75,
+            "Markdown extension + UTF-8 text",
+        ),
+        "lua" => push(
+            out,
+            "lua",
+            "Lua script",
+            "text/x-lua",
+            FormatCategory::Code,
+            76,
+            ".lua extension + UTF-8 text",
+        ),
+        "rb" => push(
+            out,
+            "ruby",
+            "Ruby source",
+            "text/x-ruby",
+            FormatCategory::Code,
+            76,
+            ".rb extension + UTF-8 text",
+        ),
+        _ => {}
+    }
+}
+
+fn check_extension_mismatch(primary: &FormatDetection, name: &str) -> Option<String> {
+    let ext = extension_lower(name);
+    if ext.is_empty() {
+        return None;
+    }
+    let matches_ext = match primary.id.as_str() {
+        "png" => ext == "png",
+        "jpeg" => matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif"),
+        "gif" => ext == "gif",
+        "bmp" => ext == "bmp",
+        "tiff" => matches!(ext.as_str(), "tif" | "tiff"),
+        "webp" => ext == "webp",
+        "pdf" => ext == "pdf",
+        "zip" => matches!(
+            ext.as_str(),
+            "zip" | "jar" | "docx" | "xlsx" | "pptx" | "epub" | "odt" | "apk" | "whl"
+        ),
+        "gzip" => matches!(ext.as_str(), "gz" | "gzip" | "tgz"),
+        "tar" => ext == "tar",
+        "bzip2" => matches!(ext.as_str(), "bz2" | "bzip2"),
+        "xz" => ext == "xz",
+        "zstd" => matches!(ext.as_str(), "zst" | "zstd"),
+        "7z" => ext == "7z",
+        "rar" => ext == "rar",
+        "elf" => matches!(ext.as_str(), "elf" | "so" | "o" | "bin" | "out"),
+        "pe" => matches!(ext.as_str(), "exe" | "dll" | "sys" | "scr" | "ocx"),
+        "sqlite" => matches!(ext.as_str(), "db" | "sqlite" | "sqlite3"),
+        "pcap" => matches!(ext.as_str(), "pcap" | "cap"),
+        "pcapng" => ext == "pcapng",
+        "wav" => ext == "wav",
+        "mp3" => ext == "mp3",
+        "flac" => ext == "flac",
+        "ogg" => matches!(ext.as_str(), "ogg" | "oga" | "ogv"),
+        "mp4" => matches!(ext.as_str(), "mp4" | "m4v" | "m4a"),
+        "html" => matches!(ext.as_str(), "html" | "htm"),
+        "xml" => ext == "xml",
+        "svg" => ext == "svg",
+        "json" => ext == "json",
+        _ => true,
+    };
+    if !matches_ext && primary.confidence >= 85 {
+        Some(format!(
+            "Extension '.{ext}' does not match detected format '{}' ({})",
+            primary.label, primary.id
+        ))
+    } else {
+        None
+    }
+}
+
+fn extension_lower(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Returns true if the sample is valid UTF-8 (or mostly ASCII printable) with very few control chars.
+#[must_use]
+pub fn is_mostly_printable_utf8(sample: &[u8]) -> bool {
+    if sample.is_empty() {
+        return false;
+    }
+    if sample.contains(&0) {
+        return false;
+    }
+    let text = match std::str::from_utf8(sample) {
+        Ok(s) => s,
+        Err(e) if e.valid_up_to() + 3 >= sample.len() => {
+            // Allow truncated multibyte UTF-8 at sample cutoff boundary.
+            std::str::from_utf8(&sample[..e.valid_up_to()]).unwrap_or("")
+        }
+        Err(_) => return false,
+    };
+    if text.is_empty() {
+        return false;
+    }
+    let mut bad = 0usize;
+    let mut total = 0usize;
+    for ch in text.chars() {
+        total += 1;
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            bad += 1;
+        }
+    }
+    bad * 20 <= total
+}
+
+fn memmem(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_png_and_extension_mismatch() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let id = identify(png, "notes.txt");
+        assert_eq!(id.primary.id, "png");
+        assert!(id.extension_mismatch.is_some());
+    }
+
+    #[test]
+    fn identifies_empty_gracefully() {
+        let id = identify(b"", "empty.bin");
+        assert_eq!(id.primary.id, "empty");
+    }
+
+    #[test]
+    fn identifies_elf_pdf_gzip_sqlite() {
+        assert_eq!(identify(b"\x7FELF\x02\x01\x01\x00", "a").primary.id, "elf");
+        assert_eq!(identify(b"%PDF-1.7\n", "a.pdf").primary.id, "pdf");
+        assert_eq!(
+            identify(&[0x1F, 0x8B, 0x08, 0x00], "a.gz").primary.id,
+            "gzip"
+        );
+        assert_eq!(
+            identify(b"SQLite format 3\x00\x10\x00", "a.db").primary.id,
+            "sqlite"
+        );
+    }
+
+    #[test]
+    fn identifies_shell_shebang() {
+        let id = identify(b"#!/usr/bin/env bash\necho hi\n", "run");
+        assert_eq!(id.primary.id, "shell");
+    }
+}

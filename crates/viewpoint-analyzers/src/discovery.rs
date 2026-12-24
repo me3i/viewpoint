@@ -1,0 +1,220 @@
+use memchr::memmem;
+use viewpoint_core::{
+    Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
+    FindingDraft, InvestigationMode, Severity, TransformationStep,
+};
+
+struct SignatureSpec {
+    id: &'static str,
+    label: &'static str,
+    magic: &'static [u8],
+    ext: &'static str,
+}
+
+const SIGNATURES: &[SignatureSpec] = &[
+    SignatureSpec {
+        id: "png",
+        label: "Embedded PNG image",
+        magic: b"\x89PNG\r\n\x1a\n",
+        ext: "png",
+    },
+    SignatureSpec {
+        id: "pdf",
+        label: "Embedded PDF document",
+        magic: b"%PDF-",
+        ext: "pdf",
+    },
+    SignatureSpec {
+        id: "zip",
+        label: "Embedded ZIP archive",
+        magic: b"PK\x03\x04",
+        ext: "zip",
+    },
+    SignatureSpec {
+        id: "gzip",
+        label: "Embedded GZIP stream",
+        magic: &[0x1F, 0x8B, 0x08],
+        ext: "gz",
+    },
+    SignatureSpec {
+        id: "elf",
+        label: "Embedded ELF binary",
+        magic: b"\x7FELF",
+        ext: "elf",
+    },
+    SignatureSpec {
+        id: "sqlite",
+        label: "Embedded SQLite database",
+        magic: b"SQLite format 3\x00",
+        ext: "sqlite",
+    },
+    SignatureSpec {
+        id: "gif",
+        label: "Embedded GIF image",
+        magic: b"GIF89a",
+        ext: "gif",
+    },
+    SignatureSpec {
+        id: "7z",
+        label: "Embedded 7z archive",
+        magic: &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C],
+        ext: "7z",
+    },
+    SignatureSpec {
+        id: "xz",
+        label: "Embedded XZ stream",
+        magic: &[0xFD, b'7', b'z', b'X', b'Z', 0x00],
+        ext: "xz",
+    },
+];
+
+/// Scans binary data for embedded files and formats at non-zero offsets and carves them safely.
+pub struct DiscoveryAnalyzer;
+
+impl Analyzer for DiscoveryAnalyzer {
+    fn name(&self) -> &'static str {
+        "discovery"
+    }
+
+    fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
+        // Avoid carving recursively inside tiny buffers or excessively deep layers.
+        ctx.data.len() >= 16 && ctx.depth < ctx.limits.max_depth
+    }
+
+    fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
+        let mut out = AnalyzerOutput::default();
+        let data = ctx.data;
+        let max_carves = match ctx.mode {
+            InvestigationMode::Default => 6usize,
+            InvestigationMode::Deep => 24usize,
+        };
+        let max_carve_len = 8 * 1024 * 1024usize;
+        let mut carved = 0usize;
+
+        for spec in SIGNATURES {
+            if carved >= max_carves {
+                break;
+            }
+            for off in memmem::find_iter(data, spec.magic) {
+                if off == 0 {
+                    continue;
+                }
+                if carved >= max_carves {
+                    break;
+                }
+                if !validate_hit(data, off, spec.id) {
+                    continue;
+                }
+                let end = find_carve_end(data, off, spec.id, max_carve_len);
+                if end <= off + spec.magic.len() {
+                    continue;
+                }
+                let slice = &data[off..end];
+                let name = format!("{}.carved_{}_{}.{}", ctx.name, spec.id, off, spec.ext);
+                out.findings.push(FindingDraft {
+                    title: format!("{} at offset 0x{off:x}", spec.label),
+                    category: "embedded".to_string(),
+                    severity: Severity::High,
+                    confidence: Confidence::High,
+                    status: EvidenceStatus::Extracted,
+                    description: format!(
+                        "Discovered embedded {} signature at offset {off} ({} bytes carved).",
+                        spec.id.to_uppercase(),
+                        slice.len()
+                    ),
+                    evidence: format!("magic={}, offset=0x{off:x}", spec.id),
+                    offset: Some(off as u64),
+                    extraction_hint: Some(name.clone()),
+                });
+                out.extracted.push(ExtractedArtifact {
+                    name,
+                    data: slice.to_vec(),
+                    step: TransformationStep {
+                        method: format!("carve_{}", spec.id),
+                        detail: format!("Carved embedded {} at offset 0x{off:x}", spec.id),
+                        offset: Some(off as u64),
+                        length: Some(slice.len() as u64),
+                    },
+                    is_decode_step: false,
+                });
+                carved += 1;
+            }
+        }
+
+        out
+    }
+}
+
+fn validate_hit(data: &[u8], off: usize, id: &str) -> bool {
+    let rem = &data[off..];
+    match id {
+        "png" => rem.len() >= 24 && &rem[12..16] == b"IHDR",
+        "pdf" => rem.len() >= 10 && rem[5].is_ascii_digit(),
+        "zip" => {
+            if rem.len() < 30 {
+                return false;
+            }
+            let comp = u16::from_le_bytes([rem[8], rem[9]]);
+            let name_len = u16::from_le_bytes([rem[26], rem[27]]) as usize;
+            matches!(comp, 0 | 8) && name_len > 0 && name_len <= 256 && 30 + name_len <= rem.len()
+        }
+        "gzip" => rem.len() >= 18 && (rem[3] & 0xE0) == 0,
+        "elf" => rem.len() >= 16 && matches!(rem[4], 1 | 2) && matches!(rem[5], 1 | 2),
+        "sqlite" => rem.len() >= 100,
+        "gif" => rem.len() >= 14,
+        _ => rem.len() >= 16,
+    }
+}
+
+fn find_carve_end(data: &[u8], off: usize, id: &str, max_len: usize) -> usize {
+    let max_end = data.len().min(off.saturating_add(max_len));
+    let slice = &data[off..max_end];
+    match id {
+        "png" => {
+            if let Some(pos) = memmem::find(slice, b"IEND\xAE\x42\x60\x82") {
+                return off + pos + 8;
+            }
+            max_end
+        }
+        "pdf" => {
+            if let Some(pos) = memmem::find(slice, b"%%EOF") {
+                return off + pos + 5;
+            }
+            max_end
+        }
+        _ => max_end,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use viewpoint_core::{ArtifactId, Limits, identify::identify};
+
+    #[test]
+    fn carves_embedded_png_and_pdf() {
+        let mut blob = vec![0xAA; 64];
+        blob.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF");
+        blob.extend_from_slice(&[0xBB; 32]);
+
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&blob, "blob.bin");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "blob.bin",
+            data: &blob,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = DiscoveryAnalyzer.analyze(&ctx);
+        assert!(
+            out.extracted
+                .iter()
+                .any(|e| e.data.starts_with(b"%PDF-1.4") && e.data.ends_with(b"%%EOF"))
+        );
+    }
+}

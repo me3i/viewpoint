@@ -1,0 +1,16 @@
+[package]
+name = "viewpoint-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+viewpoint-core.workspace = true
+viewpoint-analyzers.workspace = true
+viewpoint-report.workspace = true
+libc.workspace = true
+terminal_size.workspace = true
+
+[lints]
+workspace = true

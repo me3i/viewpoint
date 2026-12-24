@@ -1,0 +1,931 @@
+use std::io::Read;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+
+use viewpoint_core::{
+    Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
+    FindingDraft, InvestigationMode, Severity, TransformationStep, UnresolvedDraft,
+    identify::is_mostly_printable_utf8,
+};
+
+const MAX_DECOMPRESS_OUT: usize = 8 * 1024 * 1024;
+const MAX_CANDIDATES_DEFAULT: usize = 8;
+const MAX_CANDIDATES_DEEP: usize = 24;
+
+/// Automatic recursive decoder (encodings, escapes, classical ciphers, compression).
+pub struct DecodeAnalyzer;
+
+impl Analyzer for DecodeAnalyzer {
+    fn name(&self) -> &'static str {
+        "decode"
+    }
+
+    fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
+        !ctx.data.is_empty() && ctx.decode_depth < ctx.limits.max_decode_chain
+    }
+
+    fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
+        let mut out = AnalyzerOutput::default();
+        let max_candidates = match ctx.mode {
+            InvestigationMode::Default => MAX_CANDIDATES_DEFAULT,
+            InvestigationMode::Deep => MAX_CANDIDATES_DEEP,
+        };
+        let mut emitted = 0usize;
+
+        // 1. Decompression for raw gzip/zlib streams (whole artifact)
+        if ctx.data.starts_with(&[0x1F, 0x8B, 0x08])
+            && let Some(decompressed) = bounded_gzip(ctx.data, MAX_DECOMPRESS_OUT)
+            && !decompressed.is_empty()
+            && emitted < max_candidates
+        {
+            emitted += 1;
+            let name = format!("{}.gunzip", strip_ext(ctx.name));
+            out.findings.push(FindingDraft {
+                title: "GZIP stream decompressed".to_string(),
+                category: "decode".to_string(),
+                severity: Severity::Info,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Decoded,
+                description: format!(
+                    "Decompressed {} bytes to {} bytes via GZIP.",
+                    ctx.data.len(),
+                    decompressed.len()
+                ),
+                evidence: format!("GZIP header 1F 8B 08 -> {} bytes", decompressed.len()),
+                offset: Some(0),
+                extraction_hint: Some(name.clone()),
+            });
+            out.extracted.push(ExtractedArtifact {
+                name,
+                data: decompressed,
+                step: TransformationStep {
+                    method: "gzip_decompress".to_string(),
+                    detail: "GZIP stream decompression".to_string(),
+                    offset: Some(0),
+                    length: Some(ctx.data.len() as u64),
+                },
+                is_decode_step: true,
+            });
+        } else if ctx.data.starts_with(&[0x1F, 0x8B, 0x08]) {
+            out.unresolved.push(UnresolvedDraft {
+                reason: "GZIP stream failed validation or exceeded decompression safety cap"
+                    .to_string(),
+                offset: Some(0),
+                limit_hit: true,
+            });
+        }
+
+        if looks_like_zlib(ctx.data)
+            && let Some(decompressed) = bounded_zlib(ctx.data, MAX_DECOMPRESS_OUT)
+            && !decompressed.is_empty()
+            && emitted < max_candidates
+        {
+            emitted += 1;
+            let name = format!("{}.zlib_out", ctx.name);
+            out.findings.push(FindingDraft {
+                title: "Zlib stream decompressed".to_string(),
+                category: "decode".to_string(),
+                severity: Severity::Info,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Decoded,
+                description: format!(
+                    "Decompressed {} bytes to {} bytes via zlib.",
+                    ctx.data.len(),
+                    decompressed.len()
+                ),
+                evidence: format!("zlib header {:02x} {:02x}", ctx.data[0], ctx.data[1]),
+                offset: Some(0),
+                extraction_hint: Some(name.clone()),
+            });
+            out.extracted.push(ExtractedArtifact {
+                name,
+                data: decompressed,
+                step: TransformationStep {
+                    method: "zlib_decompress".to_string(),
+                    detail: "zlib stream decompression".to_string(),
+                    offset: Some(0),
+                    length: Some(ctx.data.len() as u64),
+                },
+                is_decode_step: true,
+            });
+        }
+
+        // Only run text decoders on printable UTF-8 text (whole buffer or capped slice).
+        let text_len = ctx.data.len().min(128 * 1024);
+        let sample = &ctx.data[..text_len];
+        if !is_mostly_printable_utf8(sample) {
+            return out;
+        }
+        let Ok(text) = std::str::from_utf8(sample) else {
+            return out;
+        };
+        let trimmed = text.trim();
+        if trimmed.len() < 4 {
+            return out;
+        }
+
+        // 2. Whole-text encodings
+        let candidates = [
+            ("base64", decode_base64(trimmed)),
+            ("base64url", decode_base64url(trimmed)),
+            ("base32", decode_base32(trimmed)),
+            ("hex", decode_hex(trimmed)),
+            ("binary", decode_binary_bits(trimmed)),
+            ("url_decode", decode_url_percent(trimmed)),
+            ("html_entities", decode_html_entities(trimmed)),
+            ("unicode_escape", decode_escapes(trimmed)),
+            ("morse", decode_morse(trimmed)),
+        ];
+
+        for (method, decoded_opt) in candidates {
+            if emitted >= max_candidates {
+                break;
+            }
+            if let Some(decoded) = decoded_opt {
+                if decoded == ctx.data || decoded.is_empty() {
+                    continue;
+                }
+                let score = score_decoded(&decoded, method);
+                if score >= 50 {
+                    emitted += 1;
+                    let name = format!("{}.{method}", ctx.name);
+                    let status = EvidenceStatus::Decoded;
+                    let conf = if score >= 80 {
+                        Confidence::High
+                    } else {
+                        Confidence::Medium
+                    };
+                    let preview = preview_text(&decoded);
+                    out.findings.push(FindingDraft {
+                        title: format!("Decoded {method} payload"),
+                        category: "decode".to_string(),
+                        severity: if contains_flag_or_secret(&preview) {
+                            Severity::High
+                        } else {
+                            Severity::Info
+                        },
+                        confidence: conf,
+                        status,
+                        description: format!(
+                            "Decoded {} bytes -> {} bytes using {method} (score {score}/100).",
+                            trimmed.len(),
+                            decoded.len()
+                        ),
+                        evidence: preview,
+                        offset: Some(0),
+                        extraction_hint: Some(name.clone()),
+                    });
+                    out.extracted.push(ExtractedArtifact {
+                        name,
+                        data: decoded,
+                        step: TransformationStep {
+                            method: method.to_string(),
+                            detail: format!("Automatic {method} decode (score {score}/100)"),
+                            offset: Some(0),
+                            length: Some(trimmed.len() as u64),
+                        },
+                        is_decode_step: true,
+                    });
+                }
+            }
+        }
+
+        // 3. Classical ciphers (only when high-confidence English/flag signal)
+        if trimmed.len() <= 8192 && emitted < max_candidates {
+            let rot13 = apply_rot13(trimmed);
+            let rot13_score = score_english_or_flag(&rot13);
+            let orig_score = score_english_or_flag(trimmed);
+            if rot13 != trimmed && rot13_score >= orig_score + 18 && rot13_score >= 40 {
+                emitted += 1;
+                let name = format!("{}.rot13", ctx.name);
+                let data = rot13.into_bytes();
+                let preview = preview_text(&data);
+                out.findings.push(FindingDraft {
+                    title: "Candidate ROT13 decoding".to_string(),
+                    category: "decode".to_string(),
+                    severity: if contains_flag_or_secret(&preview) {
+                        Severity::High
+                    } else {
+                        Severity::Low
+                    },
+                    confidence: Confidence::Medium,
+                    status: EvidenceStatus::Probable,
+                    description: format!(
+                        "ROT13 improved readability/keyword score from {orig_score} to {rot13_score}."
+                    ),
+                    evidence: preview,
+                    offset: Some(0),
+                    extraction_hint: Some(name.clone()),
+                });
+                out.extracted.push(ExtractedArtifact {
+                    name,
+                    data,
+                    step: TransformationStep {
+                        method: "rot13".to_string(),
+                        detail: format!("ROT13 candidate (score {rot13_score})"),
+                        offset: Some(0),
+                        length: Some(trimmed.len() as u64),
+                    },
+                    is_decode_step: true,
+                });
+            }
+
+            if ctx.mode == InvestigationMode::Deep && emitted < max_candidates {
+                let mut best_caesar: Option<(u8, i32, String)> = None;
+                for shift in 1u8..26 {
+                    if shift == 13 {
+                        continue;
+                    }
+                    let shifted = apply_caesar(trimmed, shift);
+                    let sc = score_english_or_flag(&shifted);
+                    if sc >= orig_score + 20
+                        && sc >= 45
+                        && best_caesar.as_ref().is_none_or(|b| sc > b.1)
+                    {
+                        best_caesar = Some((shift, sc, shifted));
+                    }
+                }
+                if let Some((shift, sc, decoded_str)) = best_caesar {
+                    emitted += 1;
+                    let name = format!("{}.caesar_{shift}", ctx.name);
+                    let data = decoded_str.into_bytes();
+                    let preview = preview_text(&data);
+                    out.findings.push(FindingDraft {
+                        title: format!("Candidate Caesar shift (-{shift})"),
+                        category: "decode".to_string(),
+                        severity: Severity::Low,
+                        confidence: Confidence::Low,
+                        status: EvidenceStatus::Heuristic,
+                        description: format!(
+                            "Deep brute-force Caesar shift {shift} raised score from {orig_score} to {sc}."
+                        ),
+                        evidence: preview,
+                        offset: Some(0),
+                        extraction_hint: Some(name.clone()),
+                    });
+                    out.extracted.push(ExtractedArtifact {
+                        name,
+                        data,
+                        step: TransformationStep {
+                            method: format!("caesar_{shift}"),
+                            detail: format!("Caesar candidate shift {shift} (score {sc})"),
+                            offset: Some(0),
+                            length: Some(trimmed.len() as u64),
+                        },
+                        is_decode_step: true,
+                    });
+                }
+
+                if emitted < max_candidates {
+                    let r47 = apply_rot47(trimmed);
+                    let r47_score = score_english_or_flag(&r47);
+                    if r47 != trimmed && r47_score >= orig_score + 20 && r47_score >= 45 {
+                        emitted += 1;
+                        let name = format!("{}.rot47", ctx.name);
+                        let data = r47.into_bytes();
+                        let preview = preview_text(&data);
+                        out.findings.push(FindingDraft {
+                            title: "Candidate ROT47 decoding".to_string(),
+                            category: "decode".to_string(),
+                            severity: Severity::Low,
+                            confidence: Confidence::Low,
+                            status: EvidenceStatus::Heuristic,
+                            description: format!(
+                                "Deep ROT47 raised score from {orig_score} to {r47_score}."
+                            ),
+                            evidence: preview,
+                            offset: Some(0),
+                            extraction_hint: Some(name.clone()),
+                        });
+                        out.extracted.push(ExtractedArtifact {
+                            name,
+                            data,
+                            step: TransformationStep {
+                                method: "rot47".to_string(),
+                                detail: format!("ROT47 candidate (score {r47_score})"),
+                                offset: Some(0),
+                                length: Some(trimmed.len() as u64),
+                            },
+                            is_decode_step: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Embedded Base64 tokens inside larger text (e.g., logs/scripts/notes)
+        if emitted < max_candidates && trimmed.len() >= 24 {
+            for (tok_off, tok) in find_b64_tokens(trimmed, max_candidates - emitted) {
+                if tok == trimmed {
+                    continue;
+                }
+                if let Some(decoded) = decode_base64(tok).or_else(|| decode_base64url(tok)) {
+                    let score = score_decoded(&decoded, "base64_token");
+                    if emitted >= max_candidates {
+                        break;
+                    }
+                    if score >= 65 && !decoded.is_empty() && decoded.len() >= 4 {
+                        emitted += 1;
+                        let name = format!("{}.b64_at_{tok_off}", ctx.name);
+                        let preview = preview_text(&decoded);
+                        out.findings.push(FindingDraft {
+                            title: "Embedded Base64 token decoded".to_string(),
+                            category: "decode".to_string(),
+                            severity: if contains_flag_or_secret(&preview) {
+                                Severity::High
+                            } else {
+                                Severity::Info
+                            },
+                            confidence: Confidence::Medium,
+                            status: EvidenceStatus::Decoded,
+                            description: format!(
+                                "Extracted Base64 token at offset {tok_off} ({} -> {} bytes).",
+                                tok.len(),
+                                decoded.len()
+                            ),
+                            evidence: preview,
+                            offset: Some(tok_off as u64),
+                            extraction_hint: Some(name.clone()),
+                        });
+                        out.extracted.push(ExtractedArtifact {
+                            name,
+                            data: decoded,
+                            step: TransformationStep {
+                                method: "base64_token".to_string(),
+                                detail: format!("Embedded Base64 token at offset {tok_off}"),
+                                offset: Some(tok_off as u64),
+                                length: Some(tok.len() as u64),
+                            },
+                            is_decode_step: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        out
+    }
+}
+
+pub fn bounded_gzip(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    let mut decoder = GzDecoder::new(data).take((max_out + 1) as u64);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).ok()?;
+    if out.len() > max_out {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn bounded_zlib(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    let mut decoder = ZlibDecoder::new(data).take((max_out + 1) as u64);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).ok()?;
+    if out.len() > max_out {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn bounded_deflate(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    let mut decoder = DeflateDecoder::new(data).take((max_out + 1) as u64);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).ok()?;
+    if out.len() > max_out {
+        return None;
+    }
+    Some(out)
+}
+
+fn looks_like_zlib(data: &[u8]) -> bool {
+    if data.len() < 6 {
+        return false;
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    (cmf & 0x0f) == 8 && (cmf >> 4) <= 7 && (((cmf as u16) << 8) | (flg as u16)) % 31 == 0
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 8 {
+        return None;
+    }
+    if !compact
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    {
+        return None;
+    }
+    if compact.len() % 4 == 1 {
+        return None;
+    }
+    STANDARD
+        .decode(&compact)
+        .or_else(|_| STANDARD_NO_PAD.decode(&compact))
+        .ok()
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 8 || !(compact.contains('-') || compact.contains('_')) {
+        return None;
+    }
+    if !compact
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'=')
+    {
+        return None;
+    }
+    URL_SAFE
+        .decode(&compact)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&compact))
+        .ok()
+}
+
+fn decode_base32(input: &str) -> Option<Vec<u8>> {
+    let compact: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if compact.len() < 8 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(compact.len() * 5 / 8);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut saw_pad = false;
+    for b in compact.bytes() {
+        if b == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return None;
+        }
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'2'..=b'7' => (b - b'2' + 26) as u32,
+            _ => return None,
+        };
+        acc = (acc << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn decode_hex(input: &str) -> Option<Vec<u8>> {
+    let cleaned: String = input
+        .split_whitespace()
+        .flat_map(|w| {
+            w.strip_prefix("0x")
+                .or_else(|| w.strip_prefix("0X"))
+                .unwrap_or(w)
+                .chars()
+        })
+        .collect();
+    if cleaned.len() < 8 || cleaned.len() % 2 != 0 {
+        return None;
+    }
+    if !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = cleaned.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_val(pair[0])?;
+        let lo = hex_val(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_binary_bits(input: &str) -> Option<Vec<u8>> {
+    let bits: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    if bits.len() < 32 || bits.len() % 8 != 0 {
+        return None;
+    }
+    if !bits.bytes().all(|b| b == b'0' || b == b'1') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bits.len() / 8);
+    for chunk in bits.as_bytes().chunks_exact(8) {
+        let mut v = 0u8;
+        for &b in chunk {
+            v = (v << 1) | (b - b'0');
+        }
+        out.push(v);
+    }
+    Some(out)
+}
+
+fn decode_url_percent(input: &str) -> Option<Vec<u8>> {
+    if !input.contains('%') {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut decoded_count = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            decoded_count += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if decoded_count >= 2 { Some(out) } else { None }
+}
+
+fn decode_html_entities(input: &str) -> Option<Vec<u8>> {
+    if !input.contains('&') || !input.contains(';') {
+        return None;
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut replaced = 0usize;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';').filter(|&s| s <= 12) {
+            let entity = &after[1..semi];
+            let ch = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                e if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32),
+                e if e.starts_with('#') => e[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(c) = ch {
+                out.push(c);
+                replaced += 1;
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    if replaced >= 2 {
+        Some(out.into_bytes())
+    } else {
+        None
+    }
+}
+
+fn decode_escapes(input: &str) -> Option<Vec<u8>> {
+    if !input.contains("\\u") && !input.contains("\\x") {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut replaced = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'u' if i + 5 < bytes.len() => {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6])
+                        && let Ok(code) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                        i += 6;
+                        replaced += 1;
+                        continue;
+                    }
+                }
+                b'x' if i + 3 < bytes.len() => {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 4])
+                        && let Ok(code) = u8::from_str_radix(hex, 16)
+                    {
+                        out.push(code as char);
+                        i += 4;
+                        replaced += 1;
+                        continue;
+                    }
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                    replaced += 1;
+                    continue;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                    replaced += 1;
+                    continue;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                    replaced += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    if replaced >= 2 {
+        Some(out.into_bytes())
+    } else {
+        None
+    }
+}
+
+fn decode_morse(input: &str) -> Option<Vec<u8>> {
+    if !input
+        .bytes()
+        .all(|b| matches!(b, b'.' | b'-' | b' ' | b'/' | b'\n' | b'\r' | b'\t'))
+    {
+        return None;
+    }
+    let mut out = String::new();
+    let mut decoded = 0usize;
+    for word in input.split('/') {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for tok in word.split_whitespace() {
+            let ch = match tok {
+                ".-" => 'A',
+                "-..." => 'B',
+                "-.-." => 'C',
+                "-.." => 'D',
+                "." => 'E',
+                "..-." => 'F',
+                "--." => 'G',
+                "...." => 'H',
+                ".." => 'I',
+                ".---" => 'J',
+                "-.-" => 'K',
+                ".-.." => 'L',
+                "--" => 'M',
+                "-." => 'N',
+                "---" => 'O',
+                ".--." => 'P',
+                "--.-" => 'Q',
+                ".-." => 'R',
+                "..." => 'S',
+                "-" => 'T',
+                "..-" => 'U',
+                "...-" => 'V',
+                ".--" => 'W',
+                "-..-" => 'X',
+                "-.--" => 'Y',
+                "--.." => 'Z',
+                "-----" => '0',
+                ".----" => '1',
+                "..---" => '2',
+                "...--" => '3',
+                "....-" => '4',
+                "....." => '5',
+                "-...." => '6',
+                "--..." => '7',
+                "---.." => '8',
+                "----." => '9',
+                _ => return None,
+            };
+            out.push(ch);
+            decoded += 1;
+        }
+    }
+    if decoded >= 3 {
+        Some(out.into_bytes())
+    } else {
+        None
+    }
+}
+
+fn apply_rot13(s: &str) -> String {
+    apply_caesar(s, 13)
+}
+
+fn apply_caesar(s: &str, shift: u8) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                let off = (c as u8 - b'a' + 26 - shift) % 26;
+                (b'a' + off) as char
+            } else if c.is_ascii_uppercase() {
+                let off = (c as u8 - b'A' + 26 - shift) % 26;
+                (b'A' + off) as char
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn apply_rot47(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let b = c as u32;
+            if (33..=126).contains(&b) {
+                char::from_u32(33 + ((b - 33 + 47) % 94)).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn find_b64_tokens(text: &str, limit: usize) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && out.len() < limit {
+        while i < bytes.len() && !is_b64_char(bytes[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && is_b64_char(bytes[i]) {
+            i += 1;
+        }
+        let len = i - start;
+        if (16..=4096).contains(&len) {
+            let tok = &text[start..i];
+            if tok.bytes().any(|b| b.is_ascii_digit())
+                && tok.bytes().any(|b| b.is_ascii_uppercase())
+                && tok.bytes().any(|b| b.is_ascii_lowercase())
+            {
+                out.push((start, tok));
+            }
+        }
+    }
+    out
+}
+
+fn is_b64_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
+fn score_decoded(data: &[u8], _method: &str) -> i32 {
+    if data.is_empty() {
+        return 0;
+    }
+    // Check if decoded output is a recognized binary format (magic bytes).
+    let id = viewpoint_core::identify::identify(data, "decoded");
+    if id.primary.confidence >= 88 && !matches!(id.primary.id.as_str(), "text" | "binary" | "empty")
+    {
+        return 92;
+    }
+    if is_mostly_printable_utf8(data) {
+        let s = String::from_utf8_lossy(data);
+        let base = 55 + score_english_or_flag(&s).min(40);
+        return base.min(100);
+    }
+    // Allow high-confidence base64/hex if moderately sized binary with recognizable entropy.
+    if data.len() >= 16 && data.starts_with(&[0x1F, 0x8B, 0x08]) {
+        return 95;
+    }
+    20
+}
+
+fn score_english_or_flag(s: &str) -> i32 {
+    let lower = s.to_ascii_lowercase();
+    let mut score = 0i32;
+    if contains_flag_or_secret(s) {
+        score += 45;
+    }
+    let common = [
+        "the ", " and ", "that ", "this ", "with ", "from ", "have ", "http", "secret", "password",
+        "key", "hello", "world", "message", "hidden", "found", "admin", "flag", "token", "data",
+    ];
+    for w in common {
+        if lower.contains(w) {
+            score += 12;
+        }
+    }
+    // Basic vowel ratio bonus
+    let letters: usize = lower.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let vowels: usize = lower
+        .chars()
+        .filter(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u'))
+        .count();
+    if letters >= 6 {
+        let ratio = vowels * 100 / letters;
+        if (28..=50).contains(&ratio) {
+            score += 10;
+        }
+    }
+    score
+}
+
+fn contains_flag_or_secret(s: &str) -> bool {
+    let upper = s.to_ascii_uppercase();
+    upper.contains("FLAG{")
+        || upper.contains("CTF{")
+        || upper.contains("HTB{")
+        || upper.contains("THM{")
+        || upper.contains("PICOCTF{")
+        || upper.contains("PASSWORD=")
+        || upper.contains("SECRET=")
+}
+
+fn preview_text(data: &[u8]) -> String {
+    let end = data.len().min(140);
+    String::from_utf8_lossy(&data[..end])
+        .replace('\n', "\\n")
+        .replace('\r', "")
+}
+
+fn strip_ext(name: &str) -> &str {
+    name.strip_suffix(".gz")
+        .or_else(|| name.strip_suffix(".gzip"))
+        .unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use viewpoint_core::{ArtifactId, InvestigationMode, Limits, identify::identify};
+
+    fn run_decode(data: &[u8], mode: InvestigationMode) -> AnalyzerOutput {
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(data, "test.txt");
+        let limits = Limits::for_mode(mode);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "test.txt",
+            data,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode,
+            limits: &limits,
+        };
+        DecodeAnalyzer.analyze(&ctx)
+    }
+
+    #[test]
+    fn decodes_base64_and_hex() {
+        let b64 = b"RkxBR3t2aWV3cG9pbnRfYjY0X29rfQ==";
+        let out = run_decode(b64, InvestigationMode::Default);
+        assert!(
+            out.extracted
+                .iter()
+                .any(|e| e.data == b"FLAG{viewpoint_b64_ok}")
+        );
+
+        let hex = b"48656c6c6f20776f726c642066726f6d20686578";
+        let out2 = run_decode(hex, InvestigationMode::Default);
+        assert!(
+            out2.extracted
+                .iter()
+                .any(|e| e.data == b"Hello world from hex")
+        );
+    }
+
+    #[test]
+    fn decodes_rot13_flag() {
+        let out = run_decode(b"SYNT{ebg13_jbexf_tbbq}", InvestigationMode::Default);
+        assert!(
+            out.extracted
+                .iter()
+                .any(|e| e.data == b"FLAG{rot13_works_good}")
+        );
+    }
+
+    #[test]
+    fn handles_empty_and_garbage() {
+        assert!(
+            run_decode(b"", InvestigationMode::Default)
+                .extracted
+                .is_empty()
+        );
+        let _ = run_decode(&[0xff, 0x00, 0xfe, 0x01], InvestigationMode::Deep);
+    }
+}
