@@ -19,12 +19,15 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Tabs, Wrap};
 use ratatui::{Frame, Terminal};
 use viewpoint_analyzers::default_engine;
 use viewpoint_core::{InvestigationMode, InvestigationReport, Severity};
+use viewpoint_store::{HistoryEntry, WorkspaceStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Home,
     Browser,
     Investigation,
+    Workspaces,
+    History,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +110,9 @@ pub struct App {
     search_query: String,
     status_msg: String,
     recent: Vec<String>,
+    history_entries: Vec<HistoryEntry>,
+    history_sel: usize,
+    store_path: Option<PathBuf>,
     pub should_quit: bool,
 }
 
@@ -132,15 +138,40 @@ impl App {
             artifact_idx: 0,
             search_active: false,
             search_query: String::new(),
-            status_msg: "Ready. Press [b] Browse, [d] toggle deep, [q] quit.".to_string(),
+            status_msg: "Ready. Press [b] Browse, [w] Workspaces, [y] History, [d] Deep, [q] Quit."
+                .to_string(),
             recent: Vec::new(),
+            history_entries: Vec::new(),
+            history_sel: 0,
+            store_path: default_history_path(),
             should_quit: false,
         };
         app.reload_dir();
+        app.reload_history();
         if let Some(p) = initial_path {
             app.investigate(&p);
         }
         app
+    }
+
+    fn reload_history(&mut self) {
+        self.history_entries.clear();
+        if let Some(path) = &self.store_path
+            && path.exists()
+            && let Ok(store) = WorkspaceStore::open(path)
+            && let Ok(entries) = store.list_recent(100)
+        {
+            self.history_entries = entries;
+        }
+        if self.history_sel >= self.history_entries.len() {
+            self.history_sel = 0;
+        }
+    }
+
+    /// Inject a store path (useful for tests or alternate workspace databases).
+    pub fn set_store_path(&mut self, path: PathBuf) {
+        self.store_path = Some(path);
+        self.reload_history();
     }
 
     /// Load an already-computed report directly into the Investigation screen.
@@ -263,6 +294,14 @@ impl App {
             }
             KeyCode::Char('h') if self.screen != Screen::Home => self.screen = Screen::Home,
             KeyCode::Char('b') | KeyCode::Char('i') => self.screen = Screen::Browser,
+            KeyCode::Char('w') => {
+                self.reload_history();
+                self.screen = Screen::Workspaces;
+            }
+            KeyCode::Char('y') => {
+                self.reload_history();
+                self.screen = Screen::History;
+            }
             KeyCode::Char('/') if self.screen == Screen::Investigation => {
                 self.search_active = true;
                 self.search_query.clear();
@@ -271,6 +310,7 @@ impl App {
                 Screen::Home => self.handle_home_key(key.code),
                 Screen::Browser => self.handle_browser_key(key.code),
                 Screen::Investigation => self.handle_inv_key(key.code),
+                Screen::Workspaces | Screen::History => self.handle_history_key(key.code),
             },
         }
     }
@@ -316,6 +356,36 @@ impl App {
                 }
             }
             KeyCode::Esc => self.screen = Screen::Home,
+            _ => {}
+        }
+    }
+
+    fn handle_history_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => self.screen = Screen::Home,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.history_sel = self.history_sel.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.history_sel + 1 < self.history_entries.len() {
+                    self.history_sel += 1;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(entry) = self.history_entries.get(self.history_sel) {
+                    if !entry.root_path.is_empty() {
+                        let path = PathBuf::from(&entry.root_path);
+                        if path.exists() {
+                            self.investigate(&path);
+                        } else {
+                            self.status_msg = format!("File no longer exists: {}", entry.root_path);
+                        }
+                    } else {
+                        self.status_msg =
+                            "History entry has no recorded path (e.g. stdin).".to_string();
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -454,6 +524,8 @@ impl App {
             Screen::Home => "HOME",
             Screen::Browser => "BROWSER",
             Screen::Investigation => "INVESTIGATION",
+            Screen::Workspaces => "WORKSPACES",
+            Screen::History => "HISTORY",
         };
         let header = Paragraph::new(Line::from(vec![
             Span::styled(" VIEWPOINT ", self.accent_style()),
@@ -469,13 +541,15 @@ impl App {
             Screen::Home => self.render_home(frame, chunks[1]),
             Screen::Browser => self.render_browser(frame, chunks[1]),
             Screen::Investigation => self.render_investigation(frame, chunks[1]),
+            Screen::Workspaces => self.render_workspaces(frame, chunks[1]),
+            Screen::History => self.render_history(frame, chunks[1]),
         }
 
         let footer_text = if self.search_active {
             format!("Search: {}_", self.search_query)
         } else {
             format!(
-                "{} | [b] [h] [d] [/] [Tab] [q]",
+                "{} | [b] [w] [y] [h] [d] [q]",
                 clip_plain(&self.status_msg, area.width.saturating_sub(34) as usize)
             )
         };
@@ -496,6 +570,8 @@ impl App {
             Line::from(""),
             Line::from("  Quick Actions:"),
             Line::from("    [b] / [Enter]  INSPECT — Browse files & investigate"),
+            Line::from("    [w]            WORKSPACES — Manage SQLite workspace DB"),
+            Line::from("    [y]            HISTORY — Browse past investigations"),
             Line::from("    [d]            Toggle analysis mode (default / deep)"),
         ];
         if self.report.is_some() {
@@ -521,6 +597,90 @@ impl App {
             .block(Block::default().title(" Home ").borders(Borders::ALL))
             .wrap(Wrap { trim: false });
         frame.render_widget(body, area);
+    }
+
+    fn render_workspaces(&self, frame: &mut Frame<'_>, area: Rect) {
+        let db_label = self
+            .store_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(none — no writable HOME/XDG_DATA_HOME)".to_string());
+        let db_exists = self.store_path.as_ref().is_some_and(|p| p.exists());
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  SQLite Workspace Store",
+                self.accent_style(),
+            )),
+            Line::from(format!("    Path:          {db_label}")),
+            Line::from(format!(
+                "    Status:        {}",
+                if db_exists {
+                    "active"
+                } else {
+                    "not yet created (created on first CLI investigation)"
+                }
+            )),
+            Line::from(format!(
+                "    Investigations: {}",
+                self.history_entries.len()
+            )),
+            Line::from(""),
+            Line::from("  Press [y] to view History entries, [b] to Browse, [h] Home."),
+        ];
+        let body = Paragraph::new(lines)
+            .block(Block::default().title(" Workspaces ").borders(Borders::ALL))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(body, area);
+    }
+
+    fn render_history(&self, frame: &mut Frame<'_>, area: Rect) {
+        if self.history_entries.is_empty() {
+            let empty = Paragraph::new(vec![
+                Line::from(""),
+                Line::from("  No recorded investigations found in workspace history."),
+                Line::from("  Run `viewpoint <path>` to populate history automatically."),
+            ])
+            .block(Block::default().title(" History ").borders(Borders::ALL));
+            frame.render_widget(empty, area);
+            return;
+        }
+        let inner_h = area.height.saturating_sub(2).max(1) as usize;
+        let start = self.history_sel.saturating_sub(inner_h / 2);
+        let items: Vec<ListItem<'_>> = self
+            .history_entries
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(inner_h)
+            .map(|(idx, e)| {
+                let short_sha: String = e.root_sha256.chars().take(12).collect();
+                let row = format!(
+                    " #{:<3} {:<24} {:<10} {:<6} find={:<3} sha={short_sha}  {}",
+                    e.id,
+                    clip_plain(&e.root_name, 24),
+                    clip_plain(&e.format_label, 10),
+                    e.mode,
+                    e.findings_count,
+                    clip_plain(&e.finished_at, 19)
+                );
+                let style = if idx == self.history_sel {
+                    self.highlight_style()
+                } else {
+                    Style::default()
+                };
+                ListItem::new(row).style(style)
+            })
+            .collect();
+        let list = List::new(items).block(
+            Block::default()
+                .title(format!(
+                    " History ({} entries — Enter to reopen) ",
+                    self.history_entries.len()
+                ))
+                .borders(Borders::ALL),
+        );
+        frame.render_widget(list, area);
     }
 
     fn render_browser(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -833,6 +993,20 @@ impl App {
     }
 }
 
+fn default_history_path() -> Option<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
+        Some(PathBuf::from(xdg).join("viewpoint").join("history.db"))
+    } else {
+        env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join("viewpoint")
+                .join("history.db")
+        })
+    }
+}
+
 fn clip_plain(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -917,5 +1091,42 @@ mod tests {
         assert_eq!(app.mode, InvestigationMode::Deep);
         app.handle_key_event(KeyEvent::from(KeyCode::Char('q')));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn renders_workspaces_and_history_screens() {
+        let db = std::env::temp_dir().join(format!("vp_tui_hist_{}.db", std::process::id()));
+        let _ = fs::remove_file(&db);
+        let store = WorkspaceStore::open(&db).expect("open store");
+        let engine = default_engine();
+        let report = engine.investigate_bytes(
+            "sample_hist.bin",
+            None,
+            b"history test payload".to_vec(),
+            InvestigationMode::Default,
+            None,
+            None,
+        );
+        store.record(&report).expect("record");
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::new(None, InvestigationMode::Default);
+        app.set_store_path(db.clone());
+
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('w')));
+        assert_eq!(app.screen, Screen::Workspaces);
+        terminal.draw(|f| app.render(f)).expect("draw workspaces");
+        let ws_text = buffer_text(&terminal);
+        assert!(ws_text.contains("SQLite Workspace Store"));
+        assert!(ws_text.contains("active"));
+
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('y')));
+        assert_eq!(app.screen, Screen::History);
+        terminal.draw(|f| app.render(f)).expect("draw history");
+        let hist_text = buffer_text(&terminal);
+        assert!(hist_text.contains("sample_hist.bin"));
+
+        let _ = fs::remove_file(&db);
     }
 }

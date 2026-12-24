@@ -58,40 +58,79 @@ impl Analyzer for CryptoAnalyzer {
             }
         }
 
-        // Single-byte XOR brute-force candidate search in --deep mode on small binary buffers
+        // Single-byte and repeating-key XOR brute-force candidate search in --deep mode
         if ctx.mode == InvestigationMode::Deep
             && ctx.data.len() >= 12
             && ctx.data.len() <= 16 * 1024
             && !is_mostly_printable_utf8(&ctx.data[..ctx.data.len().min(256)])
-            && let Some((key, score, decoded)) = find_best_single_byte_xor(ctx.data)
         {
-            let name = format!("{}.xor_0x{key:02x}", ctx.name);
-            let preview: String =
-                String::from_utf8_lossy(&decoded[..decoded.len().min(120)]).replace('\n', "\\n");
-            out.findings.push(FindingDraft {
-                title: format!("Candidate single-byte XOR (key 0x{key:02x})"),
-                category: "crypto".to_string(),
-                severity: Severity::Low,
-                confidence: Confidence::Low,
-                status: EvidenceStatus::Heuristic,
-                description: format!(
-                    "Deep XOR scan found readable candidate with key 0x{key:02x} (score {score})."
-                ),
-                evidence: preview,
-                offset: Some(0),
-                extraction_hint: Some(name.clone()),
-            });
-            out.extracted.push(ExtractedArtifact {
-                name,
-                data: decoded,
-                step: TransformationStep {
-                    method: format!("xor_0x{key:02x}"),
-                    detail: format!("Single-byte XOR candidate (key 0x{key:02x}, score {score})"),
+            if let Some((key, score, decoded)) = find_best_single_byte_xor(ctx.data) {
+                let name = format!("{}.xor_0x{key:02x}", ctx.name);
+                let preview: String = String::from_utf8_lossy(&decoded[..decoded.len().min(120)])
+                    .replace('\n', "\\n");
+                out.findings.push(FindingDraft {
+                    title: format!("Candidate single-byte XOR (key 0x{key:02x})"),
+                    category: "crypto".to_string(),
+                    severity: Severity::Low,
+                    confidence: Confidence::Low,
+                    status: EvidenceStatus::Heuristic,
+                    description: format!(
+                        "Deep XOR scan found readable candidate with key 0x{key:02x} (score {score})."
+                    ),
+                    evidence: preview,
                     offset: Some(0),
-                    length: Some(ctx.data.len() as u64),
-                },
-                is_decode_step: true,
-            });
+                    extraction_hint: Some(name.clone()),
+                });
+                out.extracted.push(ExtractedArtifact {
+                    name,
+                    data: decoded,
+                    step: TransformationStep {
+                        method: format!("xor_0x{key:02x}"),
+                        detail: format!(
+                            "Single-byte XOR candidate (key 0x{key:02x}, score {score})"
+                        ),
+                        offset: Some(0),
+                        length: Some(ctx.data.len() as u64),
+                    },
+                    is_decode_step: true,
+                });
+            } else if ctx.data.len() >= 24
+                && let Some((key, score, decoded)) = find_best_repeating_xor(ctx.data)
+            {
+                let key_hex = viewpoint_core::hash::to_hex(&key);
+                let name = format!("{}.rxor_{key_hex}", ctx.name);
+                let preview: String = String::from_utf8_lossy(&decoded[..decoded.len().min(120)])
+                    .replace('\n', "\\n");
+                out.findings.push(FindingDraft {
+                    title: format!(
+                        "Candidate repeating-key XOR ({}-byte key 0x{key_hex})",
+                        key.len()
+                    ),
+                    category: "crypto".to_string(),
+                    severity: Severity::Low,
+                    confidence: Confidence::Low,
+                    status: EvidenceStatus::Heuristic,
+                    description: format!(
+                        "Deep repeating-key XOR scan found readable candidate with key 0x{key_hex} (score {score})."
+                    ),
+                    evidence: preview,
+                    offset: Some(0),
+                    extraction_hint: Some(name.clone()),
+                });
+                out.extracted.push(ExtractedArtifact {
+                    name,
+                    data: decoded,
+                    step: TransformationStep {
+                        method: format!("rxor_{key_hex}"),
+                        detail: format!(
+                            "Repeating-key XOR candidate (key 0x{key_hex}, score {score})"
+                        ),
+                        offset: Some(0),
+                        length: Some(ctx.data.len() as u64),
+                    },
+                    is_decode_step: true,
+                });
+            }
         }
 
         out
@@ -153,6 +192,74 @@ fn find_best_single_byte_xor(data: &[u8]) -> Option<(u8, i32, Vec<u8>)> {
     best
 }
 
+fn english_byte_score(b: u8) -> i32 {
+    match b {
+        b' ' => 12,
+        b'e' | b'E' => 11,
+        b't' | b'T' | b'a' | b'A' | b'o' | b'O' | b'i' | b'I' | b'n' | b'N' => 9,
+        b's' | b'S' | b'h' | b'H' | b'r' | b'R' | b'd' | b'D' | b'l' | b'L' => 7,
+        b'a'..=b'z' | b'A'..=b'Z' => 4,
+        b'0'..=b'9' | b'.' | b',' | b':' | b'_' | b'-' | b'{' | b'}' | b'\n' => 2,
+        0x20..=0x7e | b'\r' | b'\t' => 1,
+        _ => -20,
+    }
+}
+
+fn find_best_repeating_xor(data: &[u8]) -> Option<(Vec<u8>, i32, Vec<u8>)> {
+    let mut best: Option<(Vec<u8>, i32, Vec<u8>)> = None;
+    let max_k = 12usize.min(data.len() / 3);
+    for key_len in 2..=max_k {
+        let mut key = Vec::with_capacity(key_len);
+        for col in 0..key_len {
+            let mut best_b = 0u8;
+            let mut best_col_score = i32::MIN;
+            for cand in 0u8..=255 {
+                let mut s = 0i32;
+                let mut idx = col;
+                while idx < data.len() {
+                    s += english_byte_score(data[idx] ^ cand);
+                    idx += key_len;
+                }
+                if s > best_col_score {
+                    best_col_score = s;
+                    best_b = cand;
+                }
+            }
+            key.push(best_b);
+        }
+        if key.iter().all(|&b| b == key[0]) {
+            continue;
+        }
+        let decoded: Vec<u8> = data
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ key[i % key_len])
+            .collect();
+        let printable = decoded
+            .iter()
+            .filter(|&&x| (0x20..=0x7e).contains(&x) || matches!(x, b'\n' | b'\r' | b'\t'))
+            .count();
+        let letters = decoded.iter().filter(|&&x| x.is_ascii_alphabetic()).count();
+        if printable * 100 / decoded.len() < 95 || letters * 100 / decoded.len() < 55 {
+            continue;
+        }
+        let avg_score: i32 = decoded.iter().map(|&b| english_byte_score(b)).sum::<i32>()
+            / (decoded.len() as i32)
+            - (key_len as i32 / 3);
+        let upper = String::from_utf8_lossy(&decoded).to_ascii_uppercase();
+        let bonus = if upper.contains("FLAG{") || upper.contains("CTF{") || upper.contains("HTTP") {
+            10
+        } else {
+            0
+        };
+        let total = avg_score + bonus;
+        if total >= 5 && best.as_ref().is_none_or(|b| total > b.1) {
+            best = Some((key, total, decoded));
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +304,35 @@ mod tests {
         };
         let out = CryptoAnalyzer.analyze(&ctx);
         assert!(out.extracted.iter().any(|e| e.data == plain));
+    }
+
+    #[test]
+    fn deep_mode_finds_repeating_key_xor() {
+        let plain = b"This is a secret repeating XOR message for forensic testing with enough English letters to score clearly.";
+        let key = [0xA5u8, 0x3C, 0xF1];
+        let xored: Vec<u8> = plain
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ key[i % key.len()])
+            .collect();
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&xored, "rxor.bin");
+        let limits = Limits::for_mode(InvestigationMode::Deep);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "rxor.bin",
+            data: &xored,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Deep,
+            limits: &limits,
+        };
+        let out = CryptoAnalyzer.analyze(&ctx);
+        assert!(
+            out.extracted.iter().any(|e| e.data == plain),
+            "expected repeating-key XOR recovery, got {} candidates",
+            out.extracted.len()
+        );
     }
 }

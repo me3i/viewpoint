@@ -79,6 +79,12 @@ pub struct Hashes {
     pub sha1: String,
     pub sha256: String,
     pub sha512: String,
+    #[serde(default)]
+    pub sha3_256: String,
+    #[serde(default)]
+    pub blake2b_256: String,
+    #[serde(default)]
+    pub blake3: String,
 }
 
 /// One window inside an entropy map.
