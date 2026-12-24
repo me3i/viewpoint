@@ -555,4 +555,30 @@ mod tests {
         let out = JpegAnalyzer.analyze(&ctx);
         assert!(!out.unresolved.is_empty());
     }
+
+    #[test]
+    fn skips_byte_stuffing_and_rst_markers_in_sos_scan() {
+        let mut jpg = vec![0xFF, 0xD8];
+        // SOS header (len = 2 + 1 = 3)
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x03, 0x00]);
+        // Scan data containing FF 00 (stuffed), FF D0 (RST0), FF FF D9 (fill + EOI)
+        jpg.extend_from_slice(&[0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56, 0xFF, 0xFF, 0xD9]);
+        jpg.extend_from_slice(b"REAL_TRAIL");
+
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&jpg, "sos.jpg");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "sos.jpg",
+            data: &jpg,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = JpegAnalyzer.analyze(&ctx);
+        assert!(out.extracted.iter().any(|e| e.data == b"REAL_TRAIL"));
+    }
 }

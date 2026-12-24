@@ -440,4 +440,34 @@ mod tests {
         assert!(!sanitize_filename("../../etc/passwd").contains('/'));
         assert_eq!(sanitize_filename(""), "artifact.bin");
     }
+
+    #[test]
+    fn renders_json_markdown_html_and_writes_bundle() {
+        let engine = viewpoint_core::Engine::new(viewpoint_core::AnalyzerRegistry::new());
+        let report = engine.investigate_bytes(
+            "<xss>.bin",
+            None,
+            b"report payload".to_vec(),
+            viewpoint_core::InvestigationMode::Default,
+            None,
+            None,
+        );
+        let json = render_json(&report).expect("json");
+        assert!(json.contains("\"root_name\": \"<xss>.bin\""));
+
+        let md = render_markdown(&report);
+        assert!(md.contains("VIEWPOINT"));
+        assert!(md.contains("<xss>.bin"));
+
+        let html = render_html(&report);
+        assert!(html.contains("default-src 'none'"));
+        assert!(!html.contains("<xss>.bin"));
+        assert!(html.contains("&lt;xss&gt;.bin"));
+
+        let out_dir = std::env::temp_dir().join(format!("vp_report_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let written = write_bundle(&report, &out_dir).expect("write bundle");
+        assert!(written.len() >= 3);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
 }

@@ -694,4 +694,74 @@ mod tests {
         let out = PngAnalyzer.analyze(&ctx);
         assert!(!out.unresolved.is_empty());
     }
+
+    #[test]
+    fn parses_png_ztxt_phys_time_and_detects_bad_crc() {
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png.extend_from_slice(&make_chunk(b"IHDR", &ihdr));
+
+        // zTXt
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"compressed_secret").expect("z write");
+        let zdata = enc.finish().expect("z finish");
+        let mut ztxt = b"Author\0\0".to_vec();
+        ztxt.extend_from_slice(&zdata);
+        png.extend_from_slice(&make_chunk(b"zTXt", &ztxt));
+
+        // pHYs (2835 px/m, meter unit = 1)
+        let mut phys = Vec::new();
+        phys.extend_from_slice(&2835u32.to_be_bytes());
+        phys.extend_from_slice(&2835u32.to_be_bytes());
+        phys.push(1);
+        png.extend_from_slice(&make_chunk(b"pHYs", &phys));
+
+        // tIME (2026-12-24 10:20:30)
+        let mut time_d = Vec::new();
+        time_d.extend_from_slice(&2026u16.to_be_bytes());
+        time_d.extend_from_slice(&[12, 24, 10, 20, 30]);
+        png.extend_from_slice(&make_chunk(b"tIME", &time_d));
+
+        // Corrupt CRC on a tEXt chunk
+        let mut bad_chunk = make_chunk(b"tEXt", b"Key\0Val");
+        if let Some(last) = bad_chunk.last_mut() {
+            *last ^= 0xFF;
+        }
+        png.extend_from_slice(&bad_chunk);
+        png.extend_from_slice(&make_chunk(b"IEND", &[]));
+
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&png, "meta.png");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "meta.png",
+            data: &png,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = PngAnalyzer.analyze(&ctx);
+        assert!(out.extracted.iter().any(|e| e.data == b"compressed_secret"));
+        assert!(
+            out.metadata
+                .iter()
+                .any(|m| m.key == "resolution" && m.value.contains("2835x2835"))
+        );
+        assert!(
+            out.metadata
+                .iter()
+                .any(|m| m.key == "timestamp" && m.value.contains("2026-12-24"))
+        );
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.title.to_ascii_lowercase().contains("crc"))
+        );
+    }
 }

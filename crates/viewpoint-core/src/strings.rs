@@ -230,4 +230,29 @@ mod tests {
         assert!(res.hits.is_empty());
         assert!(res.indicators.is_empty());
     }
+
+    #[test]
+    fn extracts_utf16be_and_odd_aligned_utf16le() {
+        let mut buf = vec![0xAA]; // odd alignment offset = 1
+        for b in b"ODD_LE" {
+            buf.push(*b);
+            buf.push(0);
+        }
+        buf.extend_from_slice(&[0xBB, 0xCC]);
+        for b in b"BE_TEXT" {
+            buf.push(0);
+            buf.push(*b);
+        }
+        let res = extract_strings(&buf, 4, 100);
+        assert!(
+            res.hits
+                .iter()
+                .any(|h| h.encoding == StringEncoding::Utf16Le && h.value == "ODD_LE")
+        );
+        assert!(
+            res.hits
+                .iter()
+                .any(|h| h.encoding == StringEncoding::Utf16Be && h.value == "BE_TEXT")
+        );
+    }
 }
