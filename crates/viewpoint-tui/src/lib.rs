@@ -256,7 +256,9 @@ impl App {
                         .and_then(|r| r.root_path.as_ref())
                         .map(PathBuf::from)
                 {
+                    let prev_tab = self.tab;
                     self.investigate(&path);
+                    self.tab = prev_tab;
                 }
             }
             KeyCode::Char('h') if self.screen != Screen::Home => self.screen = Screen::Home,
@@ -473,13 +475,11 @@ impl App {
             format!("Search: {}_", self.search_query)
         } else {
             format!(
-                "{} | [b] Browse [h] Home [d] Deep [/] Search [Tab] NextTab [q] Quit",
-                self.status_msg
+                "{} | [b] [h] [d] [/] [Tab] [q]",
+                clip_plain(&self.status_msg, area.width.saturating_sub(34) as usize)
             )
         };
-        let footer = Paragraph::new(footer_text)
-            .block(Block::default().borders(Borders::ALL))
-            .wrap(Wrap { trim: true });
+        let footer = Paragraph::new(footer_text).block(Block::default().borders(Borders::ALL));
         frame.render_widget(footer, chunks[2]);
     }
 
@@ -848,7 +848,7 @@ struct TerminalCleanup;
 impl Drop for TerminalCleanup {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), crossterm::cursor::Show, LeaveAlternateScreen);
     }
 }
 
