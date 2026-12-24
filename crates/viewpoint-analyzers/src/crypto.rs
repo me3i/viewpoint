@@ -151,6 +151,7 @@ impl Analyzer for CryptoAnalyzer {
                     is_decode_step: true,
                 });
             } else if ctx.data.len() >= 24
+                && !ctx.name.contains(".rxor_")
                 && let Some((key, score, decoded)) = find_best_repeating_xor(ctx.data)
             {
                 let key_hex = viewpoint_core::hash::to_hex(&key);
@@ -293,6 +294,10 @@ fn english_byte_score(b: u8) -> i32 {
 }
 
 fn find_best_repeating_xor(data: &[u8]) -> Option<(Vec<u8>, i32, Vec<u8>)> {
+    // Reject obvious noise/re-XOR cascades by requiring the decoded text to be
+    // strictly and substantially more English-like than the original input.
+    let input_avg: i32 =
+        data.iter().map(|&b| english_byte_score(b)).sum::<i32>() / (data.len() as i32);
     let mut best: Option<(Vec<u8>, i32, Vec<u8>)> = None;
     let max_k = 12usize.min(data.len() / 3);
     for key_len in 2..=max_k {
@@ -327,12 +332,16 @@ fn find_best_repeating_xor(data: &[u8]) -> Option<(Vec<u8>, i32, Vec<u8>)> {
             .filter(|&&x| (0x20..=0x7e).contains(&x) || matches!(x, b'\n' | b'\r' | b'\t'))
             .count();
         let letters = decoded.iter().filter(|&&x| x.is_ascii_alphabetic()).count();
-        if printable * 100 / decoded.len() < 95 || letters * 100 / decoded.len() < 55 {
+        let spaces = decoded.iter().filter(|&&x| x == b' ').count();
+        if printable * 100 / decoded.len() < 97
+            || letters * 100 / decoded.len() < 55
+            || spaces * 100 / decoded.len() < 8
+        {
             continue;
         }
         let avg_score: i32 = decoded.iter().map(|&b| english_byte_score(b)).sum::<i32>()
             / (decoded.len() as i32)
-            - (key_len as i32 / 3);
+            - (key_len as i32 / 2);
         let upper = String::from_utf8_lossy(&decoded).to_ascii_uppercase();
         let bonus = if upper.contains("FLAG{") || upper.contains("CTF{") || upper.contains("HTTP") {
             10
@@ -340,7 +349,7 @@ fn find_best_repeating_xor(data: &[u8]) -> Option<(Vec<u8>, i32, Vec<u8>)> {
             0
         };
         let total = avg_score + bonus;
-        if total >= 5 && best.as_ref().is_none_or(|b| total > b.1) {
+        if total >= 6 && total >= input_avg + 3 && best.as_ref().is_none_or(|b| total > b.1) {
             best = Some((key, total, decoded));
         }
     }
