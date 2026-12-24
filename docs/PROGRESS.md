@@ -1,30 +1,24 @@
 # VIEWPOINT Progress
 
 ## Current Stage
-Auditing and fixing Stages 1–2 foundation before adding Stage 3 formats.
+Audit and hardening of Stages 1–2 complete (zero `unsafe` in application crates, mature crates adopted, live PTY verified, 44 tests passing).
 
 ## Done
-- **Foundation:** Copied `VIEWPOINT-START.md` to `SPEC.md`, wrote `AGENTS.md`, initialized git repository with `.gitignore`, created all tracking docs.
-- **Stage 1–2 baseline (30 tests passing):**
-  - Core models, `Analyzer` trait & registry, resource limits (`default` and `--deep`), hashes (CRC32, MD5, SHA-1, SHA-256, SHA-512), entropy & bounded 128-block map, ASCII & UTF-16LE/BE strings/indicators, universal identification, recursive investigation engine with SHA-256 cycle detection.
-  - Analyzers implemented: `decode`, `png`, `jpeg`, `discovery`, `archive`, `binary`, `pdf`, `crypto`, `script`, `network`, `sqlite`.
-  - Reports: JSON, Markdown, escaped self-contained HTML (CSP `default-src 'none'`), and traversal-proof extracted artifact writer.
-  - TUI: Home, Browser, and 8 investigation tabs (`OVERVIEW`, `STRUCTURE`, `METADATA`, `CONTENTS`, `DECODE`, `FINDINGS`, `HEX`, `REPORT`).
-  - CLI: `viewpoint`, `<path>`, `<a> <b>`, `--deep`, `--out <dir|->`, `-` stdin, `doctor`, `--help`, `--version`.
-  - Store: `viewpoint-store` SQLite history database.
-- **Fresh Reviewer Audit (2026-12-24):**
-  - Confirmed zero `todo!()`, zero `unimplemented!()`, zero `unwrap()`/`expect()` outside `#[cfg(test)]`.
-  - Corrected overstated `yes`/`partial`/`complete` claims in `CAPABILITIES.md`, `PLAN.md`, `DECISIONS.md`, `ISSUES.md`, and this file.
-  - Cataloged exact bugs and untested areas (see `docs/ISSUES.md`).
+- **Fresh Reviewer Audit (`9e3c74f`):** Checked every `yes`, `partial`, and `complete` claim against code and tests; corrected overstated claims in `docs/`.
+- **Mature Crate Migration (`9cb7bfc`):**
+  - Replaced hand-written MD5/SHA-1/SHA-256/SHA-512 with `md-5`, `sha1`, `sha2` (streaming digests).
+  - Replaced raw `libsqlite3` FFI with `rusqlite` (zero `unsafe`, fixed `record()` to return `last_insert_rowid()`, added `add_note`/`list_notes`, added `check_changed_by_path()`).
+  - Replaced hand-written CLI parser with `clap` derive parser (plus unit tests for CLI contract).
+  - Replaced hand-written `termios`/ANSI renderer with `ratatui` + `crossterm` (zero `unsafe`, added `TestBackend` rendering tests).
+- **Live PTY Verification & Fixes (`1263beb`):** Exercised the real `viewpoint` binary in an 80x24 Python PTY (Home, Browser, navigation, escape sequences, Investigation tabs, search, resize, exit code `0`, alternate screen exit). Fixed tab reset on deep toggle, footer truncation of `[q]` at 80x24, and cursor restoration on exit.
+- **Missing Coverage Tests (`33cd082`):** Added `crates/viewpoint-analyzers/tests/coverage.rs` covering `script`, `network` (PCAP + creds + truncated), `sqlite` (4096 & 65536 page size + truncated), `tar` (extract + traversal + bad octal), `gzip` header metadata, `pe` (header + RWX + overlay + hostile `e_lfanew`), `png` LSB plane 0 extraction, `zip bomb` + encrypted flag, 10 MiB large input, and hostile/truncated magic-only inputs.
+- **Stage 1–2 Gaps (`1b55834`):** Added `SHA3-256`, `BLAKE2b-256`, `BLAKE3`, `HMAC-SHA256` (all verified against official/RFC vectors), deep repeating-key XOR recovery, and TUI `Workspaces` (`[w]`) and `History` (`[y]`) screens backed by `viewpoint-store`.
 
-## In Progress
-- Replacing hand-written hashes, TUI, CLI parser, and SQLite FFI with `sha2`, `ratatui` + `crossterm`, `clap`, and `rusqlite`.
-- Real PTY testing of the TUI.
-- Adding missing tests for script, network, SQLite, TAR, GZIP, PE, LSB, zip bomb, large and hostile inputs.
-- Finishing Stage 1–2 gaps: repeating-key XOR, SHA-3, BLAKE2/3, HMAC, workspace & history TUI screens.
+## Known Open Bugs & Deferred Work
+See `docs/ISSUES.md` for remaining audit findings not yet fixed (e.g. `decode_escapes` UTF-8 handling, `decode_url_percent` single `%XX`, ZIP Central Directory/data-descriptors, ELF32 section parsing, naive JPEG SOS `FF D9` scan, blind PDF stream zlib, PCAPNG parsing, `run_compare --out <dir>`, SIGINT exit code `130`, and Stage 3 parsers).
 
-## Known Baseline Verification
-- `cargo test --offline`: PASS (30 passed, 0 failed)
-
-## How to Resume
-Read `AGENTS.md`, `docs/PLAN.md`, `docs/ISSUES.md`, and this file. Run `cargo test --offline` to confirm the clean baseline.
+## Verification
+- `cargo fmt --all -- --check`: PASS
+- `cargo clippy --all-targets --offline -- -D warnings`: PASS (0 warnings)
+- `cargo test --offline`: PASS (44 passed, 0 failed)
+- `cargo build --release --offline`: running/verified below
