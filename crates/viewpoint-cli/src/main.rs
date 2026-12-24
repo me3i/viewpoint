@@ -75,11 +75,9 @@ enum Command {
 }
 
 fn cli_to_command(cli: Cli) -> Result<Command, String> {
-    let mode = if cli.deep {
-        InvestigationMode::Deep
-    } else {
-        InvestigationMode::Default
-    };
+    // Always run at maximum capacity by default; `--deep` remains accepted as a no-op alias.
+    let mode = InvestigationMode::Deep;
+    let _ = cli.deep;
     let mut paths = cli.paths;
     match paths.len() {
         0 => Ok(Command::Tui),
@@ -147,7 +145,7 @@ fn main() -> ExitCode {
             print_doctor(width, color_support);
             Ok(())
         }
-        Command::Tui => viewpoint_tui::run_tui(None, InvestigationMode::Default)
+        Command::Tui => viewpoint_tui::run_tui(None, InvestigationMode::Deep)
             .map_err(|e| anyhow::anyhow!("{e}")),
         Command::Investigate { target, mode, out } => {
             run_investigate(&target, mode, out.as_deref(), width, color_support, &cancel)
@@ -182,13 +180,13 @@ fn print_header(out: &mut String, width: usize, theme: ThemeAnsi) {
         let _ = writeln!(
             out,
             "{}[X]{} {}VIEWPOINT{} {}// GOD'S EYE{}",
-            theme.crimson, theme.reset, theme.pink_bold, theme.reset, theme.pink, theme.reset
+            theme.crimson, theme.reset, theme.accent_bold, theme.reset, theme.accent, theme.reset
         );
     } else {
         let _ = writeln!(
             out,
             "{}[X]{} {}VIEWPOINT{}",
-            theme.crimson, theme.reset, theme.pink_bold, theme.reset
+            theme.crimson, theme.reset, theme.accent_bold, theme.reset
         );
     }
 }
@@ -203,8 +201,7 @@ fn print_doctor(width: usize, color_support: ColorSupport) {
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
-    let def_lim = Limits::for_mode(InvestigationMode::Default);
-    let deep_lim = Limits::for_mode(InvestigationMode::Deep);
+    let max_lim = Limits::for_mode(InvestigationMode::Deep);
     let _ = writeln!(
         out,
         "{}[ok] VIEWPOINT {} — healthy{} (offline, pure Rust, zero external tools)",
@@ -215,7 +212,7 @@ fn print_doctor(width: usize, color_support: ColorSupport) {
     let _ = writeln!(
         out,
         "{}OS/Arch:{} {}/{}",
-        theme.pink_bold,
+        theme.accent_bold,
         theme.reset,
         env::consts::OS,
         env::consts::ARCH
@@ -223,12 +220,12 @@ fn print_doctor(width: usize, color_support: ColorSupport) {
     let _ = writeln!(
         out,
         "{}CPU Threads:{} {cores}",
-        theme.pink_bold, theme.reset
+        theme.accent_bold, theme.reset
     );
     let _ = writeln!(
         out,
         "{}Registered Analyzers:{} {}",
-        theme.pink_bold,
+        theme.accent_bold,
         theme.reset,
         engine.registry().names().join(", ")
     );
@@ -238,34 +235,23 @@ fn print_doctor(width: usize, color_support: ColorSupport) {
     let _ = writeln!(
         out,
         "{}SQLite Workspace Store:{} {db_status}",
-        theme.pink_bold, theme.reset
+        theme.accent_bold, theme.reset
     );
     let _ = writeln!(
         out,
         "{}Color Mode:{} {:?}",
-        theme.pink_bold, theme.reset, color_support
+        theme.accent_bold, theme.reset, color_support
     );
     let _ = writeln!(
         out,
-        "{}Default Limits:{} depth={}, artifacts={}, max_file={} MiB, decode_chain={}, time={}s",
-        theme.pink_bold,
+        "{}Limits:{} depth={}, artifacts={}, max_file={} MiB, decode_chain={}, time={}s",
+        theme.accent_bold,
         theme.reset,
-        def_lim.max_depth,
-        def_lim.max_artifacts,
-        def_lim.max_artifact_bytes / (1024 * 1024),
-        def_lim.max_decode_chain,
-        def_lim.max_time_ms / 1000
-    );
-    let _ = writeln!(
-        out,
-        "{}Deep Limits:{}    depth={}, artifacts={}, max_file={} MiB, decode_chain={}, time={}s",
-        theme.pink_bold,
-        theme.reset,
-        deep_lim.max_depth,
-        deep_lim.max_artifacts,
-        deep_lim.max_artifact_bytes / (1024 * 1024),
-        deep_lim.max_decode_chain,
-        deep_lim.max_time_ms / 1000
+        max_lim.max_depth,
+        max_lim.max_artifacts,
+        max_lim.max_artifact_bytes / (1024 * 1024),
+        max_lim.max_decode_chain,
+        max_lim.max_time_ms / 1000
     );
     print!("{out}");
 }
@@ -341,12 +327,11 @@ fn run_directory(
     print_header(&mut header, width, theme);
     let _ = writeln!(
         header,
-        "{}Directory scan:{} {} ({} files, mode={})",
-        theme.pink_bold,
+        "{}Directory scan:{} {} ({} files)",
+        theme.accent_bold,
         theme.reset,
         dir.display(),
         entries.len(),
-        mode
     );
     print!("{header}");
 
@@ -442,7 +427,7 @@ fn run_compare(
     let theme = ThemeAnsi::for_support(color_support);
     let mut buf = String::new();
     print_header(&mut buf, width, theme);
-    let _ = writeln!(buf, "{}Compare{}", theme.pink_bold, theme.reset);
+    let _ = writeln!(buf, "{}Compare{}", theme.accent_bold, theme.reset);
     let _ = writeln!(
         buf,
         "  A: {} ({})",
@@ -507,7 +492,7 @@ fn emit_report(
     Ok(())
 }
 
-/// Format the concise VIEWPOINT v1.1 CLI report bounded cleanly to `width` columns.
+/// Format the concise VIEWPOINT CLI report bounded cleanly to `width` columns.
 fn format_report(
     report: &InvestigationReport,
     width: usize,
@@ -515,68 +500,53 @@ fn format_report(
 ) -> String {
     let theme = ThemeAnsi::for_support(color_support);
     let effective_w = width.max(28);
-    let box_width = effective_w.clamp(28, 72);
-    let inner_width = box_width.saturating_sub(4);
     let text_w = effective_w.saturating_sub(2);
 
     let verdict = compute_verdict(report);
     let flags = collect_flags(report);
-    let is_deep = report.mode == InvestigationMode::Deep;
 
     let mut out = String::new();
     print_header(&mut out, effective_w, theme);
     let _ = writeln!(out);
 
-    // 1. VERDICT BOX (always first, rounded, crimson border)
+    // 1. VERDICT (no extra box)
     let v_col = match verdict.level {
         VerdictLevel::Dangerous => theme.red,
         VerdictLevel::Suspicious => theme.yellow,
         VerdictLevel::NoThreatsFound => theme.green,
     };
-    let mut verdict_lines = Vec::new();
     let v_headline = format!("{} {}", verdict.level.symbol(), verdict.level.label());
-    for wrapped in wrap_text(&v_headline, inner_width) {
-        verdict_lines.push((wrapped, v_col));
+    for wrapped in wrap_text(&v_headline, text_w) {
+        let _ = writeln!(out, "{v_col}{wrapped}{}", theme.reset);
     }
     if verdict.level != VerdictLevel::NoThreatsFound {
         for reason in verdict.reasons.iter().take(4) {
-            for wrapped in wrap_text(&format!("- {reason}"), inner_width) {
-                verdict_lines.push((wrapped, theme.white));
+            for wrapped in wrap_text(&format!("- {reason}"), effective_w.saturating_sub(2)) {
+                let _ = writeln!(out, "  {}{wrapped}{}", theme.white, theme.reset);
             }
         }
     }
-    write_box(
-        &mut out,
-        "VERDICT",
-        &verdict_lines,
-        box_width,
-        theme.crimson,
-        theme.pink_bold,
-        theme.reset,
-    );
 
-    // 2. FLAGS BOX (directly under verdict when flags exist)
+    // 2. FLAGS FOUND (no extra box, directly under verdict)
     if !flags.is_empty() {
-        let mut flag_lines = Vec::new();
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "  {}FLAGS FOUND ({}){}",
+            theme.accent_bold,
+            flags.len(),
+            theme.reset
+        );
         for fl in &flags {
-            let safe = escape_terminal_text(fl, inner_width.saturating_sub(5));
-            for wrapped in wrap_text(&format!("[ok] {safe}"), inner_width) {
-                flag_lines.push((wrapped, theme.green));
+            let safe = escape_terminal_text(fl, effective_w.saturating_sub(10));
+            for wrapped in wrap_text(&format!("[ok] {safe}"), effective_w.saturating_sub(4)) {
+                let _ = writeln!(out, "    {}{wrapped}{}", theme.green, theme.reset);
             }
         }
-        let f_title = format!("FLAGS FOUND ({})", flags.len());
-        write_box(
-            &mut out,
-            &f_title,
-            &flag_lines,
-            box_width,
-            theme.crimson,
-            theme.pink_bold,
-            theme.reset,
-        );
     }
 
     // 3. FILE / TYPE / SHORT SHA-256
+    let _ = writeln!(out);
     if let Some(root) = report.artifacts.first() {
         let val_w = effective_w.saturating_sub(10).max(12);
         let short_name = shorten_middle(&report.root_name, val_w);
@@ -585,12 +555,8 @@ fn format_report(
             root.identification.primary.label,
             format_human_size(root.size)
         );
-        let short_sha = if is_deep && effective_w >= 76 {
-            root.hashes.sha256.clone()
-        } else {
-            let prefix: String = root.hashes.sha256.chars().take(16).collect();
-            format!("{prefix}...")
-        };
+        let prefix: String = root.hashes.sha256.chars().take(16).collect();
+        let short_sha = format!("{prefix}...");
         let _ = writeln!(
             out,
             "  {}File{}    {}{short_name}{}",
@@ -624,7 +590,7 @@ fn format_report(
     let inside_lines = summarize_inside(report);
     if !inside_lines.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "  {}INSIDE{}", theme.pink_bold, theme.reset);
+        let _ = writeln!(out, "  {}INSIDE{}", theme.accent_bold, theme.reset);
         for (line, is_flagged) in inside_lines {
             let col = if is_flagged {
                 theme.yellow
@@ -640,8 +606,8 @@ fn format_report(
     // 5. FINDINGS (severity, one plain sentence, offset; `Next:` only for medium and above)
     if !report.findings.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "  {}FINDINGS{}", theme.pink_bold, theme.reset);
-        let limit = if is_deep { 25 } else { 15 };
+        let _ = writeln!(out, "  {}FINDINGS{}", theme.accent_bold, theme.reset);
+        let limit = 25;
         for f in report.findings.iter().take(limit) {
             let sym = severity_symbol(f.severity);
             let (sev_label, sev_col) = match f.severity {
@@ -673,7 +639,7 @@ fn format_report(
                 let pad = " ".repeat(prefix_w);
                 let next_w = effective_w.saturating_sub(4 + prefix_w).max(16);
                 for wrapped in wrap_text(&format!("Next: {next}"), next_w) {
-                    let _ = writeln!(out, "    {pad}{}{wrapped}{}", theme.pink, theme.reset);
+                    let _ = writeln!(out, "    {pad}{}{wrapped}{}", theme.accent, theme.reset);
                 }
             }
         }
@@ -694,7 +660,7 @@ fn format_report(
         let _ = writeln!(
             out,
             "  {}COULD NOT OPEN / LIMITS{}",
-            theme.pink_bold, theme.reset
+            theme.accent_bold, theme.reset
         );
         for line in &report.summary.what_could_not_be_opened {
             for wrapped in wrap_text(&format!("- {line}"), effective_w.saturating_sub(4)) {
@@ -703,66 +669,7 @@ fn format_report(
         }
     }
 
-    // 7. DEEP-ONLY TECHNICAL DETAILS
-    if is_deep && let Some(root) = report.artifacts.first() {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "  {}DETAILS (--deep){}", theme.pink_bold, theme.reset);
-        let meta = format!(
-            "Mode: {} | Time: {} ms | Artifacts: {} | Findings: {}",
-            report.mode,
-            report.duration_ms,
-            report.artifacts.len(),
-            report.findings.len()
-        );
-        for wrapped in wrap_text(&meta, effective_w.saturating_sub(4)) {
-            let _ = writeln!(out, "    {}{wrapped}{}", theme.dim, theme.reset);
-        }
-        let ent = format!(
-            "Entropy: {:.2} bits/byte ({})",
-            root.entropy.overall, root.entropy.classification
-        );
-        for wrapped in wrap_text(&ent, effective_w.saturating_sub(4)) {
-            let _ = writeln!(out, "    {}{wrapped}{}", theme.dim, theme.reset);
-        }
-        let _ = writeln!(
-            out,
-            "    {}CRC32   {}{}",
-            theme.dim, root.hashes.crc32, theme.reset
-        );
-        let _ = writeln!(
-            out,
-            "    {}MD5     {}{}",
-            theme.dim, root.hashes.md5, theme.reset
-        );
-        let _ = writeln!(
-            out,
-            "    {}SHA-1   {}{}",
-            theme.dim, root.hashes.sha1, theme.reset
-        );
-        let decoded_previews: Vec<(&ArtifactRecord, String)> = report
-            .artifacts
-            .iter()
-            .skip(1)
-            .filter(|a| {
-                a.transformation_chain
-                    .last()
-                    .is_some_and(|s| s.method != "pdf_flate_stream")
-            })
-            .filter_map(|a| a.text_preview.as_ref().map(|t| (a, t.clone())))
-            .take(3)
-            .collect();
-        if !decoded_previews.is_empty() {
-            for (art, raw_preview) in decoded_previews {
-                let short = short_child_name(&report.root_name, &art.name);
-                let safe =
-                    escape_terminal_text(&raw_preview, effective_w.saturating_sub(20).min(100));
-                let rendered = highlight_flags(&safe, theme);
-                let _ = writeln!(out, "    {short}: \"{rendered}\"");
-            }
-        }
-    }
-
-    // 8. Footer disclaimer & hint
+    // 7. Footer disclaimer & hint
     let _ = writeln!(out);
     for wrapped in wrap_text(&verdict.disclaimer, text_w) {
         let _ = writeln!(out, "  {}{wrapped}{}", theme.dim, theme.reset);
@@ -878,37 +785,6 @@ fn summarize_inside(report: &InvestigationReport) -> Vec<(String, bool)> {
     out
 }
 
-fn write_box(
-    out: &mut String,
-    title: &str,
-    lines: &[(String, &str)],
-    box_width: usize,
-    border_col: &str,
-    title_col: &str,
-    reset: &str,
-) {
-    let inner = box_width.saturating_sub(2);
-    let title_part = format!("─ {title} ");
-    let title_w = display_width(&title_part);
-    let dashes = inner.saturating_sub(title_w);
-    let _ = writeln!(
-        out,
-        "{border_col}╭─ {reset}{title_col}{title}{reset}{border_col} {}╮{reset}",
-        "─".repeat(dashes)
-    );
-    let content_w = box_width.saturating_sub(4);
-    for (text, text_col) in lines {
-        let vis_w = display_width(text);
-        let pad = content_w.saturating_sub(vis_w);
-        let _ = writeln!(
-            out,
-            "{border_col}│{reset} {text_col}{text}{reset}{} {border_col}│{reset}",
-            " ".repeat(pad)
-        );
-    }
-    let _ = writeln!(out, "{border_col}╰{}╯{reset}", "─".repeat(inner));
-}
-
 fn wrap_text(s: &str, max_width: usize) -> Vec<String> {
     let w = max_width.max(12);
     let mut lines = Vec::new();
@@ -1022,29 +898,6 @@ fn escape_terminal_text(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Highlight validated `WORD{...}` flag tokens in terminal output.
-fn highlight_flags(s: &str, theme: ThemeAnsi) -> String {
-    if theme.green.is_empty() {
-        return s.to_string();
-    }
-    // Replace escaped whitespace markers with spaces of equal length so `\b`
-    // word boundaries still fire when a flag starts right after `\n`, `\r`, or `\t`.
-    let searchable = s
-        .replace("\\n", "  ")
-        .replace("\\r", "  ")
-        .replace("\\t", "  ");
-    let flags = viewpoint_core::strings::find_flags(&searchable);
-    if flags.is_empty() {
-        return s.to_string();
-    }
-    let mut out = s.to_string();
-    for fl in flags {
-        let replacement = format!("{}{fl}{}", theme.green, theme.reset);
-        out = out.replace(&fl, &replacement);
-    }
-    out
-}
-
 fn print_compact_row(
     path: &Path,
     fmt: &str,
@@ -1102,7 +955,7 @@ mod tests {
             stdin,
             Command::Investigate {
                 target: "-".to_string(),
-                mode: InvestigationMode::Default,
+                mode: InvestigationMode::Deep,
                 out: None,
             }
         );
@@ -1114,7 +967,7 @@ mod tests {
             Command::Compare {
                 a: "a".to_string(),
                 b: "b".to_string(),
-                mode: InvestigationMode::Default,
+                mode: InvestigationMode::Deep,
                 out: None,
             }
         );
@@ -1128,28 +981,22 @@ mod tests {
     }
 
     #[test]
-    fn escapes_terminal_control_chars_and_highlights_flags() {
+    fn escapes_terminal_control_chars() {
         let hostile = "ok\x1b[31mred\nFLAG{safe_preview_ok}";
         let escaped = escape_terminal_text(hostile, 100);
         assert!(!escaped.contains('\x1b'));
         assert!(escaped.contains("\\x1b[31m"));
         assert!(escaped.contains("\\n"));
-
-        let plain = highlight_flags(&escaped, ThemeAnsi::for_support(ColorSupport::None));
-        assert_eq!(plain, escaped);
-
-        let colored = highlight_flags(&escaped, ThemeAnsi::for_support(ColorSupport::TrueColor));
-        assert!(colored.contains("\x1b[1;32mFLAG{safe_preview_ok}\x1b[0m"));
     }
 
     #[test]
-    fn report_fits_widths_40_60_80_120_200_with_aligned_boxes_and_no_default_noise() {
+    fn report_fits_widths_40_60_80_120_200_with_no_verdict_or_flag_boxes() {
         let engine = default_engine();
         let report = engine.investigate_bytes(
             "notes.txt",
             None,
             b"Hello world! CTFlearn{demo_flag_123}\n".to_vec(),
-            InvestigationMode::Default,
+            InvestigationMode::Deep,
             None,
             None,
         );
@@ -1161,7 +1008,7 @@ mod tests {
             assert!(rendered.contains("CTFlearn{demo_flag_123}"));
             assert!(rendered.contains("FLAGS FOUND (1)"));
             assert!(!rendered.contains('\x1b'));
-            assert!(rendered.contains('╭') && rendered.contains('╯'));
+            assert!(!rendered.contains('╭') && !rendered.contains('╯'));
             // Removed from default CLI output:
             assert!(!rendered.contains("CRC32"));
             assert!(!rendered.contains("MD5"));
@@ -1170,9 +1017,9 @@ mod tests {
             assert!(!rendered.contains("Entropy"));
             assert!(!rendered.contains("Mode:"));
 
-            let verdict_pos = rendered.find("VERDICT").expect("verdict");
+            let verdict_pos = rendered.find("NO THREATS FOUND").expect("verdict");
             let flags_pos = rendered.find("FLAGS FOUND").expect("flags");
-            assert!(verdict_pos < flags_pos, "flags box must be under verdict");
+            assert!(verdict_pos < flags_pos, "flags must be under verdict");
 
             for line in rendered.lines() {
                 assert!(
@@ -1186,19 +1033,6 @@ mod tests {
                 "ordinary file report too long ({} lines):\n{rendered}",
                 rendered.lines().count()
             );
-
-            // Check that every box line has identical display width.
-            let box_widths: Vec<usize> = rendered
-                .lines()
-                .filter(|l| l.starts_with('╭') || l.starts_with('│') || l.starts_with('╰'))
-                .map(display_width)
-                .collect();
-            assert!(!box_widths.is_empty());
-            let first = box_widths[0];
-            assert!(
-                box_widths.iter().all(|&bw| bw == first),
-                "misaligned box widths at width {w}: {box_widths:?}\n{rendered}"
-            );
         }
     }
 
@@ -1210,7 +1044,7 @@ mod tests {
             "certificate.pdf",
             None,
             clean_pdf.to_vec(),
-            InvestigationMode::Default,
+            InvestigationMode::Deep,
             None,
             None,
         );
@@ -1226,7 +1060,7 @@ mod tests {
             "evil.pdf",
             None,
             js_pdf.to_vec(),
-            InvestigationMode::Default,
+            InvestigationMode::Deep,
             None,
             None,
         );
@@ -1239,7 +1073,7 @@ mod tests {
             "vacation.jpg",
             None,
             elf.to_vec(),
-            InvestigationMode::Default,
+            InvestigationMode::Deep,
             None,
             None,
         );

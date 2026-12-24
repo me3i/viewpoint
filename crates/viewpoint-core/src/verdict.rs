@@ -289,8 +289,7 @@ pub fn explain_finding(finding: &Finding) -> (String, String) {
     } else if t.contains("extension mismatch") {
         (
             "The file's real contents do not match its filename extension.".to_string(),
-            "Confirm the real file type shown under 'What is this?' before opening or sharing it."
-                .to_string(),
+            "Confirm the real file type shown under Type before opening or sharing it.".to_string(),
         )
     } else if t.contains("polyglot") {
         (

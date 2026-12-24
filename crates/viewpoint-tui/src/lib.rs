@@ -20,8 +20,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragr
 use ratatui::{Frame, Terminal};
 use viewpoint_analyzers::default_engine;
 use viewpoint_core::brand::{
-    BLUSH_PINK_256, BLUSH_PINK_RGB, BannerLineRole, CRIMSON_256, CRIMSON_RGB, ColorSupport,
-    DANGER_RED_256, DANGER_RED_RGB, WORDMARK_GRADIENT_256, WORDMARK_GRADIENT_RGB, display_width,
+    BannerLineRole, CRIMSON_256, CRIMSON_RGB, ColorSupport, DANGER_RED_256, DANGER_RED_RGB,
+    NEON_GREEN_256, NEON_GREEN_RGB, WORDMARK_GRADIENT_256, WORDMARK_GRADIENT_RGB, display_width,
     format_human_size, severity_symbol, short_child_name, shorten_middle, styled_banner_lines,
 };
 use viewpoint_core::verdict::{VerdictLevel, collect_flags, compute_verdict, explain_finding};
@@ -400,24 +400,7 @@ impl App {
             KeyCode::Char('e') if self.screen == Screen::Investigation && self.report.is_some() => {
                 self.show_export = true;
             }
-            KeyCode::Char('d') => {
-                self.mode = match self.mode {
-                    InvestigationMode::Default => InvestigationMode::Deep,
-                    InvestigationMode::Deep => InvestigationMode::Default,
-                };
-                self.status_msg = format!("Analysis mode set to {}", self.mode);
-                if self.screen == Screen::Investigation
-                    && let Some(path) = self
-                        .report
-                        .as_ref()
-                        .and_then(|r| r.root_path.as_ref())
-                        .map(PathBuf::from)
-                {
-                    let prev_tab = self.tab;
-                    self.investigate(&path);
-                    self.tab = prev_tab;
-                }
-            }
+            KeyCode::Char('d') => {}
             KeyCode::Char('h') if self.screen != Screen::Home => self.screen = Screen::Home,
             KeyCode::Char('b') | KeyCode::Char('i') => self.screen = Screen::Browser,
             KeyCode::Char('w') => {
@@ -443,11 +426,12 @@ impl App {
     }
 
     fn handle_home_key(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Enter => self.screen = Screen::Browser,
-            KeyCode::Char('r') if self.report.is_some() => self.screen = Screen::Investigation,
-            _ => {}
+        if code == KeyCode::Char('r') && self.report.is_some() {
+            self.screen = Screen::Investigation;
+            return;
         }
+        // Directly browse and open files from Home with no extra Enter step.
+        self.handle_browser_key(code);
     }
 
     fn handle_browser_key(&mut self, code: KeyCode) {
@@ -641,13 +625,13 @@ impl App {
         }
     }
 
-    fn pink(&self) -> Color {
+    fn accent(&self) -> Color {
         match self.color_support {
             ColorSupport::TrueColor => {
-                Color::Rgb(BLUSH_PINK_RGB.0, BLUSH_PINK_RGB.1, BLUSH_PINK_RGB.2)
+                Color::Rgb(NEON_GREEN_RGB.0, NEON_GREEN_RGB.1, NEON_GREEN_RGB.2)
             }
-            ColorSupport::Ansi256 => Color::Indexed(BLUSH_PINK_256),
-            ColorSupport::Ansi16 => Color::LightMagenta,
+            ColorSupport::Ansi256 => Color::Indexed(NEON_GREEN_256),
+            ColorSupport::Ansi16 => Color::LightGreen,
             ColorSupport::None => Color::Reset,
         }
     }
@@ -682,7 +666,7 @@ impl App {
             ColorSupport::Ansi256 => Color::Indexed(WORDMARK_GRADIENT_256[idx]),
             ColorSupport::Ansi16 => {
                 if idx < 3 {
-                    Color::LightMagenta
+                    Color::LightGreen
                 } else {
                     Color::White
                 }
@@ -710,7 +694,7 @@ impl App {
     fn accent_style(&self) -> Style {
         if self.color_support.enabled() {
             Style::default()
-                .fg(self.pink())
+                .fg(self.accent())
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().add_modifier(Modifier::BOLD)
@@ -766,7 +750,7 @@ impl App {
     fn highlight_style(&self) -> Style {
         if self.color_support.enabled() {
             Style::default()
-                .bg(self.pink())
+                .bg(self.accent())
                 .fg(Color::Black)
                 .add_modifier(Modifier::BOLD)
         } else {
@@ -784,11 +768,14 @@ impl App {
             )
         } else if !self.search_query.is_empty() && self.screen == Screen::Investigation {
             format!(
-                " Filter: '{}' (Esc clear)   ? help   / search   e export   d deep   h home   q quit",
+                " Filter: '{}' (Esc clear)   ? help   / search   e export   h home   q quit",
                 self.search_query
             )
+        } else if self.screen == Screen::Home {
+            " Up/Down move   Enter open   . hidden   w workspaces   y history   ? help   q quit"
+                .to_string()
         } else {
-            " ? help   / search   e export   d deep   h home   q quit".to_string()
+            " ? help   / search   e export   h home   q quit".to_string()
         };
 
         if self.screen == Screen::Home {
@@ -852,9 +839,8 @@ impl App {
         }
     }
 
-    fn render_home(&self, frame: &mut Frame<'_>, area: Rect) {
+    fn render_home(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let inner_w = area.width.saturating_sub(2) as usize;
-        let inner_h = area.height.saturating_sub(2) as usize;
         let styled = styled_banner_lines(inner_w);
         let max_banner_w = styled
             .iter()
@@ -863,10 +849,7 @@ impl App {
             .unwrap_or(0);
         let left_pad = " ".repeat(inner_w.saturating_sub(max_banner_w) / 2);
 
-        let mut lines = Vec::new();
-        if inner_h >= styled.len() + 6 {
-            lines.push(Line::from(""));
-        }
+        let mut banner_lines = Vec::new();
         for (b, role) in styled {
             let style = match role {
                 BannerLineRole::XMark => {
@@ -887,56 +870,20 @@ impl App {
                 BannerLineRole::Blank => Style::default(),
             };
             if role == BannerLineRole::Blank {
-                lines.push(Line::from(""));
+                banner_lines.push(Line::from(""));
             } else {
-                lines.push(Line::from(Span::styled(format!("{left_pad}{b}"), style)));
+                banner_lines.push(Line::from(Span::styled(format!("{left_pad}{b}"), style)));
             }
         }
-        lines.push(Line::from(""));
+        let banner_h = banner_lines.len() as u16;
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(banner_h + 1), Constraint::Min(5)])
+            .split(area);
 
-        let menu = if self.report.is_some() {
-            "[Enter] Browse   [r] Resume   [w] Workspaces   [y] History   [d] Deep"
-        } else {
-            "[Enter] Browse   [w] Workspaces   [y] History   [d] Deep   [?] Help"
-        };
-        let menu_pad = " ".repeat(inner_w.saturating_sub(display_width(menu)) / 2);
-        lines.push(Line::from(Span::styled(
-            format!("{menu_pad}{menu}"),
-            self.text_style(),
-        )));
-
-        if inner_h >= lines.len() + 3 {
-            lines.push(Line::from(""));
-            let recent_items: Vec<String> = if !self.recent.is_empty() {
-                self.recent.iter().take(2).cloned().collect()
-            } else {
-                self.history_entries
-                    .iter()
-                    .take(2)
-                    .map(|e| format!("{} ({})", e.root_name, e.format_label))
-                    .collect()
-            };
-            if !recent_items.is_empty() {
-                let title = "Recent:";
-                let tpad = " ".repeat(inner_w.saturating_sub(display_width(title)) / 2);
-                lines.push(Line::from(Span::styled(
-                    format!("{tpad}{title}"),
-                    self.accent_style(),
-                )));
-                for r in recent_items {
-                    let item = clip_plain(&r, inner_w.saturating_sub(6));
-                    let ipad = " ".repeat(inner_w.saturating_sub(display_width(&item)) / 2);
-                    lines.push(Line::from(Span::styled(
-                        format!("{ipad}{item}"),
-                        self.dim_style(),
-                    )));
-                }
-            }
-        }
-
-        let body = Paragraph::new(lines)
-            .block(self.rounded_block(Span::styled(" VIEWPOINT v1.1 ", self.accent_style())));
-        frame.render_widget(body, area);
+        let banner = Paragraph::new(banner_lines);
+        frame.render_widget(banner, chunks[0]);
+        self.render_browser(frame, chunks[1]);
     }
 
     fn render_workspaces(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1311,56 +1258,36 @@ impl App {
                     VerdictLevel::Suspicious => self.yellow_style(),
                     VerdictLevel::NoThreatsFound => self.green_style(),
                 };
-                let b_style = self.border_style();
 
-                // 1. Verdict first (rounded border inline box)
-                let box_w = text_w.clamp(24, 68);
-                let inner_w = box_w.saturating_sub(4);
-                let v_title = "─ VERDICT ";
-                let v_dashes = box_w.saturating_sub(2 + display_width(v_title));
-                out.push(Line::from(vec![
-                    Span::styled(" ╭─ ", b_style),
-                    Span::styled("VERDICT", accent),
-                    Span::styled(format!(" {}╮", "─".repeat(v_dashes)), b_style),
-                ]));
-                let v_text = format!("{} {}", verdict.level.symbol(), verdict.level.label());
-                let v_pad = " ".repeat(inner_w.saturating_sub(display_width(&v_text)));
-                out.push(Line::from(vec![
-                    Span::styled(" │ ", b_style),
-                    Span::styled(v_text, v_style),
-                    Span::styled(format!("{v_pad} │"), b_style),
-                ]));
-                out.push(Line::from(Span::styled(
-                    format!(" ╰{}╯", "─".repeat(box_w.saturating_sub(2))),
-                    b_style,
-                )));
-
-                // 2. Flags box (rounded, directly under verdict when present)
-                if !flags.is_empty() {
-                    let f_title = format!("FLAGS FOUND ({})", flags.len());
-                    let f_hdr = format!("─ {f_title} ");
-                    let f_dashes = box_w.saturating_sub(2 + display_width(&f_hdr));
-                    out.push(Line::from(vec![
-                        Span::styled(" ╭─ ", b_style),
-                        Span::styled(f_title, accent),
-                        Span::styled(format!(" {}╮", "─".repeat(f_dashes)), b_style),
-                    ]));
-                    for fl in flags.iter().take(3) {
-                        let txt = format!("[ok] {}", clip_plain(fl, inner_w.saturating_sub(5)));
-                        let pad = " ".repeat(inner_w.saturating_sub(display_width(&txt)));
-                        out.push(Line::from(vec![
-                            Span::styled(" │ ", b_style),
-                            Span::styled(txt, self.green_style()),
-                            Span::styled(format!("{pad} │"), b_style),
-                        ]));
+                // 1. Verdict first (no extra box)
+                let v_text = format!(" {} {}", verdict.level.symbol(), verdict.level.label());
+                out.push(Line::from(Span::styled(v_text, v_style)));
+                if verdict.level != VerdictLevel::NoThreatsFound {
+                    for r in verdict.reasons.iter().take(3) {
+                        out.push(Line::from(Span::styled(
+                            format!("   - {}", clip_plain(r, text_w.saturating_sub(4))),
+                            self.text_style(),
+                        )));
                     }
+                }
+
+                // 2. Flags found (no extra box, directly under verdict when present)
+                if !flags.is_empty() {
+                    out.push(Line::from(""));
                     out.push(Line::from(Span::styled(
-                        format!(" ╰{}╯", "─".repeat(box_w.saturating_sub(2))),
-                        b_style,
+                        format!("  FLAGS FOUND ({})", flags.len()),
+                        accent,
                     )));
+                    for fl in flags.iter().take(4) {
+                        out.push(Line::from(Span::styled(
+                            format!("    [ok] {}", clip_plain(fl, text_w.saturating_sub(10))),
+                            self.green_style(),
+                        )));
+                    }
                 }
 
                 // 3. File & Type (hashes moved to METADATA tab)
+                out.push(Line::from(""));
                 if let Some(root) = report.artifacts.first() {
                     let fname = shorten_middle(&report.root_name, text_w.saturating_sub(8));
                     let ftype = format!(
@@ -1849,7 +1776,10 @@ mod tests {
             let mut app = App::new(None, InvestigationMode::Default);
             terminal.draw(|f| app.render(f)).expect("draw");
             let text = buffer_text(&terminal);
-            assert!(text.contains("VIEWPOINT"), "missing VIEWPOINT at {w}x{h}");
+            assert!(
+                text.contains("Browser:"),
+                "missing inline browser on Home at {w}x{h}:\n{text}"
+            );
             assert!(
                 text.contains("G O D ' S   E Y E") || text.contains("GOD'S EYE"),
                 "missing GOD'S EYE at {w}x{h}:\n{text}"
@@ -1890,7 +1820,7 @@ mod tests {
         assert!(ov.contains('╭') && ov.contains('╯'));
         assert!(!ov.contains("+--"));
         assert!(!ov.contains("CRC32"));
-        assert!(ov.contains("? help   / search   e export   d deep   h home   q quit"));
+        assert!(ov.contains("? help   / search   e export   h home   q quit"));
 
         // Help overlay (`?`)
         app.handle_key_event(KeyEvent::from(KeyCode::Char('?')));

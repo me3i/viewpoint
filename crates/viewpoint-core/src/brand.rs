@@ -16,24 +16,24 @@ pub const DANGER_RED_RGB: (u8, u8, u8) = (0xFF, 0x4D, 0x4D);
 /// Closest xterm-256 color index to `#FF4D4D` (`#ff5f5f`).
 pub const DANGER_RED_256: u8 = 203;
 
-/// Blush pink branding color (`#F4A7B9`).
-pub const BLUSH_PINK_RGB: (u8, u8, u8) = (0xF4, 0xA7, 0xB9);
+/// Neon green branding color (`#39FF14`).
+pub const NEON_GREEN_RGB: (u8, u8, u8) = (0x39, 0xFF, 0x14);
 
-/// Closest xterm-256 color index to `#F4A7B9` (`#ffafaf`).
-pub const BLUSH_PINK_256: u8 = 217;
+/// Closest xterm-256 color index to neon green `#39FF14` (`#00ff00`).
+pub const NEON_GREEN_256: u8 = 46;
 
-/// Pink-to-white gradient stops for the wordmark (RGB).
+/// Neon-green-to-white gradient stops for the wordmark (RGB).
 pub const WORDMARK_GRADIENT_RGB: [(u8, u8, u8); 6] = [
-    (0xF4, 0xA7, 0xB9), // row 0: #F4A7B9 blush pink
-    (0xF6, 0xB7, 0xC6), // row 1
-    (0xF8, 0xC8, 0xD3), // row 2
-    (0xFA, 0xDA, 0xE2), // row 3
-    (0xFD, 0xEC, 0xF0), // row 4
+    (0x39, 0xFF, 0x14), // row 0: #39FF14 neon green
+    (0x66, 0xFF, 0x4A), // row 1
+    (0x8C, 0xFF, 0x7A), // row 2
+    (0xB3, 0xFF, 0xA6), // row 3
+    (0xD9, 0xFF, 0xD1), // row 4
     (0xFF, 0xFF, 0xFF), // row 5: #FFFFFF white
 ];
 
-/// Pink-to-white gradient stops for the wordmark (xterm-256).
-pub const WORDMARK_GRADIENT_256: [u8; 6] = [217, 218, 224, 224, 225, 231];
+/// Neon-green-to-white gradient stops for the wordmark (xterm-256).
+pub const WORDMARK_GRADIENT_256: [u8; 6] = [46, 82, 119, 156, 193, 231];
 
 /// Tagline displayed alongside the VIEWPOINT banner.
 pub const TAGLINE: &str = "GOD'S EYE";
@@ -103,9 +103,9 @@ impl ColorSupport {
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeAnsi {
     pub crimson: &'static str,
-    pub pink: &'static str,
-    pub pink_bold: &'static str,
-    pub pink_bg: &'static str,
+    pub accent: &'static str,
+    pub accent_bold: &'static str,
+    pub accent_bg: &'static str,
     pub white: &'static str,
     pub red: &'static str,
     pub yellow: &'static str,
@@ -121,9 +121,9 @@ impl ThemeAnsi {
         match support {
             ColorSupport::None => Self {
                 crimson: "",
-                pink: "",
-                pink_bold: "",
-                pink_bg: "",
+                accent: "",
+                accent_bold: "",
+                accent_bg: "",
                 white: "",
                 red: "",
                 yellow: "",
@@ -134,9 +134,9 @@ impl ThemeAnsi {
             },
             ColorSupport::Ansi16 => Self {
                 crimson: "\x1b[31m",
-                pink: "\x1b[95m",
-                pink_bold: "\x1b[1;95m",
-                pink_bg: "\x1b[1;30;105m",
+                accent: "\x1b[92m",
+                accent_bold: "\x1b[1;92m",
+                accent_bg: "\x1b[1;30;102m",
                 white: "\x1b[97m",
                 red: "\x1b[1;91m",
                 yellow: "\x1b[1;33m",
@@ -144,14 +144,14 @@ impl ThemeAnsi {
                 dim: "\x1b[2;37m",
                 reset: "\x1b[0m",
                 wordmark_gradient: [
-                    "\x1b[95m", "\x1b[95m", "\x1b[95m", "\x1b[97m", "\x1b[97m", "\x1b[97m",
+                    "\x1b[92m", "\x1b[92m", "\x1b[92m", "\x1b[97m", "\x1b[97m", "\x1b[97m",
                 ],
             },
             ColorSupport::Ansi256 => Self {
                 crimson: "\x1b[38;5;124m",
-                pink: "\x1b[38;5;217m",
-                pink_bold: "\x1b[1;38;5;217m",
-                pink_bg: "\x1b[1;30;48;5;217m",
+                accent: "\x1b[38;5;46m",
+                accent_bold: "\x1b[1;38;5;46m",
+                accent_bg: "\x1b[1;30;48;5;46m",
                 white: "\x1b[97m",
                 red: "\x1b[1;38;5;203m",
                 yellow: "\x1b[1;33m",
@@ -159,19 +159,19 @@ impl ThemeAnsi {
                 dim: "\x1b[2;37m",
                 reset: "\x1b[0m",
                 wordmark_gradient: [
-                    "\x1b[38;5;217m",
-                    "\x1b[38;5;218m",
-                    "\x1b[38;5;224m",
-                    "\x1b[38;5;224m",
-                    "\x1b[38;5;225m",
+                    "\x1b[38;5;46m",
+                    "\x1b[38;5;82m",
+                    "\x1b[38;5;119m",
+                    "\x1b[38;5;156m",
+                    "\x1b[38;5;193m",
                     "\x1b[38;5;231m",
                 ],
             },
             ColorSupport::TrueColor => Self {
                 crimson: "\x1b[38;2;192;48;58m",
-                pink: "\x1b[38;2;244;167;185m",
-                pink_bold: "\x1b[1;38;2;244;167;185m",
-                pink_bg: "\x1b[1;30;48;2;244;167;185m",
+                accent: "\x1b[38;2;57;255;20m",
+                accent_bold: "\x1b[1;38;2;57;255;20m",
+                accent_bg: "\x1b[1;30;48;2;57;255;20m",
                 white: "\x1b[97m",
                 red: "\x1b[1;38;2;255;77;77m",
                 yellow: "\x1b[1;33m",
@@ -179,11 +179,11 @@ impl ThemeAnsi {
                 dim: "\x1b[2;37m",
                 reset: "\x1b[0m",
                 wordmark_gradient: [
-                    "\x1b[38;2;244;167;185m",
-                    "\x1b[38;2;246;183;198m",
-                    "\x1b[38;2;248;200;211m",
-                    "\x1b[38;2;250;218;226m",
-                    "\x1b[38;2;253;236;240m",
+                    "\x1b[38;2;57;255;20m",
+                    "\x1b[38;2;102;255;74m",
+                    "\x1b[38;2;140;255;122m",
+                    "\x1b[38;2;179;255;166m",
+                    "\x1b[38;2;217;255;209m",
                     "\x1b[38;2;255;255;255m",
                 ],
             },
@@ -560,12 +560,12 @@ mod tests {
     }
 
     #[test]
-    fn theme_uses_crimson_borders_bright_red_danger_and_blush_pink() {
+    fn theme_uses_crimson_borders_bright_red_danger_and_neon_green() {
         let tc = ThemeAnsi::for_support(ColorSupport::TrueColor);
         assert_eq!(tc.crimson, "\x1b[38;2;192;48;58m");
         assert_eq!(tc.red, "\x1b[1;38;2;255;77;77m");
-        assert_eq!(tc.pink, "\x1b[38;2;244;167;185m");
-        assert_eq!(tc.wordmark_gradient[0], "\x1b[38;2;244;167;185m");
+        assert_eq!(tc.accent, "\x1b[38;2;57;255;20m");
+        assert_eq!(tc.wordmark_gradient[0], "\x1b[38;2;57;255;20m");
         assert_eq!(tc.wordmark_gradient[5], "\x1b[38;2;255;255;255m");
     }
 
