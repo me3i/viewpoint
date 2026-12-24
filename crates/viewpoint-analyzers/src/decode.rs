@@ -556,7 +556,7 @@ fn decode_url_percent(input: &str) -> Option<Vec<u8>> {
         out.push(bytes[i]);
         i += 1;
     }
-    if decoded_count >= 2 { Some(out) } else { None }
+    if decoded_count >= 1 { Some(out) } else { None }
 }
 
 fn decode_html_entities(input: &str) -> Option<Vec<u8>> {
@@ -606,63 +606,62 @@ fn decode_escapes(input: &str) -> Option<Vec<u8>> {
     if !input.contains("\\u") && !input.contains("\\x") {
         return None;
     }
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
+    let mut out = Vec::with_capacity(input.len());
+    let mut chars = input.char_indices().peekable();
     let mut replaced = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'u' if i + 5 < bytes.len() => {
-                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6])
-                        && let Ok(code) = u32::from_str_radix(hex, 16)
-                        && let Some(ch) = char::from_u32(code)
+    let mut utf8_buf = [0u8; 4];
+
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\\'
+            && let Some(&(_, next_ch)) = chars.peek()
+        {
+            match next_ch {
+                'u' if i + 6 <= input.len() && input.is_char_boundary(i + 6) => {
+                    if let Ok(code) = u32::from_str_radix(&input[i + 2..i + 6], 16)
+                        && let Some(decoded) = char::from_u32(code)
                     {
-                        out.push(ch);
-                        i += 6;
+                        out.extend_from_slice(decoded.encode_utf8(&mut utf8_buf).as_bytes());
+                        for _ in 0..5 {
+                            chars.next();
+                        }
                         replaced += 1;
                         continue;
                     }
                 }
-                b'x' if i + 3 < bytes.len() => {
-                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 4])
-                        && let Ok(code) = u8::from_str_radix(hex, 16)
-                    {
-                        out.push(code as char);
-                        i += 4;
+                'x' if i + 4 <= input.len() && input.is_char_boundary(i + 4) => {
+                    if let Ok(byte) = u8::from_str_radix(&input[i + 2..i + 4], 16) {
+                        out.push(byte);
+                        for _ in 0..3 {
+                            chars.next();
+                        }
                         replaced += 1;
                         continue;
                     }
                 }
-                b'n' => {
-                    out.push('\n');
-                    i += 2;
+                'n' => {
+                    out.push(b'\n');
+                    chars.next();
                     replaced += 1;
                     continue;
                 }
-                b't' => {
-                    out.push('\t');
-                    i += 2;
+                't' => {
+                    out.push(b'\t');
+                    chars.next();
                     replaced += 1;
                     continue;
                 }
-                b'r' => {
-                    out.push('\r');
-                    i += 2;
+                'r' => {
+                    out.push(b'\r');
+                    chars.next();
                     replaced += 1;
                     continue;
                 }
                 _ => {}
             }
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
     }
-    if replaced >= 2 {
-        Some(out.into_bytes())
-    } else {
-        None
-    }
+    if replaced >= 2 { Some(out) } else { None }
 }
 
 fn decode_morse(input: &str) -> Option<Vec<u8>> {
@@ -927,5 +926,73 @@ mod tests {
                 .is_empty()
         );
         let _ = run_decode(&[0xff, 0x00, 0xfe, 0x01], InvestigationMode::Deep);
+    }
+
+    #[test]
+    fn decodes_url_single_percent_and_utf8_escapes() {
+        // Single %20 percent escape must decode (previously required >= 2).
+        let url_out = decode_url_percent("hello%20world").expect("single %20");
+        assert_eq!(url_out, b"hello world");
+
+        // Multibyte UTF-8 literal 'é' + \u0041 + \x21 must stay valid UTF-8 (no mojibake).
+        let esc_out = decode_escapes("café\\u0041\\x21").expect("utf8 escapes");
+        assert_eq!(std::str::from_utf8(&esc_out).expect("valid utf8"), "caféA!");
+    }
+
+    #[test]
+    fn decodes_base64url_base32_binary_html_morse_and_rot47() {
+        // Base64URL with '-' / '_' in the encoded alphabet
+        let encoded_u = URL_SAFE_NO_PAD.encode(b"\xfb\xff\xfehello");
+        assert!(encoded_u.contains('-') || encoded_u.contains('_'));
+        let b64u = decode_base64url(&encoded_u).expect("base64url");
+        assert_eq!(b64u, b"\xfb\xff\xfehello");
+
+        // Base32 ("JBSWY3DPEBLW64TMMQ======" -> "Hello World")
+        let b32 = decode_base32("JBSWY3DPEBLW64TMMQ======").expect("base32");
+        assert_eq!(b32, b"Hello World");
+
+        // Binary ("Hello")
+        let bin =
+            decode_binary_bits("01001000 01100101 01101100 01101100 01101111").expect("binary");
+        assert_eq!(bin, b"Hello");
+
+        // HTML entities
+        let html = decode_html_entities("a &lt; b &amp; c &gt; d").expect("html entities");
+        assert_eq!(html, b"a < b & c > d");
+
+        // Morse ("HELLO")
+        let morse = decode_morse(".... . .-.. .-.. ---").expect("morse");
+        assert_eq!(morse, b"HELLO");
+
+        // ROT47 round-trip
+        let s = "FLAG{rot47_ok!}";
+        let enc = apply_rot47(s);
+        assert_eq!(apply_rot47(&enc), s);
+        let c_dec = apply_caesar("khoor", 3);
+        assert_eq!(c_dec, "hello");
+    }
+
+    #[test]
+    fn bounded_zlib_gzip_and_deflate_roundtrip() {
+        use flate2::Compression;
+        use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+        use std::io::Write;
+
+        let msg = b"compressed forensic payload ok!";
+
+        let mut ze = ZlibEncoder::new(Vec::new(), Compression::default());
+        ze.write_all(msg).expect("z write");
+        let z = ze.finish().expect("z finish");
+        assert_eq!(bounded_zlib(&z, 1024).as_deref(), Some(msg.as_slice()));
+
+        let mut ge = GzEncoder::new(Vec::new(), Compression::default());
+        ge.write_all(msg).expect("g write");
+        let g = ge.finish().expect("g finish");
+        assert_eq!(bounded_gzip(&g, 1024).as_deref(), Some(msg.as_slice()));
+
+        let mut de = DeflateEncoder::new(Vec::new(), Compression::default());
+        de.write_all(msg).expect("d write");
+        let d = de.finish().expect("d finish");
+        assert_eq!(bounded_deflate(&d, 1024).as_deref(), Some(msg.as_slice()));
     }
 }
