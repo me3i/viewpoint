@@ -1,9 +1,10 @@
 # VIEWPOINT Progress
 
 ## Current Stage
-Stage 3 groups (1) and (2) complete (Office/EPUB/JSON/XML/HTML + GIF/BMP/TIFF/WebP/steganography/LSB). All checks and 76 tests passing.
+Stage 3 groups (1), (2), and (3) complete (Office/EPUB/JSON/XML/HTML + GIF/BMP/TIFF/WebP/steganography/LSB + PCAPNG/TCP stream reassembly/DNS/HTTP/TLS/credentials/file extraction). All checks and 81 tests passing.
 
 ## Done
+- **Stage 3 Group (3) Network & PCAPNG:** Full PCAPNG container parsing (LE/BE SHB, IDB, EPB, SPB, NRB, ISB), L2/L3/L4 decoding (Ethernet+VLAN, Raw IP, Loopback, SLL/SLL2, IPv4, IPv6, TCP, UDP), TCP stream reassembly with out-of-order, duplicate, overlapping (consistent & conflicting), and gap reporting, DNS (UDP & TCP with compression pointers), HTTP/1.x (keep-alive, chunked, multipart upload, file extraction), TLS ClientHello/ServerHello metadata (SNI, ALPN, versions), and plaintext credential detection (Basic, Bearer, form password, FTP USER/PASS, SMTP AUTH PLAIN). Verified with 5 synthetic E2E tests including ordinary traffic producing no high findings.
 - **Fresh Reviewer Audit (`9e3c74f`):** Checked every doc claim against code and tests; corrected all tracking docs.
 - **Mature Crate Migration (`9cb7bfc`):** `sha2`/`md-5`/`sha1`/`sha3`/`blake2`/`blake3`/`hmac`, `rusqlite`, `clap`, `ratatui` + `crossterm`. Zero `unsafe` in application crates.
 - **Live PTY TUI Verification (`1263beb`):** Verified in an 80×24 Python PTY; fixed tab preservation on deep toggle, footer truncation at 80×24, and cursor restore.
