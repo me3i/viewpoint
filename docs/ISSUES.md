@@ -18,7 +18,7 @@
 - **CLI summary & safety:** Added escaped decoded text preview (neutralizing ANSI ESC / control chars), flag pattern highlighting (color-aware), `compare --out <dir>`, and `SIGINT` handler (exit code `130`). Tested.
 - **Remaining unit tests:** Added tests for `engine.rs`, `viewpoint-report` (`render_json`/`render_markdown`/`render_html`/`write_bundle`), `strings.rs` (UTF-16BE + odd-aligned UTF-16LE), `png.rs` (`zTXt`, `pHYs`, `tIME`, bad CRC), and `jpeg.rs` (SOS byte-stuffing/RST).
 
-## Remaining Limitations (Deferred to Stage 3)
+## Remaining Limitations (Offline Environment)
 - `ratatui`/`crossterm` sends DSR `\x1b[6n` on startup, which expects a terminal emulator responding with `\x1b[row;colR`.
 - Bounded decompressors in `decode.rs` reject outputs exceeding `max_out` rather than emitting truncated partial streams.
-- Full parsers for media containers, Office/EPUB archives, PCAPNG, Mach-O/WASM, and full TCP stream reassembly remain scheduled for Stage 3.
+- Full payload decompression for **BZIP2**, **XZ (LZMA2)**, **Zstandard (FSE/Huffman compressed blocks)**, **7z (LZMA/LZMA2)**, **RAR**, and **CAB (MSZIP/LZX)** is not implemented offline because the required codec crates are not present in the local Cargo cache. All of these formats are identified and their container headers/footers/CRCs/metadata are parsed honestly, with `unresolved` notes emitted. (Zstd Raw/RLE frames are natively decompressed.)

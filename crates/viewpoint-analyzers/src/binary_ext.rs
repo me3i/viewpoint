@@ -37,6 +37,61 @@ pub fn is_wasm(data: &[u8]) -> bool {
     data.len() >= 8 && &data[0..4] == b"\x00asm"
 }
 
+/// Returns `true` if `data` looks like a JVM `.class` bytecode file (`CAFEBABE` with major >= 45).
+#[must_use]
+pub fn is_java_class(data: &[u8]) -> bool {
+    if data.len() < 10 || &data[0..4] != b"\xCA\xFE\xBA\xBE" {
+        return false;
+    }
+    let major = u16::from_be_bytes([data[6], data[7]]);
+    major >= 45
+}
+
+/// Parse JVM `.class` header metadata (class version, JDK release, constant pool size).
+pub fn analyze_java_class(data: &[u8], out: &mut AnalyzerOutput) {
+    if !is_java_class(data) {
+        return;
+    }
+    let minor = u16::from_be_bytes([data[4], data[5]]);
+    let major = u16::from_be_bytes([data[6], data[7]]);
+    let cp_count = u16::from_be_bytes([data[8], data[9]]);
+    let jdk = match major {
+        45 => "JDK 1.1",
+        46 => "JDK 1.2",
+        47 => "JDK 1.3",
+        48 => "JDK 1.4",
+        49 => "Java 5",
+        50 => "Java 6",
+        51 => "Java 7",
+        52 => "Java 8",
+        55 => "Java 11",
+        61 => "Java 17",
+        65 => "Java 21",
+        69 => "Java 25",
+        _ => "other",
+    };
+    out.metadata.push(MetadataEntry {
+        group: "java_class".to_string(),
+        key: "version".to_string(),
+        value: format!("{major}.{minor} ({jdk})"),
+        offset: Some(4),
+    });
+    out.metadata.push(MetadataEntry {
+        group: "java_class".to_string(),
+        key: "constant_pool_entries".to_string(),
+        value: cp_count.saturating_sub(1).to_string(),
+        offset: Some(8),
+    });
+    out.structure.push(StructureNode {
+        name: "class_header".to_string(),
+        offset: 0,
+        size: 10,
+        detail: format!("{jdk} cp_count={cp_count}"),
+        status: Some("valid".to_string()),
+        children: Vec::new(),
+    });
+}
+
 /// Analyze a thin or fat/universal Mach-O binary.
 pub fn analyze_macho(data: &[u8], out: &mut AnalyzerOutput) {
     if data.len() < 8 {
@@ -1071,5 +1126,20 @@ mod tests {
         let mut fat = vec![0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x02]; // 2 arch slices
         fat.resize(48, 0);
         assert!(is_macho(&fat));
+    }
+
+    #[test]
+    fn parses_java_class_header() {
+        let cls = vec![0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D, 0x00, 0x10]; // Java 17, cp=16
+        assert!(is_java_class(&cls));
+        let mut out = AnalyzerOutput::default();
+        analyze_java_class(&cls, &mut out);
+        assert!(out.metadata.iter().any(|m| m.value.contains("Java 17")));
+        assert!(
+            out.metadata
+                .iter()
+                .any(|m| m.key == "constant_pool_entries" && m.value == "15")
+        );
+        assert!(!out.findings.iter().any(|f| f.severity >= Severity::High));
     }
 }

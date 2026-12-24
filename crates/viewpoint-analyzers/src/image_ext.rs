@@ -28,7 +28,7 @@ impl Analyzer for ExtendedImageAnalyzer {
 
     fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
         let id = ctx.identification.primary.id.as_str();
-        matches!(id, "gif" | "bmp" | "tiff" | "webp")
+        matches!(id, "gif" | "bmp" | "tiff" | "webp" | "ico" | "psd")
     }
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
@@ -38,10 +38,104 @@ impl Analyzer for ExtendedImageAnalyzer {
             "bmp" => analyze_bmp(ctx.data, ctx.name, ctx.mode, &mut out),
             "tiff" => analyze_tiff(ctx.data, ctx.name, &mut out),
             "webp" => analyze_webp(ctx.data, ctx.name, &mut out),
+            "ico" => analyze_ico(ctx.data, &mut out),
+            "psd" => analyze_psd(ctx.data, &mut out),
             _ => {}
         }
         out
     }
+}
+
+fn analyze_ico(data: &[u8], out: &mut AnalyzerOutput) {
+    if data.len() < 6 || !data.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return;
+    }
+    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+    out.metadata.push(MetadataEntry {
+        group: "ico".to_string(),
+        key: "icon_count".to_string(),
+        value: count.to_string(),
+        offset: Some(4),
+    });
+    for i in 0..count.min(32) {
+        let e = 6 + i * 16;
+        if e + 16 > data.len() {
+            break;
+        }
+        let w = if data[e] == 0 {
+            256u32
+        } else {
+            u32::from(data[e])
+        };
+        let h = if data[e + 1] == 0 {
+            256u32
+        } else {
+            u32::from(data[e + 1])
+        };
+        let bpp = u16::from_le_bytes([data[e + 6], data[e + 7]]);
+        let size = u32::from_le_bytes([data[e + 8], data[e + 9], data[e + 10], data[e + 11]]);
+        let off = u32::from_le_bytes([data[e + 12], data[e + 13], data[e + 14], data[e + 15]]);
+        let is_png = data
+            .get(off as usize..(off as usize).saturating_add(8))
+            .is_some_and(|s| s.starts_with(b"\x89PNG\r\n\x1a\n"));
+        out.structure.push(StructureNode {
+            name: format!("icon_{i}"),
+            offset: u64::from(off),
+            size: u64::from(size),
+            detail: format!("{w}x{h} {bpp}bpp{}", if is_png { " (PNG)" } else { "" }),
+            status: Some("valid".to_string()),
+            children: Vec::new(),
+        });
+    }
+}
+
+fn analyze_psd(data: &[u8], out: &mut AnalyzerOutput) {
+    if data.len() < 26 || !data.starts_with(b"8BPS") {
+        return;
+    }
+    let version = u16::from_be_bytes([data[4], data[5]]);
+    let channels = u16::from_be_bytes([data[12], data[13]]);
+    let height = u32::from_be_bytes([data[14], data[15], data[16], data[17]]);
+    let width = u32::from_be_bytes([data[18], data[19], data[20], data[21]]);
+    let depth = u16::from_be_bytes([data[22], data[23]]);
+    let color_mode = u16::from_be_bytes([data[24], data[25]]);
+    let mode_name = match color_mode {
+        0 => "Bitmap",
+        1 => "Grayscale",
+        2 => "Indexed",
+        3 => "RGB",
+        4 => "CMYK",
+        7 => "Multichannel",
+        8 => "Duotone",
+        9 => "Lab",
+        _ => "unknown",
+    };
+    out.metadata.push(MetadataEntry {
+        group: "psd".to_string(),
+        key: "version".to_string(),
+        value: if version == 2 { "PSB (v2)" } else { "PSD (v1)" }.to_string(),
+        offset: Some(4),
+    });
+    out.metadata.push(MetadataEntry {
+        group: "psd".to_string(),
+        key: "dimensions".to_string(),
+        value: format!("{width}x{height}"),
+        offset: Some(14),
+    });
+    out.metadata.push(MetadataEntry {
+        group: "psd".to_string(),
+        key: "format".to_string(),
+        value: format!("{channels}ch, {depth}-bit, {mode_name}"),
+        offset: Some(12),
+    });
+    out.structure.push(StructureNode {
+        name: "psd_header".to_string(),
+        offset: 0,
+        size: 26,
+        detail: format!("{width}x{height} {mode_name}"),
+        status: Some("valid".to_string()),
+        children: Vec::new(),
+    });
 }
 
 fn analyze_gif(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
@@ -938,5 +1032,45 @@ mod tests {
         let out = run_img("photo.bmp", &bmp, InvestigationMode::Deep);
         assert!(out.findings.iter().all(|f| f.severity < Severity::High));
         assert!(out.extracted.is_empty());
+    }
+
+    #[test]
+    fn parses_ico_and_psd_headers() {
+        let mut ico = vec![0x00, 0x00, 0x01, 0x00, 0x01, 0x00];
+        ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&64u32.to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        let mut out_ico = AnalyzerOutput::default();
+        analyze_ico(&ico, &mut out_ico);
+        assert!(
+            out_ico
+                .metadata
+                .iter()
+                .any(|m| m.key == "icon_count" && m.value == "1")
+        );
+        assert!(
+            out_ico
+                .structure
+                .iter()
+                .any(|s| s.detail.contains("16x16 32bpp"))
+        );
+
+        let mut psd = vec![0u8; 26];
+        psd[0..4].copy_from_slice(b"8BPS");
+        psd[4..6].copy_from_slice(&1u16.to_be_bytes());
+        psd[12..14].copy_from_slice(&3u16.to_be_bytes()); // RGB channels
+        psd[14..18].copy_from_slice(&100u32.to_be_bytes()); // height
+        psd[18..22].copy_from_slice(&200u32.to_be_bytes()); // width
+        psd[22..24].copy_from_slice(&8u16.to_be_bytes()); // depth
+        psd[24..26].copy_from_slice(&3u16.to_be_bytes()); // RGB mode
+        let mut out_psd = AnalyzerOutput::default();
+        analyze_psd(&psd, &mut out_psd);
+        assert!(
+            out_psd
+                .metadata
+                .iter()
+                .any(|m| m.key == "dimensions" && m.value == "200x100")
+        );
+        assert!(out_psd.metadata.iter().any(|m| m.value.contains("RGB")));
     }
 }

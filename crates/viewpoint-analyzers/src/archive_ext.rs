@@ -9,10 +9,20 @@ const MAX_XZ_INDEX_RECORDS: usize = 1024;
 const MAX_7Z_NEXT_HEADER: usize = 4 * 1024 * 1024;
 const MAX_7Z_FILES_LIST: usize = 256;
 
-/// Returns `true` if `data` matches a BZIP2, XZ, Zstandard, or 7z signature.
+/// Returns `true` if `data` matches a BZIP2, XZ, Zstandard, 7z, RAR, or CAB signature.
 #[must_use]
 pub fn is_extended_archive(data: &[u8]) -> bool {
-    is_bzip2(data) || is_xz(data) || is_zstd(data) || is_7z(data)
+    is_bzip2(data) || is_xz(data) || is_zstd(data) || is_7z(data) || is_rar(data) || is_cab(data)
+}
+
+#[must_use]
+pub fn is_rar(data: &[u8]) -> bool {
+    data.len() >= 7 && data.starts_with(b"Rar!\x1a\x07")
+}
+
+#[must_use]
+pub fn is_cab(data: &[u8]) -> bool {
+    data.len() >= 36 && data.starts_with(b"MSCF")
 }
 
 #[must_use]
@@ -39,7 +49,7 @@ pub fn is_7z(data: &[u8]) -> bool {
     data.len() >= 6 && data.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
 }
 
-/// Dispatch to the matching BZIP2, XZ, Zstandard, or 7z analyzer.
+/// Dispatch to the matching BZIP2, XZ, Zstandard, 7z, RAR, or CAB analyzer.
 pub fn analyze_extended_archive(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
     if is_bzip2(data) {
         analyze_bzip2(data, out);
@@ -49,7 +59,90 @@ pub fn analyze_extended_archive(data: &[u8], root_name: &str, out: &mut Analyzer
         analyze_zstd(data, root_name, out);
     } else if is_7z(data) {
         analyze_7z(data, out);
+    } else if is_rar(data) {
+        analyze_rar(data, out);
+    } else if is_cab(data) {
+        analyze_cab(data, out);
     }
+}
+
+fn analyze_rar(data: &[u8], out: &mut AnalyzerOutput) {
+    let ver = if data.len() >= 8 && data[6] == 0x01 && data[7] == 0x00 {
+        "RAR5"
+    } else if data[6] == 0x00 {
+        "RAR4"
+    } else {
+        "RAR (unknown version)"
+    };
+    out.metadata.push(MetadataEntry {
+        group: "rar".to_string(),
+        key: "version".to_string(),
+        value: ver.to_string(),
+        offset: Some(0),
+    });
+    out.structure.push(StructureNode {
+        name: "rar_signature".to_string(),
+        offset: 0,
+        size: if ver == "RAR5" { 8 } else { 7 },
+        detail: ver.to_string(),
+        status: Some("valid".to_string()),
+        children: Vec::new(),
+    });
+    out.unresolved.push(UnresolvedDraft {
+        reason: "RAR signature parsed; proprietary RAR archive extraction is not supported offline without an unrar codec.".to_string(),
+        offset: Some(0),
+        limit_hit: false,
+    });
+}
+
+fn analyze_cab(data: &[u8], out: &mut AnalyzerOutput) {
+    let cb_cabinet = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+    let ver_minor = data[24];
+    let ver_major = data[25];
+    let c_folders = u16::from_le_bytes([data[26], data[27]]);
+    let c_files = u16::from_le_bytes([data[28], data[29]]);
+    let flags = u16::from_le_bytes([data[30], data[31]]);
+    out.metadata.push(MetadataEntry {
+        group: "cab".to_string(),
+        key: "version".to_string(),
+        value: format!("{ver_major}.{ver_minor}"),
+        offset: Some(24),
+    });
+    out.metadata.push(MetadataEntry {
+        group: "cab".to_string(),
+        key: "folders".to_string(),
+        value: c_folders.to_string(),
+        offset: Some(26),
+    });
+    out.metadata.push(MetadataEntry {
+        group: "cab".to_string(),
+        key: "files".to_string(),
+        value: c_files.to_string(),
+        offset: Some(28),
+    });
+    out.metadata.push(MetadataEntry {
+        group: "cab".to_string(),
+        key: "declared_size".to_string(),
+        value: format!("{cb_cabinet} bytes"),
+        offset: Some(8),
+    });
+    out.structure.push(StructureNode {
+        name: "cab_header".to_string(),
+        offset: 0,
+        size: 36,
+        detail: format!(
+            "v{ver_major}.{ver_minor} folders={c_folders} files={c_files} flags=0x{flags:04x}"
+        ),
+        status: Some("valid".to_string()),
+        children: Vec::new(),
+    });
+    out.unresolved.push(UnresolvedDraft {
+        reason:
+            "CAB header parsed; MSZIP/LZX/Quantum decompression is not yet implemented offline."
+                .to_string(),
+        offset: Some(0),
+        limit_hit: false,
+    });
 }
 
 /// Parse BZIP2 stream header, block magic, and optional stream trailer CRC32.
@@ -1037,5 +1130,49 @@ mod tests {
                 .any(|m| m.key == "entries_sample" && m.value.contains("hello.txt"))
         );
         assert!(!out.findings.iter().any(|f| f.severity >= Severity::High));
+    }
+
+    #[test]
+    fn parses_rar_and_cab_headers() {
+        let rar = b"Rar!\x1a\x07\x01\x00";
+        assert!(is_rar(rar));
+        let mut out_rar = AnalyzerOutput::default();
+        analyze_rar(rar, &mut out_rar);
+        assert!(out_rar.metadata.iter().any(|m| m.value == "RAR5"));
+        assert!(
+            !out_rar
+                .findings
+                .iter()
+                .any(|f| f.severity >= Severity::High)
+        );
+
+        let mut cab = vec![0u8; 36];
+        cab[0..4].copy_from_slice(b"MSCF");
+        cab[8..12].copy_from_slice(&1234u32.to_le_bytes());
+        cab[24] = 3; // minor
+        cab[25] = 1; // major
+        cab[26..28].copy_from_slice(&2u16.to_le_bytes()); // folders
+        cab[28..30].copy_from_slice(&5u16.to_le_bytes()); // files
+        assert!(is_cab(&cab));
+        let mut out_cab = AnalyzerOutput::default();
+        analyze_cab(&cab, &mut out_cab);
+        assert!(
+            out_cab
+                .metadata
+                .iter()
+                .any(|m| m.key == "version" && m.value == "1.3")
+        );
+        assert!(
+            out_cab
+                .metadata
+                .iter()
+                .any(|m| m.key == "files" && m.value == "5")
+        );
+        assert!(
+            !out_cab
+                .findings
+                .iter()
+                .any(|f| f.severity >= Severity::High)
+        );
     }
 }

@@ -1,25 +1,21 @@
 # VIEWPOINT Progress
 
 ## Current Stage
-Stage 3 groups (1), (2), and (3) complete (Office/EPUB/JSON/XML/HTML + GIF/BMP/TIFF/WebP/steganography/LSB + PCAPNG/TCP stream reassembly/DNS/HTTP/TLS/credentials/file extraction). All checks and 81 tests passing.
+Stage 3 complete (all requested groups (4), (5), (6), remaining format headers, release benchmarks, and TUI PTY verification done). Offline codec limitations are honestly documented.
 
 ## Done
-- **Stage 3 Group (3) Network & PCAPNG:** Full PCAPNG container parsing (LE/BE SHB, IDB, EPB, SPB, NRB, ISB), L2/L3/L4 decoding (Ethernet+VLAN, Raw IP, Loopback, SLL/SLL2, IPv4, IPv6, TCP, UDP), TCP stream reassembly with out-of-order, duplicate, overlapping (consistent & conflicting), and gap reporting, DNS (UDP & TCP with compression pointers), HTTP/1.x (keep-alive, chunked, multipart upload, file extraction), TLS ClientHello/ServerHello metadata (SNI, ALPN, versions), and plaintext credential detection (Basic, Bearer, form password, FTP USER/PASS, SMTP AUTH PLAIN). Verified with 5 synthetic E2E tests including ordinary traffic producing no high findings.
-- **Fresh Reviewer Audit (`9e3c74f`):** Checked every doc claim against code and tests; corrected all tracking docs.
-- **Mature Crate Migration (`9cb7bfc`):** `sha2`/`md-5`/`sha1`/`sha3`/`blake2`/`blake3`/`hmac`, `rusqlite`, `clap`, `ratatui` + `crossterm`. Zero `unsafe` in application crates.
-- **Live PTY TUI Verification (`1263beb`):** Verified in an 80×24 Python PTY; fixed tab preservation on deep toggle, footer truncation at 80×24, and cursor restore.
-- **Coverage Tests (`33cd082`):** `script`, `network`, `sqlite`, `tar`, `gzip`, `pe`, `png` LSB, `zip bomb`, 10 MiB large input, and hostile/truncated inputs.
-- **Stage 1–2 Gaps (`1b55834`):** `SHA3-256`, `BLAKE2b-256`, `BLAKE3`, `HMAC-SHA256`, repeating-key XOR, TUI `Workspaces` & `History` screens.
-- **ZIP Central Directory & Data Descriptors (`45be54a`):** Adopted `zip` crate with bounded extraction and local-header fallback.
-- **ELF32 Section Headers (`e658a56`):** Added ELF32 section parsing, RWX, and entropy flags.
-- **JPEG / PDF / Discovery (`211c2b4`):** Proper SOS byte-stuffing/RST skip, `/FlateDecode` gating, and ZIP/GIF/XZ carve end markers.
-- **Decoding & Crypto/XOR (`04efb35`, `4fa892f`):** UTF-8-safe escapes, single `%XX` URL decode, JWT & embedded hash detection, ASCII-keyed repeating XOR recovery.
-- **Engine Correlation (`37b4b4b`):** Queue dedup, no extension mismatch on derived artifacts, no high-entropy finding on compressed formats, same-offset finding merging, parent/child tree summary.
-- **CLI Safety & UX (`3b7ce96`):** Safe escaped decoded text preview, flag highlighting, tree output, `compare --out <dir>`, `SIGINT` handler (exit code `130`).
-- **Remaining Unit Tests:** Added tests for `report`, `strings` (UTF-16BE/odd LE), `png` (`zTXt`/`pHYs`/`tIME`/CRC), and `jpeg` (SOS byte-stuffing).
+- **Uncommitted changes check (`b167d11`):** Verified and committed `Cargo.lock` (`serde_json` sync) and `archive.rs` (`checked_div` clippy fix).
+- **Group (4) Mach-O & WASM (`7edd5ba`):** Thin 32/64 LE/BE & fat/universal 32/64 Mach-O parser (load commands, segments, RWX, entropy, dylibs, UUID, `LC_CODE_SIGNATURE`, `LC_ENCRYPTION_INFO`, `LC_SYMTAB`, `LC_MAIN`) and WASM binary parser (LEB128 sections, imports, exports, custom sections, entropy). Zero High findings on clean fixtures.
+- **Group (5) BZIP2, XZ, Zstandard, 7z (`7edd5ba`):** BZIP2 header/block/EOS CRC32, XZ header/footer/index with CRC32 verification, Zstandard frame/block parser with native Raw/RLE decompression, and 7z start/next header CRC32 verification, `7zAES` encryption detection, and UTF-16LE filename listing with path traversal checks. Unimplemented full decompressors honestly recorded as `unresolved`.
+- **Group (6) Media containers (`7edd5ba`):** WAV, AVI, FLAC, OGG, MP3 (ID3v2/v1 + MPEG header), ISOBMFF (MP4/MOV/M4A/AVIF/HEIC), and EBML (MKV/WebM) with trailing-data extraction on RIFF/ISOBMFF.
+- **Remaining SPEC.md format headers:** ICO, PSD (`image_ext.rs`), Java `.class` (`binary_ext.rs`), RAR4/5 & CAB (`archive_ext.rs`).
+- **Benchmarks (`examples/bench.rs`):** Release throughput measured (8-algo hashes 132 MiB/s, entropy profile 1689 MiB/s, strings 133 MiB/s, 1 MiB engine investigation 15.8 ms).
+- **Live PTY TUI smoke test:** Verified `target/release/viewpoint` at 80×24 in a PTY (exit 0, clean quit).
 
 ## Verification
-- `cargo fmt --all -- --check`: PASS (0 diffs)
+- `cargo fmt --all -- --check`: PASS
 - `cargo clippy --all-targets --offline -- -D warnings`: PASS (0 warnings)
-- `cargo test --offline`: PASS (58 passed, 0 failed)
+- `cargo test --offline`: PASS (95 passed, 0 failed)
 - `cargo build --release --offline`: PASS
+- E2E CLI checks on 12 clean fixtures (`target/release/viewpoint <file> --out -`): PASS (0 High findings)
+- `target/release/viewpoint doctor`: PASS

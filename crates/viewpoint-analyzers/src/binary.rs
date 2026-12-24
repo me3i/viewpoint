@@ -19,6 +19,7 @@ impl Analyzer for BinaryAnalyzer {
             || (ctx.data.starts_with(b"MZ") && ctx.data.len() >= 64)
             || binary_ext::is_macho(ctx.data)
             || binary_ext::is_wasm(ctx.data)
+            || binary_ext::is_java_class(ctx.data)
     }
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
@@ -31,6 +32,8 @@ impl Analyzer for BinaryAnalyzer {
             binary_ext::analyze_macho(ctx.data, &mut out);
         } else if binary_ext::is_wasm(ctx.data) {
             binary_ext::analyze_wasm(ctx.data, &mut out);
+        } else if binary_ext::is_java_class(ctx.data) {
+            binary_ext::analyze_java_class(ctx.data, &mut out);
         }
         out
     }
