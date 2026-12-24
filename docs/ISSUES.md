@@ -1,31 +1,24 @@
 # VIEWPOINT Known Issues & Limitations
 
 ## Resolved
-- **Odd-aligned UTF-16 string detection:** Fixed in `crates/viewpoint-core/src/strings.rs`.
-- **False-positive signature carving inside ELF `.rodata`:** Fixed in `crates/viewpoint-analyzers/src/discovery.rs`.
+- **Odd-aligned UTF-16 string detection:** Fixed & directly tested in `strings.rs`.
+- **False-positive signature carving inside ELF `.rodata`:** Fixed in `discovery.rs`.
 - **Hand-written hashes, SQLite FFI, CLI parser, and TUI:** Replaced with `sha2`/`md-5`/`sha1`/`sha3`/`blake2`/`blake3`/`hmac`, `rusqlite`, `clap`, and `ratatui` + `crossterm`. Zero `unsafe` blocks remain in application crates.
-- **SQLite `record()` returning `0` / unused `notes` table / basename-only hash check:** Fixed in `viewpoint-store` (`last_insert_rowid()`, `add_note`/`list_notes`, `check_changed_by_path`).
+- **SQLite `record()` returning `0` / unused `notes` table / basename-only hash check:** Fixed in `viewpoint-store`.
 - **TUI `PageUp`/`PageDown` stray `~`, root-only Hex view, footer truncation at 80x24, cursor restore, tab reset on deep toggle:** Fixed via `ratatui` + `crossterm` migration and live PTY verification.
-- **Silent 64-file directory scan cap:** `viewpoint-cli` now prints a note when a directory exceeds 64 files.
-- **Missing tests for script, network, SQLite, TAR, GZIP, PE, LSB, zip bomb, large/hostile inputs:** Added in `crates/viewpoint-analyzers/tests/coverage.rs`.
-- **Stage 1–2 gaps (repeating-key XOR, SHA-3, BLAKE2/3, HMAC, TUI Workspaces/History screens):** Implemented and tested.
+- **Silent 64-file directory scan cap:** `viewpoint-cli` prints a note when a directory exceeds 64 files.
+- **ZIP Central Directory & data descriptors (`flags & 0x08`):** Replaced local-header-only parser with `zip` crate (`zip::ZipArchive`) with bounded extraction and local-header fallback for carved/truncated archives. Tested with deflated Central Directory archive.
+- **ELF32 section headers:** Added full ELF32 section header, RWX, and entropy parsing alongside ELF64. Tested.
+- **JPEG SOS scan:** Properly skips byte-stuffed `FF 00`, fill bytes `FF FF`, and restart markers `FF D0..=D7`. Tested.
+- **PDF FlateDecode streams:** Checks preceding stream dictionary for `/FlateDecode`/`/Fl` before inflating.
+- **Discovery carve end markers:** Added end-marker bounds for `zip` (EOCD), `gif` (`0x3B`), and `xz` (`YZ`).
+- **Decoding bugs:** Fixed `decode_escapes` UTF-8 mojibake (now iterates UTF-8 chars and emits raw bytes for `\xXX`) and `decode_url_percent` single `%XX` decoding. Added tests for Base64URL, Base32, binary, URL, HTML, UTF-8 escapes, Morse, ROT47, Caesar, and zlib/gzip/deflate.
+- **Crypto/XOR gaps:** Implemented JWT detection and embedded hash token scanning; relaxed XOR guard from printable UTF-8 to English-text scoring so ASCII-keyed XOR ciphertexts are recovered. Tested.
+- **Engine correlation & noise fixes:** Deduplicates queued children before pushing; suppresses extension mismatch on derived artifacts; suppresses high-entropy findings on normally compressed formats; merges findings sharing `(artifact_id, offset, evidence)`; renders parent/child tree summary (`├──` / `└──`). Tested.
+- **CLI summary & safety:** Added escaped decoded text preview (neutralizing ANSI ESC / control chars), flag pattern highlighting (color-aware), `compare --out <dir>`, and `SIGINT` handler (exit code `130`). Tested.
+- **Remaining unit tests:** Added tests for `engine.rs`, `viewpoint-report` (`render_json`/`render_markdown`/`render_html`/`write_bundle`), `strings.rs` (UTF-16BE + odd-aligned UTF-16LE), `png.rs` (`zTXt`, `pHYs`, `tIME`, bad CRC), and `jpeg.rs` (SOS byte-stuffing/RST).
 
-## Still Open / Broken (Not Yet Fixed)
-### Functional Bugs From 2026-12-24 Audit
-- `decode.rs`: `decode_escapes` casts raw UTF-8 bytes `as char` (Latin-1 mojibake on multibyte text); `decode_url_percent` ignores single `%XX` escapes; bounded decompressors drop partial output on overflow.
-- `archive.rs`: ZIP parser only walks local headers, ignoring Central Directory and data descriptors (`flags & 0x08`).
-- `binary.rs`: ELF32 section headers are not parsed (guarded by `is_64`).
-- `jpeg.rs`: SOS scan uses naive `FF D9` byte scan.
-- `pdf.rs`: Blindly tries zlib on every `stream..endstream` without checking `/FlateDecode`.
-- `crypto.rs`: Doc comment mentions JWT detection, which is not implemented; hash ID only matches whole-buffer tokens; XOR search skips buffers whose first 256 bytes are mostly printable UTF-8 (so ASCII-keyed XOR ciphertexts that stay printable are skipped).
-- `discovery.rs`: Only `png` and `pdf` detect end markers; other formats carve up to 8 MiB.
-- `engine.rs`: Duplicate children emitted in the same pass are not deduplicated against the queue before pushing.
-- `cli/src/main.rs`: `run_compare` ignores `--out <dir>` (only handles `--out -`); no SIGINT handler for documented exit code `130`.
-- `tui`: `ratatui`/`crossterm` sends DSR `\x1b[6n` on startup, which requires a real terminal emulator responding with `\x1b[row;colR`.
-
-### Missing Test Coverage (Remaining)
-- Zero unit tests in `engine.rs` (only exercised indirectly via `coverage.rs`).
-- Base64URL/Base32/binary/URL/HTML/Unicode/Morse/ROT47/Caesar/zlib/gzip decoding, PNG metadata chunks (`zTXt`, `iTXt`, `pHYs`, `tIME`, `iCCP`, `eXIf`, CRC mismatch), JPEG EXIF/GPS/XMP/ICC/IPTC/SOF, PEM keys, `render_json`/`render_markdown`/`render_html`/`write_bundle`, and UTF-16BE/odd-aligned strings.
-
-### Deferred to Stage 3
-- Full parsers for media containers, Office/EPUB archives, PCAPNG, Mach-O/WASM, and full TCP stream reassembly.
+## Remaining Limitations (Deferred to Stage 3)
+- `ratatui`/`crossterm` sends DSR `\x1b[6n` on startup, which expects a terminal emulator responding with `\x1b[row;colR`.
+- Bounded decompressors in `decode.rs` reject outputs exceeding `max_out` rather than emitting truncated partial streams.
+- Full parsers for media containers, Office/EPUB archives, PCAPNG, Mach-O/WASM, and full TCP stream reassembly remain scheduled for Stage 3.

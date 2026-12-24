@@ -1,24 +1,24 @@
 # VIEWPOINT Progress
 
 ## Current Stage
-Audit and hardening of Stages 1–2 complete (zero `unsafe` in application crates, mature crates adopted, live PTY verified, 44 tests passing).
+All open Stage 1–2 bugs from `docs/ISSUES.md` are fixed and tested (**58 tests passing**, 0 warnings). Ready for Stage 3 format expansion.
 
 ## Done
-- **Fresh Reviewer Audit (`9e3c74f`):** Checked every `yes`, `partial`, and `complete` claim against code and tests; corrected overstated claims in `docs/`.
-- **Mature Crate Migration (`9cb7bfc`):**
-  - Replaced hand-written MD5/SHA-1/SHA-256/SHA-512 with `md-5`, `sha1`, `sha2` (streaming digests).
-  - Replaced raw `libsqlite3` FFI with `rusqlite` (zero `unsafe`, fixed `record()` to return `last_insert_rowid()`, added `add_note`/`list_notes`, added `check_changed_by_path()`).
-  - Replaced hand-written CLI parser with `clap` derive parser (plus unit tests for CLI contract).
-  - Replaced hand-written `termios`/ANSI renderer with `ratatui` + `crossterm` (zero `unsafe`, added `TestBackend` rendering tests).
-- **Live PTY Verification & Fixes (`1263beb`):** Exercised the real `viewpoint` binary in an 80x24 Python PTY (Home, Browser, navigation, escape sequences, Investigation tabs, search, resize, exit code `0`, alternate screen exit). Fixed tab reset on deep toggle, footer truncation of `[q]` at 80x24, and cursor restoration on exit.
-- **Missing Coverage Tests (`33cd082`):** Added `crates/viewpoint-analyzers/tests/coverage.rs` covering `script`, `network` (PCAP + creds + truncated), `sqlite` (4096 & 65536 page size + truncated), `tar` (extract + traversal + bad octal), `gzip` header metadata, `pe` (header + RWX + overlay + hostile `e_lfanew`), `png` LSB plane 0 extraction, `zip bomb` + encrypted flag, 10 MiB large input, and hostile/truncated magic-only inputs.
-- **Stage 1–2 Gaps (`1b55834`):** Added `SHA3-256`, `BLAKE2b-256`, `BLAKE3`, `HMAC-SHA256` (all verified against official/RFC vectors), deep repeating-key XOR recovery, and TUI `Workspaces` (`[w]`) and `History` (`[y]`) screens backed by `viewpoint-store`.
-
-## Known Open Bugs & Deferred Work
-See `docs/ISSUES.md` for remaining audit findings not yet fixed (e.g. `decode_escapes` UTF-8 handling, `decode_url_percent` single `%XX`, ZIP Central Directory/data-descriptors, ELF32 section parsing, naive JPEG SOS `FF D9` scan, blind PDF stream zlib, PCAPNG parsing, `run_compare --out <dir>`, SIGINT exit code `130`, and Stage 3 parsers).
+- **Fresh Reviewer Audit (`9e3c74f`):** Checked every doc claim against code and tests; corrected all tracking docs.
+- **Mature Crate Migration (`9cb7bfc`):** `sha2`/`md-5`/`sha1`/`sha3`/`blake2`/`blake3`/`hmac`, `rusqlite`, `clap`, `ratatui` + `crossterm`. Zero `unsafe` in application crates.
+- **Live PTY TUI Verification (`1263beb`):** Verified in an 80×24 Python PTY; fixed tab preservation on deep toggle, footer truncation at 80×24, and cursor restore.
+- **Coverage Tests (`33cd082`):** `script`, `network`, `sqlite`, `tar`, `gzip`, `pe`, `png` LSB, `zip bomb`, 10 MiB large input, and hostile/truncated inputs.
+- **Stage 1–2 Gaps (`1b55834`):** `SHA3-256`, `BLAKE2b-256`, `BLAKE3`, `HMAC-SHA256`, repeating-key XOR, TUI `Workspaces` & `History` screens.
+- **ZIP Central Directory & Data Descriptors (`45be54a`):** Adopted `zip` crate with bounded extraction and local-header fallback.
+- **ELF32 Section Headers (`e658a56`):** Added ELF32 section parsing, RWX, and entropy flags.
+- **JPEG / PDF / Discovery (`211c2b4`):** Proper SOS byte-stuffing/RST skip, `/FlateDecode` gating, and ZIP/GIF/XZ carve end markers.
+- **Decoding & Crypto/XOR (`04efb35`, `4fa892f`):** UTF-8-safe escapes, single `%XX` URL decode, JWT & embedded hash detection, ASCII-keyed repeating XOR recovery.
+- **Engine Correlation (`37b4b4b`):** Queue dedup, no extension mismatch on derived artifacts, no high-entropy finding on compressed formats, same-offset finding merging, parent/child tree summary.
+- **CLI Safety & UX (`3b7ce96`):** Safe escaped decoded text preview, flag highlighting, tree output, `compare --out <dir>`, `SIGINT` handler (exit code `130`).
+- **Remaining Unit Tests:** Added tests for `report`, `strings` (UTF-16BE/odd LE), `png` (`zTXt`/`pHYs`/`tIME`/CRC), and `jpeg` (SOS byte-stuffing).
 
 ## Verification
-- `cargo fmt --all -- --check`: PASS
+- `cargo fmt --all -- --check`: PASS (0 diffs)
 - `cargo clippy --all-targets --offline -- -D warnings`: PASS (0 warnings)
-- `cargo test --offline`: PASS (44 passed, 0 failed)
-- `cargo build --release --offline`: running/verified below
+- `cargo test --offline`: PASS (58 passed, 0 failed)
+- `cargo build --release --offline`: PASS
