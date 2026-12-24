@@ -1,10 +1,9 @@
 use viewpoint_core::{
     Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
     FindingDraft, InvestigationMode, MetadataEntry, Severity, TransformationStep,
-    identify::is_mostly_printable_utf8,
 };
 
-/// Cryptographic artifact recognition (hashes, PEM keys, JWTs) and deep single-byte XOR search.
+/// Cryptographic artifact recognition (hashes, PEM keys, JWTs) and deep single/repeating-key XOR search.
 pub struct CryptoAnalyzer;
 
 impl Analyzer for CryptoAnalyzer {
@@ -35,7 +34,31 @@ impl Analyzer for CryptoAnalyzer {
                 });
             }
 
-            // Hash string identification on compact lines/tokens
+            // JWT detection (header.payload.signature with base64url segments)
+            for raw_tok in text.split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '=' | ':' | '"' | '\'' | ',' | ';' | ')' | '(' | ']' | '['
+                    )
+            }) {
+                if is_likely_jwt(raw_tok) {
+                    out.findings.push(FindingDraft {
+                        title: "JWT token detected".to_string(),
+                        category: "crypto".to_string(),
+                        severity: Severity::Medium,
+                        confidence: Confidence::High,
+                        status: EvidenceStatus::Confirmed,
+                        description: "Found a three-part base64url JSON Web Token.".to_string(),
+                        evidence: raw_tok.chars().take(128).collect(),
+                        offset: text.find(raw_tok).map(|o| o as u64),
+                        extraction_hint: None,
+                    });
+                    break;
+                }
+            }
+
+            // Hash string identification on compact input or embedded tokens (bounded)
             let trimmed = text.trim();
             if let Some(kind) = identify_hash_string(trimmed) {
                 out.metadata.push(MetadataEntry {
@@ -55,14 +78,47 @@ impl Analyzer for CryptoAnalyzer {
                     offset: Some(0),
                     extraction_hint: None,
                 });
+            } else {
+                let mut found = 0usize;
+                for clean in text.split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '=' | ':' | '"' | '\'' | ',' | ';' | ')' | '(' | ']' | '['
+                        )
+                }) {
+                    if found >= 5 {
+                        break;
+                    }
+                    if clean.len() >= 32
+                        && let Some(kind) = identify_hash_string(clean)
+                    {
+                        out.findings.push(FindingDraft {
+                            title: format!("Hash string identified: {kind}"),
+                            category: "crypto".to_string(),
+                            severity: Severity::Info,
+                            confidence: Confidence::Medium,
+                            status: EvidenceStatus::Probable,
+                            description: format!(
+                                "Embedded token matches length and character class of {kind}."
+                            ),
+                            evidence: clean.chars().take(128).collect(),
+                            offset: text.find(clean).map(|o| o as u64),
+                            extraction_hint: None,
+                        });
+                        found += 1;
+                    }
+                }
             }
         }
 
-        // Single-byte and repeating-key XOR brute-force candidate search in --deep mode
+        // Single-byte and repeating-key XOR brute-force candidate search in --deep mode.
+        // Only skip when the input already looks like readable English text (so ASCII-keyed
+        // XOR ciphertexts that happen to stay printable are still recovered).
         if ctx.mode == InvestigationMode::Deep
             && ctx.data.len() >= 12
             && ctx.data.len() <= 16 * 1024
-            && !is_mostly_printable_utf8(&ctx.data[..ctx.data.len().min(256)])
+            && !looks_like_english_text(&ctx.data[..ctx.data.len().min(256)])
         {
             if let Some((key, score, decoded)) = find_best_single_byte_xor(ctx.data) {
                 let name = format!("{}.xor_0x{key:02x}", ctx.name);
@@ -135,6 +191,37 @@ impl Analyzer for CryptoAnalyzer {
 
         out
     }
+}
+
+fn is_likely_jwt(s: &str) -> bool {
+    if !s.starts_with("eyJ") || s.len() > 8192 {
+        return false;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    parts[0].len() >= 8
+        && parts[1].len() >= 4
+        && parts.iter().all(|p| {
+            p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+fn looks_like_english_text(data: &[u8]) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    let printable = data
+        .iter()
+        .filter(|&&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
+        .count();
+    let spaces = data.iter().filter(|&&b| b == b' ').count();
+    let letters = data.iter().filter(|&&b| b.is_ascii_alphabetic()).count();
+    printable * 100 / data.len() >= 95
+        && letters * 100 / data.len() >= 55
+        && spaces * 100 / data.len() >= 8
 }
 
 fn identify_hash_string(s: &str) -> Option<&'static str> {
@@ -334,5 +421,60 @@ mod tests {
             "expected repeating-key XOR recovery, got {} candidates",
             out.extracted.len()
         );
+    }
+
+    #[test]
+    fn deep_mode_finds_ascii_keyed_repeating_xor() {
+        let plain = b"This is a secret repeating XOR message for forensic testing with enough English letters to score clearly.";
+        let key = b"KEY";
+        let xored: Vec<u8> = plain
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ key[i % key.len()])
+            .collect();
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&xored, "rxor_ascii.bin");
+        let limits = Limits::for_mode(InvestigationMode::Deep);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "rxor_ascii.bin",
+            data: &xored,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Deep,
+            limits: &limits,
+        };
+        let out = CryptoAnalyzer.analyze(&ctx);
+        assert!(
+            out.extracted.iter().any(|e| e.data == plain),
+            "expected ASCII-keyed repeating XOR recovery"
+        );
+    }
+
+    #[test]
+    fn detects_pem_private_key_jwt_and_embedded_hash() {
+        let sample = b"token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\nhash=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n";
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(sample, "secrets.txt");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "secrets.txt",
+            data: sample,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = CryptoAnalyzer.analyze(&ctx);
+        assert!(out.findings.iter().any(|f| f.title.contains("JWT")));
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.title.contains("PEM private key"))
+        );
+        assert!(out.findings.iter().any(|f| f.title.contains("SHA-256")));
     }
 }
