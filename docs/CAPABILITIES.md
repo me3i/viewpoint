@@ -20,11 +20,12 @@ Legend: `yes` = implemented & directly tested, `partial` = subset implemented or
 | Discovery | Embedded signature carving (PNG, PDF, ZIP, GZIP, ELF, SQLite, GIF, 7z, XZ) | yes | n/a | yes (bounded end markers) | n/a | 1 |
 | Archive | ZIP | yes | yes (Central Directory, data descriptors, fallback) | yes (bounded deflate/store) | yes | 2 |
 | Archive | TAR, GZIP | yes | yes | yes (bounded) | yes | 2 |
-| Archive | Zstandard (Zstd) | yes | yes (frames/blocks/dict/checksum) | yes (Raw & RLE blocks) | partial (FSE/Huffman needs codec crate) | 3 |
-| Archive | BZIP2 | yes | header (block size, block/EOS magic, CRC32) | n/a | no (needs bzip2 crate) | 3 |
-| Archive | XZ | yes | header (header/footer CRC32, flags, index) | n/a | no (needs xz/lzma crate) | 3 |
-| Archive | 7z | yes | header (start/next CRC32, 7zAES flag, UTF-16LE names) | n/a | no (needs 7z/lzma crate) | 3 |
-| Archive | RAR, CAB | yes | header (RAR4/5 sig, CAB version/folders/files) | n/a | no (needs codec) | 3 |
+| Archive | Zstandard (Zstd) | yes | yes (frames/blocks/dict/checksum) | yes (bounded, 16 MiB window, 100x ratio) | yes (`ruzstd` + Raw/RLE) | 3 |
+| Archive | BZIP2 | yes | yes (block size, block/EOS magic, CRC32) | yes (bounded, 8 MiB max, 100x ratio) | yes (`bzip2-rs`) | 3 |
+| Archive | XZ | yes | yes (header/footer CRC32, flags, index) | yes (bounded, 8 MiB max, 100x ratio) | yes (`lzma-rs`) | 3 |
+| Archive | 7z | yes | yes (start/next CRC32, 7zAES flag, UTF-16LE names) | yes (bounded, 64 MiB mem, 256 entries, traversal check) | yes (`sevenz-rust2`) | 3 |
+| Archive | CAB | yes | yes (version/folders/files/flags) | yes (bounded, 256 entries, traversal check) | yes (`cab`, MSZIP/LZX/None) | 3 |
+| Archive | RAR | yes | header (RAR4/5 sig) | no | no (proprietary; no safe pure-Rust unrar crate) | 3 |
 | Binary | ELF32 / ELF64, PE/COFF | yes | yes (sections, RWX, entropy) | yes (PE overlay) | n/a | 2 |
 | Binary | Mach-O (thin 32/64 LE/BE & fat/universal 32/64) | yes | yes (load commands, segments, RWX, dylibs, UUID, code sig, FairPlay) | n/a | n/a | 3 |
 | Binary | WebAssembly (WASM) | yes | yes (sections, imports, exports, custom, LEB128) | n/a | n/a | 3 |

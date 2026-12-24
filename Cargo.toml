@@ -38,6 +38,11 @@ crossterm = "0.29"
 clap = { version = "4.6", features = ["derive"] }
 rusqlite = "0.44"
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
+bzip2-rs = "0.1"
+lzma-rs = "0.3"
+ruzstd = "0.9"
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
+cab = "0.6"
 signal-hook = "0.4"
 viewpoint-core = { path = "crates/viewpoint-core" }
 viewpoint-analyzers = { path = "crates/viewpoint-analyzers" }

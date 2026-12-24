@@ -13,6 +13,11 @@ crc32fast.workspace = true
 memchr.workspace = true
 serde_json.workspace = true
 zip.workspace = true
+bzip2-rs.workspace = true
+lzma-rs.workspace = true
+ruzstd.workspace = true
+sevenz-rust2.workspace = true
+cab.workspace = true
 
 [lints]
 workspace = true
