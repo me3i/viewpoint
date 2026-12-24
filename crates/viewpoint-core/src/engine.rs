@@ -520,7 +520,7 @@ impl Engine {
         }
 
         // Correlate, deduplicate, and rank findings (confirmed facts & high severity first).
-        deduplicate_and_rank_findings(&mut findings);
+        deduplicate_and_rank_findings(&artifacts, &mut findings);
         let summary = build_summary(&artifacts, &findings, &unresolved, &limits_hit);
 
         let mut stats = BTreeMap::new();
@@ -597,7 +597,27 @@ fn is_normally_compressed_format(id: &str) -> bool {
     )
 }
 
-fn deduplicate_and_rank_findings(findings: &mut Vec<Finding>) {
+fn is_ancestor(
+    ancestor_id: &str,
+    descendant_id: &str,
+    parent_map: &BTreeMap<&str, Option<&str>>,
+) -> bool {
+    let mut cur = parent_map.get(descendant_id).copied().flatten();
+    let mut steps = 0usize;
+    while let Some(pid) = cur {
+        if pid == ancestor_id {
+            return true;
+        }
+        steps += 1;
+        if steps > 64 {
+            break;
+        }
+        cur = parent_map.get(pid).copied().flatten();
+    }
+    false
+}
+
+fn deduplicate_and_rank_findings(artifacts: &[ArtifactRecord], findings: &mut Vec<Finding>) {
     // Merge findings targeting the same artifact, offset, and non-empty evidence
     // (as well as exact (artifact, title, offset, evidence) duplicates).
     let mut merged: Vec<Finding> = Vec::with_capacity(findings.len());
@@ -675,6 +695,52 @@ fn deduplicate_and_rank_findings(findings: &mut Vec<Finding>) {
         merged.push(f);
     }
     *findings = merged;
+
+    // Cross-container deduplication: when an indicator/flag/secret finding with identical
+    // (category, title, evidence) appears on both a container artifact and a descendant
+    // artifact extracted from it (e.g., TAR and the file extracted from the TAR, or a ZIP/PNG/WAV
+    // and its extracted child), keep only the deepest artifact's finding.
+    let parent_map: BTreeMap<&str, Option<&str>> = artifacts
+        .iter()
+        .map(|a| (a.id.0.as_str(), a.parent_id.as_ref().map(|p| p.0.as_str())))
+        .collect();
+    let mut drop_indices = HashSet::new();
+    let n = findings.len();
+    for i in 0..n {
+        if findings[i].evidence.is_empty()
+            || !matches!(
+                findings[i].category.as_str(),
+                "indicator" | "credentials" | "flag" | "secret"
+            )
+        {
+            continue;
+        }
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            if findings[i].category == findings[j].category
+                && findings[i].title == findings[j].title
+                && findings[i].evidence == findings[j].evidence
+                && is_ancestor(
+                    findings[i].artifact_id.0.as_str(),
+                    findings[j].artifact_id.0.as_str(),
+                    &parent_map,
+                )
+            {
+                drop_indices.insert(i);
+                break;
+            }
+        }
+    }
+    if !drop_indices.is_empty() {
+        let mut idx = 0usize;
+        findings.retain(|_| {
+            let keep = !drop_indices.contains(&idx);
+            idx += 1;
+            keep
+        });
+    }
 
     findings.sort_by(|a, b| {
         let a_fact = matches!(
@@ -943,5 +1009,62 @@ mod tests {
                 .iter()
                 .any(|f| f.title == "High overall entropy")
         );
+    }
+
+    #[test]
+    fn deduplicates_indicator_findings_to_deepest_descendant_only() {
+        let mk = |id: &str, parent: Option<&str>, depth: usize| ArtifactRecord {
+            id: ArtifactId(id.to_string()),
+            parent_id: parent.map(|p| ArtifactId(p.to_string())),
+            name: id.to_string(),
+            origin_path: None,
+            size: 10,
+            depth,
+            hashes: compute_hashes(b"x"),
+            identification: identify(b"x", "x.bin"),
+            entropy: entropy_profile(b"x"),
+            transformation_chain: Vec::new(),
+            metadata: Vec::new(),
+            structure: Vec::new(),
+            strings_count: 0,
+            sample_strings: Vec::new(),
+            indicators: Vec::new(),
+            text_preview: None,
+            retained_bytes: None,
+        };
+        let artifacts = vec![
+            mk("A0001", None, 0),          // e.g. bundle.tar.xz
+            mk("A0002", Some("A0001"), 1), // e.g. bundle.tar
+            mk("A0003", Some("A0002"), 2), // e.g. nested/flag.txt
+            mk("A0004", Some("A0002"), 2), // sibling file with same flag
+        ];
+        let mk_flag = |fid: &str, aid: &str| Finding {
+            id: fid.to_string(),
+            artifact_id: ArtifactId(aid.to_string()),
+            title: "Flag-like pattern detected".to_string(),
+            category: "indicator".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::High,
+            status: EvidenceStatus::Confirmed,
+            description: "Matched flag".to_string(),
+            evidence: "FLAG{deepest_only}".to_string(),
+            offset: Some(0),
+            extraction_ref: None,
+            analyzer: "core.strings".to_string(),
+        };
+        let mut findings = vec![
+            mk_flag("F1", "A0001"),
+            mk_flag("F2", "A0002"),
+            mk_flag("F3", "A0003"),
+            mk_flag("F4", "A0004"),
+        ];
+        deduplicate_and_rank_findings(&artifacts, &mut findings);
+        let ids: Vec<&str> = findings.iter().map(|f| f.artifact_id.0.as_str()).collect();
+        // Ancestors A0001 and A0002 are dropped; both leaf siblings A0003 and A0004 are kept.
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"A0003"));
+        assert!(ids.contains(&"A0004"));
+        assert!(!ids.contains(&"A0001"));
+        assert!(!ids.contains(&"A0002"));
     }
 }
