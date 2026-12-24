@@ -3,6 +3,8 @@ use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{ArgAction, Parser};
 use viewpoint_analyzers::default_engine;
@@ -113,6 +115,8 @@ fn main() -> ExitCode {
     };
 
     let use_color = io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&cancel));
 
     let result = match cmd {
         Command::Doctor => {
@@ -122,12 +126,16 @@ fn main() -> ExitCode {
         Command::Tui => viewpoint_tui::run_tui(None, InvestigationMode::Default)
             .map_err(|e| anyhow::anyhow!("{e}")),
         Command::Investigate { target, mode, out } => {
-            run_investigate(&target, mode, out.as_deref(), use_color)
+            run_investigate(&target, mode, out.as_deref(), use_color, &cancel)
         }
         Command::Compare { a, b, mode, out } => {
-            run_compare(&a, &b, mode, out.as_deref(), use_color)
+            run_compare(&a, &b, mode, out.as_deref(), use_color, &cancel)
         }
     };
+
+    if cancel.load(Ordering::Relaxed) {
+        return ExitCode::from(130);
+    }
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -180,6 +188,7 @@ fn run_investigate(
     mode: InvestigationMode,
     out: Option<&str>,
     use_color: bool,
+    cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
     let engine = default_engine();
 
@@ -191,7 +200,7 @@ fn run_investigate(
         if buf.len() > MAX_STDIN_BYTES {
             anyhow::bail!("stdin exceeds safety limit of {MAX_STDIN_BYTES} bytes");
         }
-        let report = engine.investigate_bytes("stdin", None, buf, mode, None, None);
+        let report = engine.investigate_bytes("stdin", None, buf, mode, Some(cancel), None);
         return emit_report(&report, out, use_color);
     }
 
@@ -201,10 +210,10 @@ fn run_investigate(
     }
 
     if path.is_dir() {
-        return run_directory(&path, mode, out, use_color);
+        return run_directory(&path, mode, out, use_color, cancel);
     }
 
-    let report = engine.investigate_path(&path, mode, None, None)?;
+    let report = engine.investigate_path(&path, mode, Some(cancel), None)?;
     record_history(&report);
     emit_report(&report, out, use_color)
 }
@@ -214,6 +223,7 @@ fn run_directory(
     mode: InvestigationMode,
     out: Option<&str>,
     use_color: bool,
+    cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
     let engine = default_engine();
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
@@ -226,7 +236,10 @@ fn run_directory(
     if out == Some("-") {
         let mut reports = Vec::new();
         for p in entries.iter().take(64) {
-            if let Ok(r) = engine.investigate_path(p, mode, None, None) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Ok(r) = engine.investigate_path(p, mode, Some(cancel), None) {
                 reports.push(r);
             }
         }
@@ -241,7 +254,10 @@ fn run_directory(
         mode
     );
     for p in entries.iter().take(64) {
-        match engine.investigate_path(p, mode, None, None) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        match engine.investigate_path(p, mode, Some(cancel), None) {
             Ok(report) => {
                 if let Some(out_dir) = out {
                     let sub = PathBuf::from(out_dir)
@@ -284,10 +300,11 @@ fn run_compare(
     mode: InvestigationMode,
     out: Option<&str>,
     _use_color: bool,
+    cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
     let engine = default_engine();
-    let ra = engine.investigate_path(Path::new(a), mode, None, None)?;
-    let rb = engine.investigate_path(Path::new(b), mode, None, None)?;
+    let ra = engine.investigate_path(Path::new(a), mode, Some(cancel), None)?;
+    let rb = engine.investigate_path(Path::new(b), mode, Some(cancel), None)?;
 
     let root_a = ra.artifacts.first();
     let root_b = rb.artifacts.first();
@@ -296,15 +313,36 @@ fn run_compare(
         .zip(root_b)
         .is_some_and(|(x, y)| x.hashes.sha256 == y.hashes.sha256);
 
+    let payload = serde_json::json!({
+        "mode": mode,
+        "identical": same_sha256,
+        "a": ra,
+        "b": rb,
+    });
+
     if out == Some("-") {
-        let payload = serde_json::json!({
-            "mode": mode,
-            "identical": same_sha256,
-            "a": ra,
-            "b": rb,
-        });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
+    }
+
+    if let Some(dir) = out {
+        let out_dir = PathBuf::from(dir);
+        fs::create_dir_all(&out_dir)?;
+        fs::write(
+            out_dir.join("compare.json"),
+            serde_json::to_string_pretty(&payload)?,
+        )?;
+        let md = format!(
+            "# VIEWPOINT Compare\n\n- **A:** `{}`\n- **B:** `{}`\n- **Identical SHA-256:** `{same_sha256}`\n- **Artifacts:** {} vs {}\n- **Findings:** {} vs {}\n",
+            ra.root_name,
+            rb.root_name,
+            ra.artifacts.len(),
+            rb.artifacts.len(),
+            ra.findings.len(),
+            rb.findings.len()
+        );
+        fs::write(out_dir.join("compare.md"), md)?;
+        eprintln!("Saved compare.json and compare.md to {dir}");
     }
 
     println!("VIEWPOINT — Compare");
@@ -385,7 +423,26 @@ fn emit_report(
         report.artifacts.len().saturating_sub(1)
     );
     for line in &report.summary.what_is_inside {
-        println!("  • {line}");
+        println!("  {line}");
+    }
+
+    // Show a safe, escaped preview of decoded text artifacts and highlight flag patterns.
+    let decoded_previews: Vec<(&viewpoint_core::ArtifactRecord, String)> = report
+        .artifacts
+        .iter()
+        .skip(1)
+        .filter(|a| !a.transformation_chain.is_empty())
+        .filter_map(|a| a.text_preview.as_ref().map(|t| (a, t.clone())))
+        .take(5)
+        .collect();
+    if !decoded_previews.is_empty() {
+        println!();
+        println!("{accent}Decoded text previews:{reset}");
+        for (art, raw_preview) in decoded_previews {
+            let safe = escape_terminal_text(&raw_preview, 160);
+            let rendered = highlight_flags(&safe, use_color);
+            println!("  {} {}: \"{rendered}\"", art.id, art.name);
+        }
     }
     println!();
     println!("{accent}What is suspicious?{reset}");
@@ -462,6 +519,57 @@ fn record_history(report: &InvestigationReport) {
         }
         let _ = store.record(report);
     }
+}
+
+/// Escape control characters (including ANSI ESC) so untrusted decoded text
+/// can never inject terminal escape sequences.
+fn escape_terminal_text(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars));
+    let mut count = 0usize;
+    for ch in s.chars() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x1b' => out.push_str("\\x1b"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:04x}}}", c as u32)),
+            c => out.push(c),
+        }
+        count += 1;
+    }
+    out
+}
+
+/// Highlight common flag tokens (e.g. `FLAG{...}`, `CTF{...}`) in terminal output.
+fn highlight_flags(s: &str, use_color: bool) -> String {
+    if !use_color {
+        return s.to_string();
+    }
+    let prefixes = ["FLAG{", "CTF{", "KEY{", "SECRET{", "HTB{", "THM{"];
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while !rest.is_empty() {
+        let next_hit = prefixes
+            .iter()
+            .filter_map(|p| rest.find(p).map(|i| (i, *p)))
+            .min_by_key(|(i, _)| *i);
+        let Some((idx, _)) = next_hit else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..idx]);
+        let tail = &rest[idx..];
+        let end = tail.find('}').map_or(tail.len(), |i| i + 1);
+        out.push_str("\x1b[1;32m");
+        out.push_str(&tail[..end]);
+        out.push_str("\x1b[0m");
+        rest = &tail[end..];
+    }
+    out
 }
 
 fn print_compact_row(
@@ -542,5 +650,20 @@ mod tests {
         assert!(Cli::try_parse_from(["viewpoint", "--bogus"]).is_err());
         let c = Cli::try_parse_from(["viewpoint", "a", "b", "c"]).expect("clap parses 3");
         assert!(cli_to_command(c).is_err());
+    }
+
+    #[test]
+    fn escapes_terminal_control_chars_and_highlights_flags() {
+        let hostile = "ok\x1b[31mred\nFLAG{safe_preview_ok}";
+        let escaped = escape_terminal_text(hostile, 100);
+        assert!(!escaped.contains('\x1b'));
+        assert!(escaped.contains("\\x1b[31m"));
+        assert!(escaped.contains("\\n"));
+
+        let plain = highlight_flags(&escaped, false);
+        assert_eq!(plain, escaped);
+
+        let colored = highlight_flags(&escaped, true);
+        assert!(colored.contains("\x1b[1;32mFLAG{safe_preview_ok}\x1b[0m"));
     }
 }
