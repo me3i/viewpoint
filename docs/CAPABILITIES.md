@@ -12,7 +12,8 @@ Legend: `yes` = implemented & directly tested, `partial` = subset implemented or
 | Core | Recursive engine loop & SHA-256 cycle detection | n/a | n/a | untested (0 unit tests in `engine.rs`) | untested | 1 |
 | Image | PNG | yes | partial (zTXt/iTXt/pHYs/tIME/CRC untested) | partial (iCCP/eXIf raw only; LSB NUL-ASCII only) | partial (zlib untested) | 1 |
 | Image | JPEG | yes | partial (EXIF/GPS/XMP/ICC/IPTC/SOF untested; naive SOS `FF D9` scan) | partial (trailing tested; thumb/XMP/COM partial) | n/a | 1 |
-| Image | GIF, BMP, TIFF, WebP, AVIF, HEIC, ICO, SVG, PSD | untested (magic checks present) | planned | planned | n/a | 3 |
+| Image | GIF, BMP, TIFF, WebP | yes | yes (headers, dimensions, comments, IFD0, RIFF chunks) | yes (GIF comment/trailing, BMP trailing/LSB plane 0 + B/G/R in `--deep`, TIFF desc/XMP/strip-0 LSB, WebP XMP/EXIF/trailing) | n/a | 3 |
+| Image | AVIF, HEIC, ICO, SVG, PSD | untested (magic checks present) | planned | planned | n/a | 3 |
 | Decode | Base64, Base64URL, Base32, Hex, Binary, URL, HTML, Unicode escapes, ROT13, ROT47, Caesar, Morse, Zlib/Deflate/Gzip | n/a | partial (only b64, hex, ROT13 tested; URL/escape bugs) | partial | partial | 1 |
 | Discovery | Embedded signature carving (PNG, PDF, ZIP, GZIP, ELF, SQLite, GIF, 7z, XZ) | partial | n/a | partial (only PDF tested; only PNG/PDF bounded) | n/a | 1 |
 | Archive | ZIP, TAR, GZIP | yes | partial (ZIP ignores CD/data-descriptors; TAR/GZIP untested) | partial (store ZIP tested; deflate/bomb/enc untested) | partial (deflate untested) | 2 |

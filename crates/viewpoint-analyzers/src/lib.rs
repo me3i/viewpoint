@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod decode;
 pub mod discovery;
 pub mod document;
+pub mod image_ext;
 pub mod jpeg;
 pub mod network;
 pub mod pdf;
@@ -21,6 +22,7 @@ pub fn default_registry() -> AnalyzerRegistry {
     let mut registry = AnalyzerRegistry::new();
     registry.register(png::PngAnalyzer);
     registry.register(jpeg::JpegAnalyzer);
+    registry.register(image_ext::ExtendedImageAnalyzer);
     registry.register(archive::ArchiveAnalyzer);
     registry.register(binary::BinaryAnalyzer);
     registry.register(pdf::PdfAnalyzer);

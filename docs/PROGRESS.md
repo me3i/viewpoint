@@ -1,7 +1,7 @@
 # VIEWPOINT Progress
 
 ## Current Stage
-Stage 3 group (1) complete (Office DOCX/XLSX/PPTX/ODT, EPUB, JSON, XML, HTML). All checks and 68 tests passing.
+Stage 3 groups (1) and (2) complete (Office/EPUB/JSON/XML/HTML + GIF/BMP/TIFF/WebP/steganography/LSB). All checks and 76 tests passing.
 
 ## Done
 - **Fresh Reviewer Audit (`9e3c74f`):** Checked every doc claim against code and tests; corrected all tracking docs.
