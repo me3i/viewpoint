@@ -15,10 +15,17 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Tabs, Wrap};
 use ratatui::{Frame, Terminal};
 use viewpoint_analyzers::default_engine;
+use viewpoint_core::brand::{
+    BLUSH_PINK_256, BLUSH_PINK_RGB, ColorSupport, banner_lines, severity_symbol,
+};
+use viewpoint_core::verdict::{
+    VerdictLevel, collect_flags, compute_verdict, explain_finding, suggested_next_steps,
+};
 use viewpoint_core::{InvestigationMode, InvestigationReport, Severity};
+use viewpoint_report::{sanitize_filename, write_bundle};
 use viewpoint_store::{HistoryEntry, WorkspaceStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +102,7 @@ pub struct App {
     pub screen: Screen,
     pub tab: Tab,
     pub mode: InvestigationMode,
-    color: bool,
+    color_support: ColorSupport,
     cwd: PathBuf,
     show_hidden: bool,
     entries: Vec<BrowserEntry>,
@@ -108,6 +115,9 @@ pub struct App {
     artifact_idx: usize,
     search_active: bool,
     search_query: String,
+    show_help: bool,
+    show_export: bool,
+    export_dir_override: Option<PathBuf>,
     status_msg: String,
     recent: Vec<String>,
     history_entries: Vec<HistoryEntry>,
@@ -119,13 +129,13 @@ pub struct App {
 impl App {
     #[must_use]
     pub fn new(initial_path: Option<PathBuf>, mode: InvestigationMode) -> Self {
-        let color = env::var_os("NO_COLOR").is_none();
+        let color_support = ColorSupport::detect(io::stdout().is_terminal());
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut app = Self {
             screen: Screen::Home,
             tab: Tab::Overview,
             mode,
-            color,
+            color_support,
             cwd,
             show_hidden: false,
             entries: Vec::new(),
@@ -138,7 +148,10 @@ impl App {
             artifact_idx: 0,
             search_active: false,
             search_query: String::new(),
-            status_msg: "Ready. Press [b] Browse, [w] Workspaces, [y] History, [d] Deep, [q] Quit."
+            show_help: false,
+            show_export: false,
+            export_dir_override: None,
+            status_msg: "Ready. [b] Browse [w] Workspaces [y] History [d] Deep [?] Help [q] Quit"
                 .to_string(),
             recent: Vec::new(),
             history_entries: Vec::new(),
@@ -152,6 +165,11 @@ impl App {
             app.investigate(&p);
         }
         app
+    }
+
+    /// Override base export directory (useful for tests).
+    pub fn set_export_dir(&mut self, dir: PathBuf) {
+        self.export_dir_override = Some(dir);
     }
 
     fn reload_history(&mut self) {
@@ -196,6 +214,8 @@ impl App {
         self.finding_sel = 0;
         self.artifact_idx = 0;
         self.hex_offset = 0;
+        self.search_query.clear();
+        self.search_active = false;
     }
 
     fn reload_dir(&mut self) {
@@ -251,6 +271,81 @@ impl App {
         }
     }
 
+    fn export_report_bundle(&mut self) {
+        let Some(report) = &self.report else {
+            self.status_msg = "No investigation loaded to export.".to_string();
+            return;
+        };
+        let base = self
+            .export_dir_override
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        let folder = format!("viewpoint-export-{}", sanitize_filename(&report.root_name));
+        let out_dir = base.join(folder);
+        match write_bundle(report, &out_dir) {
+            Ok(files) => {
+                self.status_msg = format!(
+                    "[ok] Exported {} files to {}",
+                    files.len(),
+                    out_dir.display()
+                );
+            }
+            Err(err) => {
+                self.status_msg = format!("[!!] Export failed: {err}");
+            }
+        }
+        self.show_export = false;
+    }
+
+    fn export_selected_artifact(&mut self) {
+        let Some(report) = &self.report else {
+            self.status_msg = "No investigation loaded to export.".to_string();
+            return;
+        };
+        let target = report
+            .artifacts
+            .get(self.artifact_idx)
+            .or_else(|| report.artifacts.first());
+        let Some(art) = target else {
+            self.status_msg = "No artifact selected.".to_string();
+            self.show_export = false;
+            return;
+        };
+        let Some(bytes) = &art.retained_bytes else {
+            self.status_msg = format!(
+                "[!] Raw bytes not retained in memory for {} ({})",
+                art.id, art.name
+            );
+            self.show_export = false;
+            return;
+        };
+        let base = self
+            .export_dir_override
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        if let Err(err) = fs::create_dir_all(&base) {
+            self.status_msg = format!("[!!] Export failed: {err}");
+            self.show_export = false;
+            return;
+        }
+        let fname = format!("{}_{}", art.id.0, sanitize_filename(&art.name));
+        let target_path = base.join(fname);
+        match fs::write(&target_path, bytes) {
+            Ok(()) => {
+                self.status_msg = format!(
+                    "[ok] Exported {} ({} B) to {}",
+                    art.id,
+                    bytes.len(),
+                    target_path.display()
+                );
+            }
+            Err(err) => {
+                self.status_msg = format!("[!!] Export failed: {err}");
+            }
+        }
+        self.show_export = false;
+    }
+
     /// Handle a `crossterm` key event.
     pub fn handle_key_event(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
@@ -260,9 +355,35 @@ impl App {
             self.should_quit = true;
             return;
         }
+        if self.show_help {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+            ) {
+                self.show_help = false;
+            }
+            return;
+        }
+        if self.show_export {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.show_export = false,
+                KeyCode::Char('r') => self.export_report_bundle(),
+                KeyCode::Char('a') => self.export_selected_artifact(),
+                _ => {}
+            }
+            return;
+        }
         if self.search_active {
             match key.code {
-                KeyCode::Esc | KeyCode::Enter => self.search_active = false,
+                KeyCode::Esc => {
+                    self.search_active = false;
+                    self.search_query.clear();
+                    self.scroll = 0;
+                }
+                KeyCode::Enter => {
+                    self.search_active = false;
+                    self.scroll = 0;
+                }
                 KeyCode::Backspace => {
                     self.search_query.pop();
                 }
@@ -274,6 +395,10 @@ impl App {
 
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('e') if self.screen == Screen::Investigation && self.report.is_some() => {
+                self.show_export = true;
+            }
             KeyCode::Char('d') => {
                 self.mode = match self.mode {
                     InvestigationMode::Default => InvestigationMode::Deep,
@@ -305,6 +430,7 @@ impl App {
             KeyCode::Char('/') if self.screen == Screen::Investigation => {
                 self.search_active = true;
                 self.search_query.clear();
+                self.scroll = 0;
             }
             _ => match self.screen {
                 Screen::Home => self.handle_home_key(key.code),
@@ -401,7 +527,9 @@ impl App {
                 self.scroll = 0;
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                if self.tab == Tab::Findings {
+                if !self.search_query.is_empty() {
+                    self.scroll = self.scroll.saturating_sub(1);
+                } else if self.tab == Tab::Findings {
                     self.finding_sel = self.finding_sel.saturating_sub(1);
                 } else if self.tab == Tab::Hex {
                     self.hex_offset = self.hex_offset.saturating_sub(16);
@@ -410,7 +538,9 @@ impl App {
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.tab == Tab::Findings {
+                if !self.search_query.is_empty() {
+                    self.scroll = self.scroll.saturating_add(1);
+                } else if self.tab == Tab::Findings {
                     let max = self
                         .report
                         .as_ref()
@@ -423,14 +553,14 @@ impl App {
                 }
             }
             KeyCode::PageUp => {
-                if self.tab == Tab::Hex {
+                if self.tab == Tab::Hex && self.search_query.is_empty() {
                     self.hex_offset = self.hex_offset.saturating_sub(256);
                 } else {
                     self.scroll = self.scroll.saturating_sub(12);
                 }
             }
             KeyCode::PageDown => {
-                if self.tab == Tab::Hex {
+                if self.tab == Tab::Hex && self.search_query.is_empty() {
                     self.hex_offset = self.hex_offset.saturating_add(256);
                 } else {
                     self.scroll = self.scroll.saturating_add(12);
@@ -452,7 +582,7 @@ impl App {
                     self.hex_offset = 0;
                 }
             }
-            KeyCode::Enter if self.tab == Tab::Findings => {
+            KeyCode::Enter if self.tab == Tab::Findings && self.search_query.is_empty() => {
                 if let Some(report) = &self.report
                     && let Some(f) = report.findings.get(self.finding_sel)
                     && let Some(off) = f.offset
@@ -466,41 +596,127 @@ impl App {
                         format!("Jumped to {} offset 0x{off:x} from {}", f.artifact_id, f.id);
                 }
             }
-            KeyCode::Esc => self.screen = Screen::Browser,
-            KeyCode::Char('1') => self.tab = Tab::Overview,
-            KeyCode::Char('2') => self.tab = Tab::Structure,
-            KeyCode::Char('3') => self.tab = Tab::Metadata,
-            KeyCode::Char('4') => self.tab = Tab::Contents,
-            KeyCode::Char('5') => self.tab = Tab::Decode,
-            KeyCode::Char('6') => self.tab = Tab::Findings,
-            KeyCode::Char('7') => self.tab = Tab::Hex,
-            KeyCode::Char('8') => self.tab = Tab::Report,
+            KeyCode::Esc => {
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.scroll = 0;
+                } else {
+                    self.screen = Screen::Browser;
+                }
+            }
+            KeyCode::Char('1') => {
+                self.search_query.clear();
+                self.tab = Tab::Overview;
+            }
+            KeyCode::Char('2') => {
+                self.search_query.clear();
+                self.tab = Tab::Structure;
+            }
+            KeyCode::Char('3') => {
+                self.search_query.clear();
+                self.tab = Tab::Metadata;
+            }
+            KeyCode::Char('4') => {
+                self.search_query.clear();
+                self.tab = Tab::Contents;
+            }
+            KeyCode::Char('5') => {
+                self.search_query.clear();
+                self.tab = Tab::Decode;
+            }
+            KeyCode::Char('6') => {
+                self.search_query.clear();
+                self.tab = Tab::Findings;
+            }
+            KeyCode::Char('7') => {
+                self.search_query.clear();
+                self.tab = Tab::Hex;
+            }
+            KeyCode::Char('8') => {
+                self.search_query.clear();
+                self.tab = Tab::Report;
+            }
             _ => {}
         }
     }
 
-    fn accent_style(&self) -> Style {
-        if self.color {
+    fn pink(&self) -> Color {
+        match self.color_support {
+            ColorSupport::TrueColor => {
+                Color::Rgb(BLUSH_PINK_RGB.0, BLUSH_PINK_RGB.1, BLUSH_PINK_RGB.2)
+            }
+            ColorSupport::Ansi256 => Color::Indexed(BLUSH_PINK_256),
+            ColorSupport::Ansi16 => Color::LightMagenta,
+            ColorSupport::None => Color::Reset,
+        }
+    }
+
+    fn border_style(&self) -> Style {
+        if self.color_support.enabled() {
+            Style::default().fg(self.pink())
+        } else {
             Style::default()
-                .fg(Color::Cyan)
+        }
+    }
+
+    fn accent_style(&self) -> Style {
+        if self.color_support.enabled() {
+            Style::default()
+                .fg(self.pink())
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().add_modifier(Modifier::BOLD)
         }
     }
 
-    fn dim_style(&self) -> Style {
-        if self.color {
-            Style::default().fg(Color::DarkGray)
+    fn text_style(&self) -> Style {
+        if self.color_support.enabled() {
+            Style::default().fg(Color::White)
         } else {
             Style::default()
         }
     }
 
-    fn highlight_style(&self) -> Style {
-        if self.color {
+    fn dim_style(&self) -> Style {
+        if self.color_support.enabled() {
+            Style::default().fg(Color::Gray)
+        } else {
             Style::default()
-                .bg(Color::Cyan)
+        }
+    }
+
+    fn red_style(&self) -> Style {
+        if self.color_support.enabled() {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
+        }
+    }
+
+    fn yellow_style(&self) -> Style {
+        if self.color_support.enabled() {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
+        }
+    }
+
+    fn green_style(&self) -> Style {
+        if self.color_support.enabled() {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
+        }
+    }
+
+    fn highlight_style(&self) -> Style {
+        if self.color_support.enabled() {
+            Style::default()
+                .bg(self.pink())
                 .fg(Color::Black)
                 .add_modifier(Modifier::BOLD)
         } else {
@@ -528,13 +744,17 @@ impl App {
             Screen::History => "HISTORY",
         };
         let header = Paragraph::new(Line::from(vec![
-            Span::styled(" VIEWPOINT ", self.accent_style()),
-            Span::styled("// GOD'S EYE   ", self.dim_style()),
-            Span::raw("mode: "),
+            Span::styled(" (o) VIEWPOINT ", self.accent_style()),
+            Span::styled("// GOD'S EYE  ", self.dim_style()),
+            Span::styled("mode: ", self.text_style()),
             Span::styled(self.mode.to_string(), self.accent_style()),
-            Span::raw(format!("   [{screen_label}]")),
+            Span::styled(format!("  [{screen_label}]"), self.text_style()),
         ]))
-        .block(Block::default().borders(Borders::ALL));
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(self.border_style()),
+        );
         frame.render_widget(header, chunks[0]);
 
         match self.screen {
@@ -546,56 +766,114 @@ impl App {
         }
 
         let footer_text = if self.search_active {
-            format!("Search: {}_", self.search_query)
-        } else {
             format!(
-                "{} | [b] [w] [y] [h] [d] [q]",
-                clip_plain(&self.status_msg, area.width.saturating_sub(34) as usize)
+                "Search all artifacts: {}_  (Enter apply, Esc clear)",
+                self.search_query
+            )
+        } else if !self.search_query.is_empty() && self.screen == Screen::Investigation {
+            format!(
+                "Filter: '{}' (Esc clear) | [/] [e] [?] [h] [q]",
+                self.search_query
+            )
+        } else {
+            let hints = if self.screen == Screen::Investigation {
+                "[?] [e] [/] [d] [h] [q]"
+            } else {
+                "[?] [b] [w] [y] [d] [q]"
+            };
+            format!(
+                "{} | {hints}",
+                clip_plain(
+                    &self.status_msg,
+                    area.width.saturating_sub(hints.len() as u16 + 6) as usize
+                )
             )
         };
-        let footer = Paragraph::new(footer_text).block(Block::default().borders(Borders::ALL));
+        let footer = Paragraph::new(Span::styled(footer_text, self.text_style())).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(self.border_style()),
+        );
         frame.render_widget(footer, chunks[2]);
+
+        if self.show_help {
+            self.render_help_overlay(frame, area);
+        } else if self.show_export {
+            self.render_export_overlay(frame, area);
+        }
     }
 
     fn render_home(&self, frame: &mut Frame<'_>, area: Rect) {
         let cores = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1);
-        let mut lines = vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  VIEWPOINT  —  GOD'S EYE. Nothing goes unseen.",
+        let inner_w = area.width.saturating_sub(4) as usize;
+        let mut lines = Vec::new();
+        lines.push(Line::from(""));
+        for b in banner_lines(inner_w) {
+            lines.push(Line::from(Span::styled(
+                format!(" {b}"),
                 self.accent_style(),
-            )),
-            Line::from(""),
-            Line::from("  Quick Actions:"),
-            Line::from("    [b] / [Enter]  INSPECT — Browse files & investigate"),
-            Line::from("    [w]            WORKSPACES — Manage SQLite workspace DB"),
-            Line::from("    [y]            HISTORY — Browse past investigations"),
-            Line::from("    [d]            Toggle analysis mode (default / deep)"),
-        ];
-        if self.report.is_some() {
-            lines.push(Line::from("    [r]            Resume last investigation"));
+            )));
         }
-        lines.push(Line::from("    [q]            Quit"));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " Quick Actions:",
+            self.accent_style(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "   [b] / [Enter]  Browse & investigate a file",
+            self.text_style(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "   [w]            Workspaces (SQLite store)",
+            self.text_style(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "   [y]            History of past investigations",
+            self.text_style(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "   [d]            Toggle mode (default / deep)",
+            self.text_style(),
+        )));
+        if self.report.is_some() {
+            lines.push(Line::from(Span::styled(
+                "   [r]            Resume last investigation",
+                self.text_style(),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "   [?]            Help & symbol legend",
+            self.text_style(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "   [q]            Quit",
+            self.text_style(),
+        )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!(
-                "  System: offline pure-Rust engine · {cores} CPU threads · mode={}",
+                " System: offline pure-Rust | {cores} CPU threads | mode={}",
                 self.mode
             ),
             self.dim_style(),
         )));
-        if !self.recent.is_empty() {
-            lines.push(Line::from(""));
-            lines.push(Line::from("  Recent Investigations:"));
-            for r in &self.recent {
-                lines.push(Line::from(format!("    • {r}")));
+        if !self.recent.is_empty() && area.height >= 22 {
+            lines.push(Line::from(Span::styled(" Recent:", self.accent_style())));
+            for r in self.recent.iter().take(3) {
+                lines.push(Line::from(Span::styled(
+                    format!("   - {}", clip_plain(r, inner_w.saturating_sub(6))),
+                    self.text_style(),
+                )));
             }
         }
-        let body = Paragraph::new(lines)
-            .block(Block::default().title(" Home ").borders(Borders::ALL))
-            .wrap(Wrap { trim: false });
+        let body = Paragraph::new(lines).block(
+            Block::default()
+                .title(Span::styled(" Home ", self.accent_style()))
+                .borders(Borders::ALL)
+                .border_style(self.border_style()),
+        );
         frame.render_widget(body, area);
     }
 
@@ -612,24 +890,42 @@ impl App {
                 "  SQLite Workspace Store",
                 self.accent_style(),
             )),
-            Line::from(format!("    Path:          {db_label}")),
-            Line::from(format!(
-                "    Status:        {}",
-                if db_exists {
-                    "active"
-                } else {
-                    "not yet created (created on first CLI investigation)"
-                }
+            Line::from(Span::styled(
+                format!("    Path:          {db_label}"),
+                self.text_style(),
             )),
-            Line::from(format!(
-                "    Investigations: {}",
-                self.history_entries.len()
+            Line::from(Span::styled(
+                format!(
+                    "    Status:        {}",
+                    if db_exists {
+                        "[ok] active"
+                    } else {
+                        "[i] not yet created (created on first CLI investigation)"
+                    }
+                ),
+                if db_exists {
+                    self.green_style()
+                } else {
+                    self.dim_style()
+                },
+            )),
+            Line::from(Span::styled(
+                format!("    Investigations: {}", self.history_entries.len()),
+                self.text_style(),
             )),
             Line::from(""),
-            Line::from("  Press [y] to view History entries, [b] to Browse, [h] Home."),
+            Line::from(Span::styled(
+                "  Press [y] History, [b] Browse, [h] Home, [?] Help.",
+                self.dim_style(),
+            )),
         ];
         let body = Paragraph::new(lines)
-            .block(Block::default().title(" Workspaces ").borders(Borders::ALL))
+            .block(
+                Block::default()
+                    .title(Span::styled(" Workspaces ", self.accent_style()))
+                    .borders(Borders::ALL)
+                    .border_style(self.border_style()),
+            )
             .wrap(Wrap { trim: false });
         frame.render_widget(body, area);
     }
@@ -638,10 +934,21 @@ impl App {
         if self.history_entries.is_empty() {
             let empty = Paragraph::new(vec![
                 Line::from(""),
-                Line::from("  No recorded investigations found in workspace history."),
-                Line::from("  Run `viewpoint <path>` to populate history automatically."),
+                Line::from(Span::styled(
+                    "  [i] No recorded investigations found in workspace history.",
+                    self.text_style(),
+                )),
+                Line::from(Span::styled(
+                    "  Run `viewpoint <path>` to populate history automatically.",
+                    self.dim_style(),
+                )),
             ])
-            .block(Block::default().title(" History ").borders(Borders::ALL));
+            .block(
+                Block::default()
+                    .title(Span::styled(" History ", self.accent_style()))
+                    .borders(Borders::ALL)
+                    .border_style(self.border_style()),
+            );
             frame.render_widget(empty, area);
             return;
         }
@@ -667,18 +974,22 @@ impl App {
                 let style = if idx == self.history_sel {
                     self.highlight_style()
                 } else {
-                    Style::default()
+                    self.text_style()
                 };
                 ListItem::new(row).style(style)
             })
             .collect();
         let list = List::new(items).block(
             Block::default()
-                .title(format!(
-                    " History ({} entries — Enter to reopen) ",
-                    self.history_entries.len()
+                .title(Span::styled(
+                    format!(
+                        " History ({} entries — Enter to reopen) ",
+                        self.history_entries.len()
+                    ),
+                    self.accent_style(),
                 ))
-                .borders(Borders::ALL),
+                .borders(Borders::ALL)
+                .border_style(self.border_style()),
         );
         frame.render_widget(list, area);
     }
@@ -708,7 +1019,7 @@ impl App {
                 let style = if idx == self.browser_sel {
                     self.highlight_style()
                 } else {
-                    Style::default()
+                    self.text_style()
                 };
                 ListItem::new(row).style(style)
             })
@@ -718,7 +1029,12 @@ impl App {
             self.cwd.display(),
             if self.show_hidden { "on" } else { "off" }
         );
-        let list = List::new(items).block(Block::default().title(title).borders(Borders::ALL));
+        let list = List::new(items).block(
+            Block::default()
+                .title(Span::styled(title, self.accent_style()))
+                .borders(Borders::ALL)
+                .border_style(self.border_style()),
+        );
         frame.render_widget(list, area);
     }
 
@@ -731,45 +1047,231 @@ impl App {
         let titles: Vec<Line<'_>> = Tab::ALL.iter().map(|t| Line::from(t.title())).collect();
         let tabs = Tabs::new(titles)
             .select(self.tab.index())
-            .block(Block::default().borders(Borders::ALL).title(" Tabs "))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(self.border_style())
+                    .title(Span::styled(" Tabs (1-8 / Tab) ", self.accent_style())),
+            )
+            .style(self.text_style())
             .highlight_style(self.highlight_style());
         frame.render_widget(tabs, chunks[0]);
 
         let Some(report) = &self.report else {
-            let empty = Paragraph::new("  No investigation loaded.")
-                .block(Block::default().borders(Borders::ALL));
+            let empty = Paragraph::new("  No investigation loaded.").block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(self.border_style()),
+            );
             frame.render_widget(empty, chunks[1]);
             return;
         };
 
-        let content_h = chunks[1].height.saturating_sub(2) as usize;
         let width = chunks[1].width.saturating_sub(2) as usize;
-        let lines = self.build_tab_lines(report, width, content_h.max(1));
-        let query = self.search_query.to_ascii_lowercase();
-        let filtered: Vec<Line<'_>> = if query.is_empty() {
-            lines
-        } else {
-            lines
-                .into_iter()
-                .filter(|l| l.to_string().to_ascii_lowercase().contains(&query))
-                .collect()
-        };
+
+        // Global search across all artifacts when a search query is active.
+        if !self.search_query.is_empty() {
+            let content_h = chunks[1].height.saturating_sub(2).max(1) as usize;
+            let lines = self.build_global_search_lines(report, width);
+            let skip = self.scroll.min(lines.len().saturating_sub(1));
+            let visible: Vec<Line<'_>> = lines.into_iter().skip(skip).take(content_h).collect();
+            let body = Paragraph::new(visible).block(
+                Block::default()
+                    .title(Span::styled(
+                        format!(" Search across all artifacts: '{}' ", self.search_query),
+                        self.accent_style(),
+                    ))
+                    .borders(Borders::ALL)
+                    .border_style(self.border_style()),
+            );
+            frame.render_widget(body, chunks[1]);
+            return;
+        }
+
+        // Findings tab includes a compact plain-English explanation strip at the bottom.
+        if self.tab == Tab::Findings && chunks[1].height >= 10 {
+            let fchunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(4), Constraint::Length(5)])
+                .split(chunks[1]);
+            let list_h = fchunks[0].height.saturating_sub(2).max(1) as usize;
+            let lines = self.build_tab_lines(report, width, list_h);
+            let list_widget = Paragraph::new(lines).block(
+                Block::default()
+                    .title(Span::styled(
+                        format!(
+                            " FINDINGS ({}) — Enter jumps to Hex ",
+                            report.findings.len()
+                        ),
+                        self.accent_style(),
+                    ))
+                    .borders(Borders::ALL)
+                    .border_style(self.border_style()),
+            );
+            frame.render_widget(list_widget, fchunks[0]);
+
+            let detail_lines = if let Some(f) = report.findings.get(self.finding_sel) {
+                let (plain, next) = explain_finding(f);
+                vec![
+                    Line::from(Span::styled(
+                        format!(
+                            " {} {}",
+                            severity_symbol(f.severity),
+                            clip_plain(&f.title, width.saturating_sub(8))
+                        ),
+                        match f.severity {
+                            Severity::Critical | Severity::High => self.red_style(),
+                            Severity::Medium => self.yellow_style(),
+                            Severity::Low | Severity::Info => self.dim_style(),
+                        },
+                    )),
+                    Line::from(Span::styled(
+                        format!(" {}", clip_plain(&plain, width.saturating_sub(4))),
+                        self.text_style(),
+                    )),
+                    Line::from(Span::styled(
+                        format!(" Next: {}", clip_plain(&next, width.saturating_sub(10))),
+                        self.accent_style(),
+                    )),
+                ]
+            } else {
+                vec![Line::from(Span::styled(
+                    " No finding selected.",
+                    self.dim_style(),
+                ))]
+            };
+            let detail = Paragraph::new(detail_lines)
+                .block(
+                    Block::default()
+                        .title(Span::styled(" Explanation ", self.accent_style()))
+                        .borders(Borders::ALL)
+                        .border_style(self.border_style()),
+                )
+                .wrap(Wrap { trim: false });
+            frame.render_widget(detail, fchunks[1]);
+            return;
+        }
+
+        let content_h = chunks[1].height.saturating_sub(2).max(1) as usize;
+        let lines = self.build_tab_lines(report, width, content_h);
         let skip = if self.tab == Tab::Hex || self.tab == Tab::Findings {
             0
         } else {
-            self.scroll.min(filtered.len().saturating_sub(1))
+            self.scroll.min(lines.len().saturating_sub(1))
         };
-        let visible: Vec<Line<'_>> = filtered
-            .into_iter()
-            .skip(skip)
-            .take(content_h.max(1))
-            .collect();
+        let visible: Vec<Line<'_>> = lines.into_iter().skip(skip).take(content_h).collect();
         let body = Paragraph::new(visible).block(
             Block::default()
-                .title(format!(" {} ", self.tab.title()))
-                .borders(Borders::ALL),
+                .title(Span::styled(
+                    format!(" {} ", self.tab.title()),
+                    self.accent_style(),
+                ))
+                .borders(Borders::ALL)
+                .border_style(self.border_style()),
         );
         frame.render_widget(body, chunks[1]);
+    }
+
+    fn build_global_search_lines(
+        &self,
+        report: &InvestigationReport,
+        width: usize,
+    ) -> Vec<Line<'_>> {
+        let q = self.search_query.to_ascii_lowercase();
+        let mut out = Vec::new();
+        let max_text = width.saturating_sub(18);
+
+        for a in &report.artifacts {
+            let mut art_hits = Vec::new();
+            if a.name.to_ascii_lowercase().contains(&q)
+                || a.id.0.to_ascii_lowercase().contains(&q)
+                || a.identification
+                    .primary
+                    .label
+                    .to_ascii_lowercase()
+                    .contains(&q)
+            {
+                art_hits.push(format!(
+                    "  [identity] {} ({})",
+                    a.name, a.identification.primary.label
+                ));
+            }
+            for m in &a.metadata {
+                let s = format!("[{}] {} = {}", m.group, m.key, m.value);
+                if s.to_ascii_lowercase().contains(&q) {
+                    art_hits.push(format!("  [meta] {}", clip_plain(&s, max_text)));
+                }
+            }
+            for ind in &a.indicators {
+                let s = format!("{}: {}", ind.kind, ind.value);
+                if s.to_ascii_lowercase().contains(&q) {
+                    art_hits.push(format!("  [indicator] {}", clip_plain(&s, max_text)));
+                }
+            }
+            for hit in &a.sample_strings {
+                if hit.value.to_ascii_lowercase().contains(&q) {
+                    art_hits.push(format!(
+                        "  [str @0x{:x}] {}",
+                        hit.offset,
+                        clip_plain(&hit.value, max_text)
+                    ));
+                }
+            }
+            for node in &a.structure {
+                let s = format!("{} {}", node.name, node.detail);
+                if s.to_ascii_lowercase().contains(&q) {
+                    art_hits.push(format!("  [struct] {}", clip_plain(&s, max_text)));
+                }
+            }
+            if let Some(prev) = &a.text_preview
+                && prev.to_ascii_lowercase().contains(&q)
+            {
+                art_hits.push(format!(
+                    "  [text] {}",
+                    clip_plain(&prev.replace('\n', " "), max_text)
+                ));
+            }
+            if !art_hits.is_empty() {
+                out.push(Line::from(Span::styled(
+                    format!(" {} {}", a.id, a.name),
+                    self.accent_style(),
+                )));
+                for h in art_hits.into_iter().take(12) {
+                    out.push(Line::from(Span::styled(h, self.text_style())));
+                }
+            }
+        }
+
+        for f in &report.findings {
+            let hay = format!("{} {} {}", f.title, f.description, f.evidence).to_ascii_lowercase();
+            if hay.contains(&q) {
+                out.push(Line::from(Span::styled(
+                    format!(
+                        " {} {} {} ({})",
+                        severity_symbol(f.severity),
+                        f.id,
+                        clip_plain(&f.title, width.saturating_sub(24)),
+                        f.artifact_id
+                    ),
+                    match f.severity {
+                        Severity::Critical | Severity::High => self.red_style(),
+                        Severity::Medium => self.yellow_style(),
+                        Severity::Low | Severity::Info => self.text_style(),
+                    },
+                )));
+            }
+        }
+
+        if out.is_empty() {
+            out.push(Line::from(Span::styled(
+                format!(
+                    " [i] No matches found across all artifacts for '{}'.",
+                    self.search_query
+                ),
+                self.dim_style(),
+            )));
+        }
+        out
     }
 
     fn build_tab_lines(
@@ -780,41 +1282,133 @@ impl App {
     ) -> Vec<Line<'_>> {
         let mut out = Vec::new();
         let accent = self.accent_style();
+        let text_w = width.saturating_sub(4);
+
         match self.tab {
             Tab::Overview => {
-                out.push(Line::from(Span::styled(" What is this?", accent)));
-                out.push(Line::from(format!("  {}", report.summary.what_is_this)));
+                let verdict = compute_verdict(report);
+                let flags = collect_flags(report);
+                let next_steps = suggested_next_steps(report, &verdict, &flags);
+                let v_style = match verdict.level {
+                    VerdictLevel::Dangerous => self.red_style(),
+                    VerdictLevel::Suspicious => self.yellow_style(),
+                    VerdictLevel::NoThreatsFound => self.green_style(),
+                };
+
+                // 1. Verdict first
+                out.push(Line::from(Span::styled(
+                    format!(
+                        " {} VERDICT: {}",
+                        verdict.level.symbol(),
+                        verdict.level.label()
+                    ),
+                    v_style,
+                )));
+                for r in &verdict.reasons {
+                    out.push(Line::from(Span::styled(
+                        format!("   - {}", clip_plain(r, text_w)),
+                        self.text_style(),
+                    )));
+                }
+                out.push(Line::from(Span::styled(
+                    format!("   {}", clip_plain(&verdict.disclaimer, text_w)),
+                    self.dim_style(),
+                )));
                 out.push(Line::from(""));
+
+                // 2. What is this?
+                out.push(Line::from(Span::styled(" What is this?", accent)));
+                if let Some(root) = report.artifacts.first() {
+                    out.push(Line::from(Span::styled(
+                        format!(
+                            "   {}",
+                            clip_plain(
+                                &format!(
+                                    "{} — {} ({}, {} B)",
+                                    report.root_name,
+                                    root.identification.primary.label,
+                                    root.identification.primary.mime,
+                                    root.size
+                                ),
+                                text_w
+                            )
+                        ),
+                        self.text_style(),
+                    )));
+                }
+                out.push(Line::from(""));
+
+                // 3. Flags found (highlighted box)
+                if !flags.is_empty() {
+                    out.push(Line::from(Span::styled(
+                        format!(" +-- Flags Found ({}) --+", flags.len()),
+                        accent,
+                    )));
+                    for fl in &flags {
+                        out.push(Line::from(vec![
+                            Span::styled(" | ", accent),
+                            Span::styled(
+                                format!("[ok] {}", clip_plain(fl, text_w.saturating_sub(8))),
+                                self.green_style(),
+                            ),
+                        ]));
+                    }
+                    out.push(Line::from(Span::styled(" +--------------------+", accent)));
+                    out.push(Line::from(""));
+                }
+
+                // 4. What is inside?
                 out.push(Line::from(Span::styled(" What is inside?", accent)));
                 for s in &report.summary.what_is_inside {
-                    out.push(Line::from(format!(
-                        "  • {}",
-                        clip_plain(s, width.saturating_sub(4))
+                    out.push(Line::from(Span::styled(
+                        format!("   {}", clip_plain(s, text_w)),
+                        self.text_style(),
                     )));
                 }
                 out.push(Line::from(""));
-                out.push(Line::from(Span::styled(" What is suspicious?", accent)));
-                for s in &report.summary.what_is_suspicious {
-                    out.push(Line::from(format!(
-                        "  • {}",
-                        clip_plain(s, width.saturating_sub(4))
+
+                // 5. Next steps
+                out.push(Line::from(Span::styled(" Next steps", accent)));
+                for step in &next_steps {
+                    out.push(Line::from(Span::styled(
+                        format!("   - {}", clip_plain(step, text_w)),
+                        self.text_style(),
                     )));
                 }
                 out.push(Line::from(""));
-                out.push(Line::from(Span::styled(" Unresolved / limits:", accent)));
-                for s in &report.summary.what_could_not_be_opened {
-                    out.push(Line::from(format!(
-                        "  • {}",
-                        clip_plain(s, width.saturating_sub(4))
-                    )));
-                }
+
+                // 6. Technical details (hashes lower down)
                 if let Some(root) = report.artifacts.first() {
-                    out.push(Line::from(""));
-                    out.push(Line::from(Span::styled(" Root Hashes:", accent)));
-                    out.push(Line::from(format!("  CRC32:  {}", root.hashes.crc32)));
-                    out.push(Line::from(format!("  MD5:    {}", root.hashes.md5)));
-                    out.push(Line::from(format!("  SHA1:   {}", root.hashes.sha1)));
-                    out.push(Line::from(format!("  SHA256: {}", root.hashes.sha256)));
+                    out.push(Line::from(Span::styled(
+                        " Technical details (hashes)",
+                        accent,
+                    )));
+                    out.push(Line::from(Span::styled(
+                        format!(
+                            "   Entropy: {:.2} bits/byte ({})",
+                            root.entropy.overall, root.entropy.classification
+                        ),
+                        self.dim_style(),
+                    )));
+                    out.push(Line::from(Span::styled(
+                        format!("   CRC32:   {}", root.hashes.crc32),
+                        self.dim_style(),
+                    )));
+                    out.push(Line::from(Span::styled(
+                        format!("   MD5:     {}", root.hashes.md5),
+                        self.dim_style(),
+                    )));
+                    out.push(Line::from(Span::styled(
+                        format!("   SHA-1:   {}", root.hashes.sha1),
+                        self.dim_style(),
+                    )));
+                    out.push(Line::from(Span::styled(
+                        format!(
+                            "   SHA-256: {}",
+                            clip_plain(&root.hashes.sha256, text_w.saturating_sub(10))
+                        ),
+                        self.dim_style(),
+                    )));
                 }
             }
             Tab::Structure => {
@@ -824,12 +1418,18 @@ impl App {
                         accent,
                     )));
                     if a.structure.is_empty() {
-                        out.push(Line::from("  (no structured nodes parsed)"));
+                        out.push(Line::from(Span::styled(
+                            "  (no structured nodes parsed)",
+                            self.dim_style(),
+                        )));
                     }
                     for n in &a.structure {
-                        out.push(Line::from(format!(
-                            "  0x{:06x} (+{:>6})  {:<12} {}",
-                            n.offset, n.size, n.name, n.detail
+                        out.push(Line::from(Span::styled(
+                            format!(
+                                "  0x{:06x} (+{:>6})  {:<12} {}",
+                                n.offset, n.size, n.name, n.detail
+                            ),
+                            self.text_style(),
                         )));
                     }
                 }
@@ -844,14 +1444,17 @@ impl App {
                         accent,
                     )));
                     for m in &a.metadata {
-                        out.push(Line::from(format!(
-                            "  [{}] {} = {}",
-                            m.group, m.key, m.value
+                        out.push(Line::from(Span::styled(
+                            format!("  [{}] {} = {}", m.group, m.key, m.value),
+                            self.text_style(),
                         )));
                     }
                 }
                 if out.is_empty() {
-                    out.push(Line::from("  No structured metadata extracted."));
+                    out.push(Line::from(Span::styled(
+                        "  [i] No structured metadata extracted.",
+                        self.dim_style(),
+                    )));
                 }
             }
             Tab::Contents => {
@@ -866,9 +1469,12 @@ impl App {
                         .last()
                         .map(|s| format!(" [{}]", s.method))
                         .unwrap_or_default();
-                    out.push(Line::from(format!(
-                        "  {pad}{} {} — {} ({} B){via}",
-                        a.id, a.name, a.identification.primary.label, a.size
+                    out.push(Line::from(Span::styled(
+                        format!(
+                            "  {pad}{} {} — {} ({} B){via}",
+                            a.id, a.name, a.identification.primary.label, a.size
+                        ),
+                        self.text_style(),
                     )));
                 }
             }
@@ -884,16 +1490,22 @@ impl App {
                         .iter()
                         .map(|s| s.method.as_str())
                         .collect();
-                    out.push(Line::from(format!(
-                        "  {} {}: {} ({} B)",
-                        a.id,
-                        a.name,
-                        chain.join(" -> "),
-                        a.size
+                    out.push(Line::from(Span::styled(
+                        format!(
+                            "  {} {}: {} ({} B)",
+                            a.id,
+                            a.name,
+                            chain.join(" -> "),
+                            a.size
+                        ),
+                        self.text_style(),
                     )));
                 }
                 if !found {
-                    out.push(Line::from("  No decoded/extracted chains."));
+                    out.push(Line::from(Span::styled(
+                        "  [i] No decoded/extracted chains.",
+                        self.dim_style(),
+                    )));
                 }
             }
             Tab::Findings => {
@@ -909,6 +1521,7 @@ impl App {
                         .offset
                         .map(|o| format!("0x{o:x}"))
                         .unwrap_or_else(|| "-".to_string());
+                    let sym = severity_symbol(f.severity);
                     let sev = match f.severity {
                         Severity::Critical => "CRIT",
                         Severity::High => "HIGH",
@@ -917,20 +1530,27 @@ impl App {
                         Severity::Info => "INFO",
                     };
                     let row = format!(
-                        " {} [{sev}] {:<10} {:>8}  {}",
+                        " {sym} {} [{sev}] {:>7}  {}",
                         f.id,
-                        f.status,
                         off,
-                        clip_plain(&f.title, width.saturating_sub(32))
+                        clip_plain(&f.title, width.saturating_sub(24))
                     );
-                    if idx == self.finding_sel {
-                        out.push(Line::from(Span::styled(row, self.highlight_style())));
+                    let style = if idx == self.finding_sel {
+                        self.highlight_style()
                     } else {
-                        out.push(Line::from(row));
-                    }
+                        match f.severity {
+                            Severity::Critical | Severity::High => self.red_style(),
+                            Severity::Medium => self.yellow_style(),
+                            Severity::Low | Severity::Info => self.text_style(),
+                        }
+                    };
+                    out.push(Line::from(Span::styled(row, style)));
                 }
                 if out.is_empty() {
-                    out.push(Line::from("  No findings recorded."));
+                    out.push(Line::from(Span::styled(
+                        "  [ok] No findings recorded.",
+                        self.green_style(),
+                    )));
                 }
             }
             Tab::Hex => {
@@ -941,7 +1561,7 @@ impl App {
                 if let Some(art) = target {
                     out.push(Line::from(Span::styled(
                         format!(
-                            " Artifact {} ({}, {} B) — [[]/[]] switch artifact",
+                            " Artifact {} ({}, {} B) — [[]/[]] switch artifact, [e] export",
                             art.id, art.name, art.size
                         ),
                         accent,
@@ -970,27 +1590,120 @@ impl App {
                                     hex.push_str("   ");
                                 }
                             }
-                            out.push(Line::from(format!(" {off:08x}  {hex} |{asc}|")));
+                            out.push(Line::from(Span::styled(
+                                format!(" {off:08x}  {hex} |{asc}|"),
+                                self.text_style(),
+                            )));
                         }
                     } else {
-                        out.push(Line::from(
-                            "  Raw bytes not retained in memory for this artifact.",
-                        ));
+                        out.push(Line::from(Span::styled(
+                            "  [i] Raw bytes not retained in memory for this artifact.",
+                            self.dim_style(),
+                        )));
                     }
                 }
             }
             Tab::Report => {
                 let md = viewpoint_report::render_markdown(report);
                 for line in md.lines() {
-                    out.push(Line::from(format!(
-                        "  {}",
-                        clip_plain(line, width.saturating_sub(4))
+                    out.push(Line::from(Span::styled(
+                        format!("  {}", clip_plain(line, text_w)),
+                        self.text_style(),
                     )));
                 }
             }
         }
         out
     }
+
+    fn render_help_overlay(&self, frame: &mut Frame<'_>, area: Rect) {
+        let popup = centered_rect(area, 64, 18);
+        frame.render_widget(Clear, popup);
+        let lines = vec![
+            Line::from(Span::styled(" Navigation", self.accent_style())),
+            Line::from("  [h] Home   [b] Browse   [w] Workspaces   [y] History"),
+            Line::from("  [j]/[k] or Up/Down Move / Scroll   [Enter] Open / Jump"),
+            Line::from("  [1]-[8] or Tab/Shift+Tab Switch investigation tabs"),
+            Line::from("  [[] / []] Switch artifact in Hex view"),
+            Line::from(""),
+            Line::from(Span::styled(" Tools", self.accent_style())),
+            Line::from("  [/] Search across all artifacts   [Esc] Clear / Back"),
+            Line::from("  [e] Export selected artifact or full report bundle"),
+            Line::from("  [d] Toggle deep mode              [q] Quit"),
+            Line::from(""),
+            Line::from(Span::styled(" Symbol Legend", self.accent_style())),
+            Line::from(vec![
+                Span::styled("  [!!] ", self.red_style()),
+                Span::raw("Critical / High    "),
+                Span::styled("[!] ", self.yellow_style()),
+                Span::raw("Medium / Warning"),
+            ]),
+            Line::from(vec![
+                Span::styled("  [i]  ", self.dim_style()),
+                Span::raw("Info / Note        "),
+                Span::styled("[ok] ", self.green_style()),
+                Span::raw("No threats / Passed"),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                " Press [?] or [Esc] to close",
+                self.dim_style(),
+            )),
+        ];
+        let help = Paragraph::new(lines).block(
+            Block::default()
+                .title(Span::styled(" Help — VIEWPOINT v2 ", self.accent_style()))
+                .borders(Borders::ALL)
+                .border_style(self.border_style()),
+        );
+        frame.render_widget(help, popup);
+    }
+
+    fn render_export_overlay(&self, frame: &mut Frame<'_>, area: Rect) {
+        let popup = centered_rect(area, 60, 9);
+        frame.render_widget(Clear, popup);
+        let art_label = self
+            .report
+            .as_ref()
+            .and_then(|r| {
+                r.artifacts
+                    .get(self.artifact_idx)
+                    .or_else(|| r.artifacts.first())
+            })
+            .map(|a| format!("{} ({})", a.id, a.name))
+            .unwrap_or_else(|| "none".to_string());
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  [r]  Export full report bundle (JSON, MD, HTML + extracted)",
+                self.text_style(),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "  [a]  Export selected artifact bytes: {}",
+                    clip_plain(&art_label, 28)
+                ),
+                self.text_style(),
+            )),
+            Line::from(""),
+            Line::from(Span::styled("  [Esc] Cancel", self.dim_style())),
+        ];
+        let exp = Paragraph::new(lines).block(
+            Block::default()
+                .title(Span::styled(" Export ", self.accent_style()))
+                .borders(Borders::ALL)
+                .border_style(self.border_style()),
+        );
+        frame.render_widget(exp, popup);
+    }
+}
+
+fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
+    let w = max_w.min(area.width.saturating_sub(2)).max(20);
+    let h = max_h.min(area.height.saturating_sub(2)).max(6);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
 }
 
 fn default_history_path() -> Option<PathBuf> {
@@ -1072,23 +1785,78 @@ mod tests {
     }
 
     #[test]
-    fn renders_home_at_80x24_without_panic() {
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        let mut app = App::new(None, InvestigationMode::Default);
-        terminal.draw(|f| app.render(f)).expect("draw");
-        let text = buffer_text(&terminal);
-        assert!(text.contains("VIEWPOINT"));
-        assert!(text.contains("GOD'S EYE"));
+    fn renders_home_at_60_80_120_200_without_panic() {
+        for &(w, h) in &[(60u16, 24u16), (80, 24), (120, 30), (200, 40)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            let mut app = App::new(None, InvestigationMode::Default);
+            terminal.draw(|f| app.render(f)).expect("draw");
+            let text = buffer_text(&terminal);
+            assert!(text.contains("VIEWPOINT"), "missing VIEWPOINT at {w}x{h}");
+            assert!(text.contains("GOD'S EYE"), "missing GOD'S EYE at {w}x{h}");
+        }
     }
 
     #[test]
-    fn handles_navigation_and_quit_keys() {
+    fn handles_navigation_help_search_export_and_quit() {
+        let engine = default_engine();
+        let report = engine.investigate_bytes(
+            "flag_demo.txt",
+            None,
+            b"hello world CTFlearn{tui_test_ok} secret_marker\n".to_vec(),
+            InvestigationMode::Default,
+            None,
+            None,
+        );
+        let export_dir = std::env::temp_dir().join(format!("vp_tui_exp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&export_dir);
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
         let mut app = App::new(None, InvestigationMode::Default);
-        app.handle_key_event(KeyEvent::from(KeyCode::Char('b')));
-        assert_eq!(app.screen, Screen::Browser);
-        app.handle_key_event(KeyEvent::from(KeyCode::Char('d')));
-        assert_eq!(app.mode, InvestigationMode::Deep);
+        app.set_export_dir(export_dir.clone());
+        app.load_report(report);
+
+        // Overview shows verdict + flag box
+        terminal.draw(|f| app.render(f)).expect("draw overview");
+        let ov = buffer_text(&terminal);
+        assert!(ov.contains("NO THREATS FOUND"));
+        assert!(ov.contains("CTFlearn{tui_test_ok}"));
+
+        // Help overlay (`?`)
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('?')));
+        assert!(app.show_help);
+        terminal.draw(|f| app.render(f)).expect("draw help");
+        assert!(buffer_text(&terminal).contains("Symbol Legend"));
+        app.handle_key_event(KeyEvent::from(KeyCode::Esc));
+        assert!(!app.show_help);
+
+        // Global search across all artifacts (`/`)
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('/')));
+        for c in "secret_marker".chars() {
+            app.handle_key_event(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        terminal.draw(|f| app.render(f)).expect("draw search");
+        let search_txt = buffer_text(&terminal);
+        assert!(search_txt.contains("Search across all artifacts"));
+        assert!(search_txt.contains("secret_marker"));
+        app.handle_key_event(KeyEvent::from(KeyCode::Esc));
+
+        // Export artifact (`e` then `a`)
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('e')));
+        assert!(app.show_export);
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('a')));
+        assert!(!app.show_export);
+        assert!(app.status_msg.contains("[ok] Exported A0001"));
+
+        // Export full report bundle (`e` then `r`)
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('e')));
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('r')));
+        assert!(app.status_msg.contains("[ok] Exported"));
+        let _ = fs::remove_dir_all(&export_dir);
+
+        // Quit
         app.handle_key_event(KeyEvent::from(KeyCode::Char('q')));
         assert!(app.should_quit);
     }

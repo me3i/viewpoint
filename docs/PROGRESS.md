@@ -1,9 +1,16 @@
 # VIEWPOINT Progress
 
 ## Current Stage
-Stage 3 complete (all requested groups (4), (5), (6), remaining format headers, release benchmarks, and TUI PTY verification done). Offline codec limitations are honestly documented.
+VIEWPOINT v2 complete — redesigned beginner-friendly CLI and TUI preserving the existing calm Ratatui/Crossterm layout, with width-aware ASCII banner + eye logo + `GOD'S EYE`, blush pink `#F4A7B9` theme with 256/16 color fallbacks, `NO_COLOR`/pipe support, non-color symbols `[!!] [!] [i] [ok]`, evidence-based verdicts (`DANGEROUS`, `SUSPICIOUS`, `NO THREATS FOUND`), plain-English finding explanations + next steps, `WORD{...}` flag detection (avoiding ordinary code/JSON), TUI `?` help overlay, cross-artifact `/` search, and `e` export.
 
 ## Done
+- **VIEWPOINT v2 (`viewpoint-core::brand`, `viewpoint-core::verdict`, `strings.rs`, `viewpoint-cli`, `viewpoint-tui`):**
+  - Width-aware ASCII banner with eye logo and `GOD'S EYE` (`Full` >= 76, `Compact` 48..76, `Plain` < 48).
+  - Blush pink `#F4A7B9` palette (TrueColor -> xterm-256 index `217` -> 16-color `LightMagenta` -> `None` for `NO_COLOR`/pipes/dumb term).
+  - Evidence-based verdicts (`DANGEROUS`, `SUSPICIOUS`, `NO THREATS FOUND`) with explicit "not an antivirus" disclaimer; never says "safe". Flags or hidden data alone never trigger `DANGEROUS`.
+  - Beginner-friendly report order: Verdict -> What is this? -> Flags Found box -> What is inside? -> Next steps -> Findings (one plain sentence + `Next:`) -> Could not open/limits -> Technical details (hashes moved lower).
+  - Smart `WORD{...}` flag matching (`CTFlearn{...}`, `picoCTF{...}`, `FLAG{...}`, etc.) rejecting ordinary code, CSS, LaTeX, and JSON.
+  - TUI v2: `?` help screen with symbol legend, `/` search across all artifacts, `e` export of selected artifact bytes or full report bundle. No new CLI flags added.
 - **Pure-Rust Decompression Crates (`bzip2-rs`, `lzma-rs`, `ruzstd`, `sevenz-rust2`, `cab`):** Replaced header-only unresolved notes with real bounded decompression (8 MiB/stream, 32 MiB/archive, 100x bomb ratio guard, 16 MiB Zstd window, 64 MiB 7z memory limit, 256 entry cap, path traversal checks). Verified recursive `tar.bz2`, `tar.xz`, `tar.zst`, `bz2`, `xz`, `zst`, `7z`, and `cab` flag recovery plus real bomb detection (ratio 21845x/4681x/12192x) and clean archives raising 0 High findings. RAR intentionally remains header-only/unsupported.
 - **Uncommitted changes check (`b167d11`):** Verified and committed `Cargo.lock` (`serde_json` sync) and `archive.rs` (`checked_div` clippy fix).
 - **Group (4) Mach-O & WASM (`7edd5ba`):** Thin 32/64 LE/BE & fat/universal 32/64 Mach-O parser (load commands, segments, RWX, entropy, dylibs, UUID, `LC_CODE_SIGNATURE`, `LC_ENCRYPTION_INFO`, `LC_SYMTAB`, `LC_MAIN`) and WASM binary parser (LEB128 sections, imports, exports, custom sections, entropy). Zero High findings on clean fixtures.

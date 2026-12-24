@@ -29,10 +29,328 @@ static SECRET_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:password|passwd|secret|api[_-]?key|token|private[_-]?key|authorization|bearer)\s*[:=]\s*["']?[^\s"']{4,128}"#)
         .unwrap_or_else(|_| unreachable!("static regex"))
 });
-static FLAG_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:CTF|FLAG|HTB|THM|PICOCTF)\{[^}\r\n]{2,128}\}")
+static FLAG_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b([A-Za-z][A-Za-z0-9_]{1,23})\{([^}\r\n{]{3,128})\}")
         .unwrap_or_else(|_| unreachable!("static regex"))
 });
+
+const EXCLUDED_FLAG_PREFIXES: &[&str] = &[
+    "if",
+    "else",
+    "for",
+    "while",
+    "loop",
+    "match",
+    "switch",
+    "case",
+    "catch",
+    "finally",
+    "try",
+    "fn",
+    "def",
+    "func",
+    "function",
+    "class",
+    "struct",
+    "enum",
+    "impl",
+    "trait",
+    "mod",
+    "pub",
+    "let",
+    "var",
+    "const",
+    "return",
+    "import",
+    "from",
+    "export",
+    "type",
+    "interface",
+    "namespace",
+    "package",
+    "with",
+    "async",
+    "await",
+    "yield",
+    "do",
+    "begin",
+    "end",
+    "printf",
+    "format",
+    "println",
+    "eprintln",
+    "write",
+    "writeln",
+    "panic",
+    "assert",
+    "macro",
+    "rule",
+    "media",
+    "keyframes",
+    "supports",
+    "layer",
+    "scope",
+    "font",
+    "style",
+    "script",
+    "body",
+    "html",
+    "div",
+    "span",
+    "main",
+    "init",
+    "new",
+    "get",
+    "set",
+    "del",
+    "map",
+    "dict",
+    "json",
+    "data",
+    "item",
+    "obj",
+    "req",
+    "res",
+    "err",
+    "ctx",
+    "cfg",
+    "env",
+    "val",
+    "str",
+    "int",
+    "fmt",
+    "re",
+    "os",
+    "io",
+    "fs",
+    "path",
+    "url",
+    "http",
+    "rgb",
+    "rgba",
+    "hsl",
+    "hsla",
+    "calc",
+    "textbf",
+    "textit",
+    "emph",
+    "section",
+    "subsection",
+    "ref",
+    "cite",
+    "label",
+    "frac",
+    "sqrt",
+    "text",
+    "mathrm",
+    "mathbf",
+    "include",
+    "require",
+    "define",
+    "lambda",
+    "select",
+    "where",
+    "insert",
+    "update",
+    "delete",
+    "create",
+    "table",
+    "index",
+    "union",
+    "join",
+    "group",
+    "order",
+    "having",
+    "limit",
+    "offset",
+    "default",
+    "static",
+    "public",
+    "private",
+    "protected",
+    "abstract",
+    "virtual",
+    "override",
+    "extern",
+    "unsafe",
+    "move",
+    "box",
+    "vec",
+    "option",
+    "result",
+    "some",
+    "none",
+    "ok",
+    "true",
+    "false",
+    "null",
+    "undefined",
+    "nan",
+    "inf",
+    "typedef",
+    "sizeof",
+    "typeof",
+    "instanceof",
+    "throw",
+    "throws",
+    "extends",
+    "implements",
+    "super",
+    "this",
+    "self",
+    "crate",
+    "inline",
+    "mut",
+    "dyn",
+    "use",
+    "as",
+    "in",
+    "is",
+    "not",
+    "and",
+    "or",
+    "xor",
+    "byte",
+    "char",
+    "bool",
+    "void",
+    "auto",
+    "long",
+    "short",
+    "float",
+    "double",
+    "signed",
+    "unsigned",
+    "register",
+    "volatile",
+    "constexpr",
+    "template",
+    "typename",
+    "operator",
+    "friend",
+    "using",
+    "mutable",
+    "explicit",
+    "noexcept",
+    "header",
+    "footer",
+    "config",
+    "params",
+    "args",
+    "props",
+    "state",
+    "options",
+    "payload",
+    "response",
+    "request",
+    "schema",
+    "query",
+    "value",
+    "entry",
+    "node",
+    "error",
+];
+
+/// Returns `true` when `candidate` looks like a genuine `WORD{...}` CTF flag
+/// rather than ordinary code, CSS, LaTeX, or JSON.
+#[must_use]
+pub fn is_valid_flag_token(candidate: &str) -> bool {
+    let Some((prefix, rest)) = candidate.split_once('{') else {
+        return false;
+    };
+    let Some(inner) = rest.strip_suffix('}') else {
+        return false;
+    };
+    if prefix.len() < 2 || prefix.len() > 24 {
+        return false;
+    }
+    let mut p_chars = prefix.chars();
+    if !p_chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    if !p_chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    let prefix_lc = prefix.to_ascii_lowercase();
+    if EXCLUDED_FLAG_PREFIXES.contains(&prefix_lc.as_str()) {
+        return false;
+    }
+    is_valid_flag_body(inner)
+}
+
+fn is_valid_flag_body(inner: &str) -> bool {
+    if inner.len() < 3 || inner.len() > 128 {
+        return false;
+    }
+    // Reject leading/trailing whitespace inside braces (typical of code/JSON blocks).
+    if inner.starts_with(char::is_whitespace) || inner.ends_with(char::is_whitespace) {
+        return false;
+    }
+    // Must contain at least one ASCII alphanumeric character.
+    if !inner.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    // Reject characters & patterns strongly indicative of JSON, code, CSS, or markup.
+    if inner.chars().any(|c| {
+        matches!(
+            c,
+            '{' | '}' | '\n' | '\r' | '\t' | '"' | ';' | '\'' | '<' | '>'
+        )
+    }) {
+        return false;
+    }
+    for bad in ["=>", "->", "==", "!=", "&&", "||", "//", "/*", ", "] {
+        if inner.contains(bad) {
+            return false;
+        }
+    }
+    // Reject JSON/object/CSS key:value syntax (e.g., `foo{key:val}` or `foo{a: 1}`).
+    if inner.contains(':') {
+        return false;
+    }
+    // Reject assignments/calls/tuples typical of code snippets.
+    if inner.contains(" = ") || inner.contains('(') || inner.contains(')') {
+        return false;
+    }
+    // Reject pure placeholder ellipses/dashes like `foo{...}`.
+    if inner.chars().all(|c| matches!(c, '.' | '-' | '_')) {
+        return false;
+    }
+    true
+}
+
+/// Find unique `WORD{...}` flag tokens in `text`, filtering out ordinary code and JSON.
+#[must_use]
+pub fn find_flags(text: &str) -> Vec<String> {
+    find_flags_with_offsets(text)
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect()
+}
+
+/// Find unique `(byte_offset, token)` flag matches in `text`.
+fn find_flags_with_offsets(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for caps in FLAG_WORD_RE.captures_iter(text) {
+        let Some(full) = caps.get(0) else {
+            continue;
+        };
+        let start = full.start();
+        // Skip if immediately preceded by member/path/template sigils (e.g., `obj.fn{x}`, `${x}`, `#{x}`).
+        if start > 0 {
+            let prev = text[..start].chars().next_back();
+            if matches!(prev, Some('.' | '/' | '\\' | '$' | '@' | '#' | ':')) {
+                continue;
+            }
+        }
+        let token = full.as_str();
+        if is_valid_flag_token(token) && seen.insert(token.to_string()) {
+            out.push((start, token.to_string()));
+        }
+    }
+    out
+}
 
 /// Extracted strings result with total count observed before truncation.
 #[derive(Debug, Default)]
@@ -182,14 +500,13 @@ pub fn extract_indicators(hits: &[StringHit], max_indicators: usize) -> Vec<Indi
     let mut out = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
 
-    let patterns: [(&str, &Regex); 7] = [
+    let patterns: [(&str, &Regex); 6] = [
         ("url", &URL_RE),
         ("email", &EMAIL_RE),
         ("ipv4", &IPV4_RE),
         ("unix_path", &UNIX_PATH_RE),
         ("windows_path", &WIN_PATH_RE),
         ("secret_hint", &SECRET_HINT_RE),
-        ("flag_pattern", &FLAG_HINT_RE),
     ];
 
     for hit in hits {
@@ -210,6 +527,19 @@ pub fn extract_indicators(hits: &[StringHit], max_indicators: usize) -> Vec<Indi
                         offset: Some(hit.offset + m.start() as u64),
                     });
                 }
+            }
+        }
+        for (rel_off, val) in find_flags_with_offsets(&hit.value) {
+            if out.len() >= max_indicators {
+                return out;
+            }
+            let key = ("flag_pattern".to_string(), val.clone());
+            if seen.insert(key) {
+                out.push(Indicator {
+                    kind: "flag_pattern".to_string(),
+                    value: val,
+                    offset: Some(hit.offset + rel_off as u64),
+                });
             }
         }
     }
@@ -270,5 +600,48 @@ mod tests {
                 .iter()
                 .any(|h| h.encoding == StringEncoding::Utf16Be && h.value == "BE_TEXT")
         );
+    }
+
+    #[test]
+    fn matches_word_brace_flags_without_matching_code_or_json() {
+        let positives = [
+            "CTFlearn{hello_world_123}",
+            "picoCTF{s0m3_th1ng_c00l}",
+            "FLAG{viewpoint_works}",
+            "HTB{h4ck_th3_b0x}",
+            "customCTF{space separated flag}",
+            "SECCON{abc-def_456}",
+        ];
+        for p in positives {
+            assert_eq!(find_flags(p), vec![p], "expected flag match for {p}");
+        }
+
+        let negatives = [
+            r#"{"name": "alice", "id": 1}"#,
+            r#"data{"key": "value"}"#,
+            "if{return 1;}",
+            "body{color:red}",
+            "struct{a: i32, b: i32}",
+            "main{return 0;}",
+            "fn{let x = 1;}",
+            "foo{ ... }",
+            "foo{a, b, c}",
+            "bar{x = 2}",
+            "obj.method{arg}",
+            "std::vec{123}",
+            "${env_var}",
+            "#{ruby_interp}",
+            "placeholder{---}",
+            "format{x: 10}",
+            "func{call(x)}",
+            "try{do_work()}",
+        ];
+        for n in negatives {
+            assert!(
+                find_flags(n).is_empty(),
+                "did not expect flag match for {n:?}, got {:?}",
+                find_flags(n)
+            );
+        }
     }
 }

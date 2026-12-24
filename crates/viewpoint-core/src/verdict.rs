@@ -1,0 +1,568 @@
+//! Evidence-based safety verdicts, plain-English finding explanations, next steps, and flag extraction.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::brand::NOT_AN_ANTIVIRUS;
+use crate::model::{Finding, FormatCategory, InvestigationReport, Severity};
+use crate::strings::find_flags;
+
+/// High-level evidence-based verdict. Never claims a file is "safe".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictLevel {
+    Dangerous,
+    Suspicious,
+    NoThreatsFound,
+}
+
+impl VerdictLevel {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dangerous => "DANGEROUS",
+            Self::Suspicious => "SUSPICIOUS",
+            Self::NoThreatsFound => "NO THREATS FOUND",
+        }
+    }
+
+    #[must_use]
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Dangerous => "[!!]",
+            Self::Suspicious => "[!]",
+            Self::NoThreatsFound => "[ok]",
+        }
+    }
+}
+
+/// Complete verdict with reasons and non-antivirus disclaimer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verdict {
+    pub level: VerdictLevel,
+    pub reasons: Vec<String>,
+    pub disclaimer: String,
+}
+
+/// Compute an evidence-based verdict from an `InvestigationReport`.
+///
+/// Rules:
+/// - `DANGEROUS` requires concrete high-risk threat evidence:
+///   - Office macros with auto-run triggers
+///   - PDF `/Launch`, `/JavaScript`, `/JS`, `/OpenAction`, or `/AA` actions
+///   - Executable disguised by a misleading file extension
+///   - Archive bomb / extreme compression ratio
+///   - Path traversal entry names in an archive
+///   - Critical-severity findings
+/// - A flag token or hidden data alone is NEVER `DANGEROUS`.
+/// - Clean files with only Info/Low observations get `NO THREATS FOUND`.
+#[must_use]
+pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
+    let mut danger_reasons: Vec<String> = Vec::new();
+    let mut suspicious_reasons: Vec<String> = Vec::new();
+
+    // 1. Disguised executable: root artifact is an executable whose extension claims otherwise.
+    if let Some(root) = report.artifacts.first()
+        && root.identification.primary.category == FormatCategory::Executable
+        && let Some(mismatch) = &root.identification.extension_mismatch
+    {
+        push_unique(
+            &mut danger_reasons,
+            format!("Executable disguised by extension ({mismatch})"),
+        );
+    }
+
+    // 2. Inspect findings for concrete threat evidence.
+    for f in &report.findings {
+        let title_lc = f.title.to_ascii_lowercase();
+        let desc_lc = f.description.to_ascii_lowercase();
+        let ev_lc = f.evidence.to_ascii_lowercase();
+
+        // Flags alone are informational for the analyst/CTF player, never DANGEROUS or SUSPICIOUS.
+        if title_lc.contains("flag-like") || title_lc.contains("flag pattern") {
+            continue;
+        }
+
+        // Critical findings always escalate to DANGEROUS.
+        if f.severity == Severity::Critical {
+            push_unique(&mut danger_reasons, format!("{}: {}", f.title, f.evidence));
+            continue;
+        }
+
+        // Office macros with auto-run triggers.
+        let is_macro = title_lc.contains("macro") || desc_lc.contains("macro");
+        let is_autorun = title_lc.contains("auto-run")
+            || title_lc.contains("autorun")
+            || desc_lc.contains("auto-run")
+            || desc_lc.contains("autorun")
+            || desc_lc.contains("autoopen")
+            || desc_lc.contains("autoexec")
+            || desc_lc.contains("document_open")
+            || desc_lc.contains("workbook_open")
+            || ev_lc.contains("autoopen")
+            || ev_lc.contains("autoexec")
+            || ev_lc.contains("document_open")
+            || ev_lc.contains("workbook_open");
+        if is_macro && is_autorun {
+            push_unique(
+                &mut danger_reasons,
+                "Office document contains macro code with auto-run behavior".to_string(),
+            );
+            continue;
+        }
+
+        // PDF dangerous actions (/Launch, /JavaScript, /JS, /OpenAction, /AA).
+        if title_lc.starts_with("pdf ")
+            && (title_lc.contains("launch")
+                || title_lc.contains("javascript")
+                || title_lc.contains(" /js")
+                || title_lc.contains("openaction")
+                || title_lc.contains(" /aa")
+                || title_lc.contains("automatic action"))
+        {
+            push_unique(
+                &mut danger_reasons,
+                format!("Active PDF threat: {}", f.title),
+            );
+            continue;
+        }
+
+        // Archive bombs / extreme compression ratios.
+        if title_lc.contains("bomb")
+            || title_lc.contains("compression ratio")
+            || desc_lc.contains("compression bomb")
+        {
+            push_unique(
+                &mut danger_reasons,
+                format!("Archive bomb risk detected: {}", f.title),
+            );
+            continue;
+        }
+
+        // Archive path traversal entries.
+        if title_lc.contains("path traversal") || desc_lc.contains("path traversal") {
+            push_unique(
+                &mut danger_reasons,
+                format!("Archive attempts path traversal (zip-slip): {}", f.title),
+            );
+            continue;
+        }
+
+        // Non-dangerous suspicious evidence.
+        if is_benign_hidden_data_title(&title_lc) {
+            if f.severity >= Severity::Medium {
+                push_unique(
+                    &mut suspicious_reasons,
+                    format!("Hidden or appended data found ({})", f.title),
+                );
+            }
+            continue;
+        }
+
+        if f.severity >= Severity::Medium {
+            push_unique(&mut suspicious_reasons, f.title.clone());
+        }
+    }
+
+    // 3. Also check unresolved items for bomb guards triggered during decompression.
+    for u in &report.unresolved {
+        let r_lc = u.reason.to_ascii_lowercase();
+        if r_lc.contains("bomb") || r_lc.contains("ratio") && r_lc.contains("exceed") {
+            push_unique(
+                &mut danger_reasons,
+                "Decompression stopped by archive bomb protection".to_string(),
+            );
+        }
+    }
+
+    if !danger_reasons.is_empty() {
+        danger_reasons.truncate(6);
+        Verdict {
+            level: VerdictLevel::Dangerous,
+            reasons: danger_reasons,
+            disclaimer: NOT_AN_ANTIVIRUS.to_string(),
+        }
+    } else if !suspicious_reasons.is_empty() {
+        suspicious_reasons.truncate(6);
+        Verdict {
+            level: VerdictLevel::Suspicious,
+            reasons: suspicious_reasons,
+            disclaimer: NOT_AN_ANTIVIRUS.to_string(),
+        }
+    } else {
+        Verdict {
+            level: VerdictLevel::NoThreatsFound,
+            reasons: vec![
+                "No dangerous actions, disguised executables, archive bombs, or path traversal detected."
+                    .to_string(),
+            ],
+            disclaimer: NOT_AN_ANTIVIRUS.to_string(),
+        }
+    }
+}
+
+fn is_benign_hidden_data_title(title_lc: &str) -> bool {
+    title_lc.contains("trailing data")
+        || title_lc.contains("lsb")
+        || title_lc.contains("bit plane")
+        || title_lc.contains("hidden ascii payload")
+        || title_lc.contains("text chunk")
+        || title_lc.contains("comment")
+}
+
+/// Explain a single finding in one plain sentence with a suggested next step.
+#[must_use]
+pub fn explain_finding(finding: &Finding) -> (String, String) {
+    let t = finding.title.to_ascii_lowercase();
+    let d = finding.description.to_ascii_lowercase();
+
+    if t.contains("flag-like") || t.contains("flag pattern") {
+        (
+            "A text pattern that looks like a CTF flag was found inside this file.".to_string(),
+            "Verify the flag string shown in the Flags Found box above.".to_string(),
+        )
+    } else if t.contains("macro")
+        && (t.contains("auto-run") || d.contains("auto-run") || d.contains("autoopen"))
+    {
+        (
+            "This Office document contains macro code configured to run automatically when opened.".to_string(),
+            "Do not open it in Office; inspect the extracted macro text in an isolated environment.".to_string(),
+        )
+    } else if t.contains("macro") {
+        (
+            "This Office document contains embedded macro code that can run actions if enabled."
+                .to_string(),
+            "Keep macros disabled and review the extracted Office files before trusting it."
+                .to_string(),
+        )
+    } else if t.starts_with("pdf ")
+        && (t.contains("launch") || t.contains("javascript") || t.contains(" /js"))
+    {
+        (
+            "This PDF includes an action that can run JavaScript or launch an external program.".to_string(),
+            "Do not open it in a PDF viewer with scripts enabled; inspect the PDF objects statically.".to_string(),
+        )
+    } else if t.starts_with("pdf ") && (t.contains("openaction") || t.contains(" /aa")) {
+        (
+            "This PDF is set up to trigger an automatic action as soon as it is opened."
+                .to_string(),
+            "Inspect the referenced PDF object before opening the document.".to_string(),
+        )
+    } else if t.contains("path traversal") {
+        (
+            "An archive entry tries to write outside the destination folder using '../' or an absolute path.".to_string(),
+            "Do not extract this archive with an unsafe tool; inspect the listed entries inside VIEWPOINT.".to_string(),
+        )
+    } else if t.contains("bomb") || t.contains("compression ratio") {
+        (
+            "This archive expands to an unusually large size that could fill disk or memory."
+                .to_string(),
+            "Do not decompress it blindly; inspect its metadata and entry list first.".to_string(),
+        )
+    } else if t.contains("extension mismatch") {
+        (
+            "The file's real contents do not match its filename extension.".to_string(),
+            "Confirm the real file type shown under 'What is this?' before opening or sharing it."
+                .to_string(),
+        )
+    } else if t.contains("polyglot") {
+        (
+            "This file is formatted so two different programs can read it as different file types."
+                .to_string(),
+            "Review both detected formats and all extracted child artifacts.".to_string(),
+        )
+    } else if t.contains("trailing data") {
+        (
+            "Extra bytes were appended past the normal end of this file.".to_string(),
+            "Check the extracted trailing artifact in Contents or Hex view.".to_string(),
+        )
+    } else if t.contains("bit plane") || t.contains("hidden ascii payload") || t.contains("lsb") {
+        (
+            "Readable data was recovered from low-order image bits (common in steganography)."
+                .to_string(),
+            "Inspect the extracted text preview and check for hidden messages or flags."
+                .to_string(),
+        )
+    } else if t.contains("writable+executable") || t.contains("executable stack") {
+        (
+            "This binary marks memory as both writable and executable, which weakens exploit protections.".to_string(),
+            "Treat the binary with caution and inspect its sections and imports.".to_string(),
+        )
+    } else if t.contains("pem private key") {
+        (
+            "A cryptographic private key block was found in plaintext inside the file.".to_string(),
+            "Avoid sharing this file publicly and rotate the key if it is real.".to_string(),
+        )
+    } else if t.contains("secret") || t.contains("credential") || t.contains("jwt") {
+        (
+            "Text resembling a password, API key, token, or login credential was found."
+                .to_string(),
+            "Verify whether it is sensitive or a test value; rotate real credentials immediately."
+                .to_string(),
+        )
+    } else if t.contains("encrypted") {
+        (
+            "Part or all of this file is encrypted and cannot be read without the right key or password.".to_string(),
+            "Provide the password if known, or note it as unreadable without credentials.".to_string(),
+        )
+    } else if t.contains("crc mismatch") || t.contains("overflow") || t.contains("zero-dimension") {
+        (
+            "The file structure contains a damaged checksum or invalid header value.".to_string(),
+            "Check whether the file was corrupted during transfer or deliberately altered."
+                .to_string(),
+        )
+    } else if t.contains("decoded") || t.contains("decompressed") {
+        (
+            "Encoded or compressed data was automatically unpacked into a readable child artifact."
+                .to_string(),
+            "Inspect the unpacked child artifact in the 'What is inside?' tree.".to_string(),
+        )
+    } else if t.contains("entropy") {
+        (
+            "This data looks highly random, which usually means it is compressed or encrypted."
+                .to_string(),
+            "Check for encryption headers or embedded archives; run --deep for XOR checks."
+                .to_string(),
+        )
+    } else if t.contains("embedded") {
+        (
+            "Another file format was detected hidden inside this file's bytes.".to_string(),
+            "Review the extracted child artifact in Contents or export the report with --out."
+                .to_string(),
+        )
+    } else {
+        (
+            clean_one_sentence(&finding.description),
+            "Inspect this artifact's details in the Structure or Hex view if relevant.".to_string(),
+        )
+    }
+}
+
+/// Collect unique, validated flag strings across all artifacts and findings in a report.
+#[must_use]
+pub fn collect_flags(report: &InvestigationReport) -> Vec<String> {
+    let mut flags = Vec::new();
+    let mut seen = HashSet::new();
+
+    for art in &report.artifacts {
+        for ind in &art.indicators {
+            if ind.kind == "flag_pattern" && seen.insert(ind.value.clone()) {
+                flags.push(ind.value.clone());
+            }
+        }
+        if let Some(preview) = &art.text_preview {
+            for fl in find_flags(preview) {
+                if seen.insert(fl.clone()) {
+                    flags.push(fl);
+                }
+            }
+        }
+    }
+    for f in &report.findings {
+        for fl in find_flags(&f.evidence) {
+            if seen.insert(fl.clone()) {
+                flags.push(fl);
+            }
+        }
+    }
+    flags
+}
+
+/// Produce practical, beginner-friendly next steps for the whole report.
+#[must_use]
+pub fn suggested_next_steps(
+    report: &InvestigationReport,
+    verdict: &Verdict,
+    flags: &[String],
+) -> Vec<String> {
+    let mut steps = Vec::new();
+    match verdict.level {
+        VerdictLevel::Dangerous => {
+            steps.push("Do not open or run this file directly on your main computer.".to_string());
+            steps.push(
+                "Review the exact findings below or inspect them in an isolated sandbox."
+                    .to_string(),
+            );
+        }
+        VerdictLevel::Suspicious => {
+            steps.push(
+                "Review the highlighted findings below before opening or sharing this file."
+                    .to_string(),
+            );
+        }
+        VerdictLevel::NoThreatsFound => {
+            steps.push(
+                "No known threat patterns stood out, though static checks cannot guarantee safety."
+                    .to_string(),
+            );
+        }
+    }
+    if !flags.is_empty() {
+        steps.push(format!(
+            "Found {} flag candidate(s) — check the Flags Found box above.",
+            flags.len()
+        ));
+    }
+    if report.artifacts.len() > 1 {
+        steps.push(
+            "Inspect extracted child artifacts in the Contents tree or save them with --out <dir>."
+                .to_string(),
+        );
+    }
+    if !report.limits_hit.is_empty() && report.mode == crate::model::InvestigationMode::Default {
+        steps.push("Some limits were reached; re-run with --deep for larger budgets.".to_string());
+    }
+    steps
+}
+
+fn clean_one_sentence(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return "See the technical evidence for this finding.".to_string();
+    }
+    let first = trimmed.split('\n').next().unwrap_or(trimmed).trim();
+    if first.ends_with('.') || first.ends_with('!') || first.ends_with('?') {
+        first.to_string()
+    } else {
+        format!("{first}.")
+    }
+}
+
+fn push_unique(vec: &mut Vec<String>, item: String) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{AnalyzerRegistry, Engine};
+    use crate::model::{Confidence, EvidenceStatus, InvestigationMode};
+
+    fn base_report(name: &str, bytes: &[u8]) -> InvestigationReport {
+        Engine::new(AnalyzerRegistry::new()).investigate_bytes(
+            name,
+            None,
+            bytes.to_vec(),
+            InvestigationMode::Default,
+            None,
+            None,
+        )
+    }
+
+    fn push_finding(
+        report: &mut InvestigationReport,
+        title: &str,
+        severity: Severity,
+        desc: &str,
+        ev: &str,
+    ) {
+        report.findings.push(Finding {
+            id: format!("F{:04}", report.findings.len() + 1),
+            artifact_id: report.artifacts[0].id.clone(),
+            title: title.to_string(),
+            category: "test".to_string(),
+            severity,
+            confidence: Confidence::High,
+            status: EvidenceStatus::Confirmed,
+            description: desc.to_string(),
+            evidence: ev.to_string(),
+            offset: Some(0),
+            extraction_ref: None,
+            analyzer: "test".to_string(),
+        });
+    }
+
+    #[test]
+    fn clean_file_gets_no_threats_found_and_never_says_safe() {
+        let report = base_report("notes.txt", b"Just some friendly meeting notes.\n");
+        let v = compute_verdict(&report);
+        assert_eq!(v.level, VerdictLevel::NoThreatsFound);
+        assert!(!v.level.label().to_ascii_lowercase().contains("safe"));
+        assert!(
+            v.disclaimer
+                .to_ascii_lowercase()
+                .contains("not an antivirus")
+        );
+    }
+
+    #[test]
+    fn flag_alone_is_not_dangerous_or_suspicious() {
+        let report = base_report("challenge.txt", b"Here you go: CTFlearn{not_a_threat}\n");
+        let v = compute_verdict(&report);
+        assert_eq!(v.level, VerdictLevel::NoThreatsFound);
+        let flags = collect_flags(&report);
+        assert_eq!(flags, vec!["CTFlearn{not_a_threat}"]);
+    }
+
+    #[test]
+    fn hidden_data_alone_is_not_dangerous() {
+        let mut report = base_report("photo.png", b"\x89PNG\r\n\x1a\n");
+        push_finding(
+            &mut report,
+            "Trailing data appended after PNG IEND",
+            Severity::Medium,
+            "Extra bytes after image trailer",
+            "128 bytes",
+        );
+        let v = compute_verdict(&report);
+        assert_eq!(v.level, VerdictLevel::Suspicious);
+        assert_ne!(v.level, VerdictLevel::Dangerous);
+    }
+
+    #[test]
+    fn macro_autorun_pdf_js_bomb_traversal_and_disguised_exe_are_dangerous() {
+        // 1. Macro auto-run
+        let mut r = base_report("invoice.docm", b"PK\x03\x04");
+        push_finding(
+            &mut r,
+            "Office macro container detected (vbaProject.bin)",
+            Severity::High,
+            "Contains AutoOpen macro trigger",
+            "AutoOpen",
+        );
+        assert_eq!(compute_verdict(&r).level, VerdictLevel::Dangerous);
+
+        // 2. PDF JavaScript / Launch
+        let mut r = base_report("doc.pdf", b"%PDF-1.7");
+        push_finding(
+            &mut r,
+            "PDF /JavaScript action present",
+            Severity::High,
+            "Contains script",
+            "/JavaScript",
+        );
+        assert_eq!(compute_verdict(&r).level, VerdictLevel::Dangerous);
+
+        // 3. Archive bomb
+        let mut r = base_report("big.zip", b"PK\x03\x04");
+        push_finding(
+            &mut r,
+            "Potential ZIP bomb compression ratio",
+            Severity::High,
+            "Extreme compression ratio",
+            "20000x",
+        );
+        assert_eq!(compute_verdict(&r).level, VerdictLevel::Dangerous);
+
+        // 4. Path traversal
+        let mut r = base_report("evil.tar", b"ustar");
+        push_finding(
+            &mut r,
+            "TAR path traversal entry name",
+            Severity::High,
+            "Entry escapes directory",
+            "../../etc/passwd",
+        );
+        assert_eq!(compute_verdict(&r).level, VerdictLevel::Dangerous);
+
+        // 5. Executable disguised by extension
+        let r = base_report(
+            "vacation.jpg",
+            b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        );
+        assert_eq!(compute_verdict(&r).level, VerdictLevel::Dangerous);
+    }
+}

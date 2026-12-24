@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{ArgAction, Parser};
 use viewpoint_analyzers::default_engine;
+use viewpoint_core::brand::{ColorSupport, ThemeAnsi, banner_lines, severity_symbol};
+use viewpoint_core::verdict::{
+    VerdictLevel, collect_flags, compute_verdict, explain_finding, suggested_next_steps,
+};
 use viewpoint_core::{InvestigationMode, InvestigationReport, Limits, Severity};
 use viewpoint_report::{render_json, write_bundle};
 use viewpoint_store::WorkspaceStore;
@@ -92,6 +97,22 @@ fn cli_to_command(cli: Cli) -> Result<Command, String> {
     }
 }
 
+fn terminal_width() -> usize {
+    if let Ok(val) = env::var("COLUMNS")
+        && let Ok(cols) = val.trim().parse::<usize>()
+        && cols >= 20
+    {
+        return cols;
+    }
+    if io::stdout().is_terminal()
+        && let Ok((w, _)) = crossterm::terminal::size()
+        && w >= 20
+    {
+        return w as usize;
+    }
+    80
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(c) => c,
@@ -114,22 +135,23 @@ fn main() -> ExitCode {
         }
     };
 
-    let use_color = io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
+    let color_support = ColorSupport::detect(io::stdout().is_terminal());
+    let width = terminal_width();
     let cancel = Arc::new(AtomicBool::new(false));
     let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&cancel));
 
     let result = match cmd {
         Command::Doctor => {
-            print_doctor();
+            print_doctor(width, color_support);
             Ok(())
         }
         Command::Tui => viewpoint_tui::run_tui(None, InvestigationMode::Default)
             .map_err(|e| anyhow::anyhow!("{e}")),
         Command::Investigate { target, mode, out } => {
-            run_investigate(&target, mode, out.as_deref(), use_color, &cancel)
+            run_investigate(&target, mode, out.as_deref(), width, color_support, &cancel)
         }
         Command::Compare { a, b, mode, out } => {
-            run_compare(&a, &b, mode, out.as_deref(), use_color, &cancel)
+            run_compare(&a, &b, mode, out.as_deref(), width, color_support, &cancel)
         }
     };
 
@@ -146,48 +168,95 @@ fn main() -> ExitCode {
     }
 }
 
-fn print_doctor() {
+fn print_banner(out: &mut String, width: usize, theme: ThemeAnsi) {
+    for line in banner_lines(width) {
+        let _ = writeln!(out, "{}{}{}", theme.pink_bold, line, theme.reset);
+    }
+}
+
+fn print_doctor(width: usize, color_support: ColorSupport) {
+    let theme = ThemeAnsi::for_support(color_support);
+    let mut out = String::new();
+    print_banner(&mut out, width, theme);
+    let _ = writeln!(out);
+
     let engine = default_engine();
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
     let def_lim = Limits::for_mode(InvestigationMode::Default);
     let deep_lim = Limits::for_mode(InvestigationMode::Deep);
-    println!("VIEWPOINT {}", env!("CARGO_PKG_VERSION"));
-    println!("Status: healthy (offline, pure Rust, zero external tool dependencies)");
-    println!("OS/Arch: {}/{}", env::consts::OS, env::consts::ARCH);
-    println!("CPU Threads: {cores}");
-    println!(
-        "Registered Analyzers: {}",
+    let _ = writeln!(
+        out,
+        "{}[ok] VIEWPOINT {} — healthy{} (offline, pure Rust, zero external tools)",
+        theme.green,
+        env!("CARGO_PKG_VERSION"),
+        theme.reset
+    );
+    let _ = writeln!(
+        out,
+        "{}OS/Arch:{} {}/{}",
+        theme.pink_bold,
+        theme.reset,
+        env::consts::OS,
+        env::consts::ARCH
+    );
+    let _ = writeln!(
+        out,
+        "{}CPU Threads:{} {cores}",
+        theme.pink_bold, theme.reset
+    );
+    let _ = writeln!(
+        out,
+        "{}Registered Analyzers:{} {}",
+        theme.pink_bold,
+        theme.reset,
         engine.registry().names().join(", ")
     );
     let db_status = default_history_path()
         .map(|p| format!("available ({})", p.display()))
         .unwrap_or_else(|| "disabled (no writable home/XDG dir)".to_string());
-    println!("SQLite Workspace Store: {db_status}");
-    println!(
-        "Default Limits: depth={}, artifacts={}, max_file={} MiB, decode_chain={}, time={}s",
+    let _ = writeln!(
+        out,
+        "{}SQLite Workspace Store:{} {db_status}",
+        theme.pink_bold, theme.reset
+    );
+    let _ = writeln!(
+        out,
+        "{}Color Mode:{} {:?}",
+        theme.pink_bold, theme.reset, color_support
+    );
+    let _ = writeln!(
+        out,
+        "{}Default Limits:{} depth={}, artifacts={}, max_file={} MiB, decode_chain={}, time={}s",
+        theme.pink_bold,
+        theme.reset,
         def_lim.max_depth,
         def_lim.max_artifacts,
         def_lim.max_artifact_bytes / (1024 * 1024),
         def_lim.max_decode_chain,
         def_lim.max_time_ms / 1000
     );
-    println!(
-        "Deep Limits:    depth={}, artifacts={}, max_file={} MiB, decode_chain={}, time={}s",
+    let _ = writeln!(
+        out,
+        "{}Deep Limits:{}    depth={}, artifacts={}, max_file={} MiB, decode_chain={}, time={}s",
+        theme.pink_bold,
+        theme.reset,
         deep_lim.max_depth,
         deep_lim.max_artifacts,
         deep_lim.max_artifact_bytes / (1024 * 1024),
         deep_lim.max_decode_chain,
         deep_lim.max_time_ms / 1000
     );
+    print!("{out}");
 }
 
 fn run_investigate(
     target: &str,
     mode: InvestigationMode,
     out: Option<&str>,
-    use_color: bool,
+    width: usize,
+    color_support: ColorSupport,
     cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
     let engine = default_engine();
@@ -201,7 +270,7 @@ fn run_investigate(
             anyhow::bail!("stdin exceeds safety limit of {MAX_STDIN_BYTES} bytes");
         }
         let report = engine.investigate_bytes("stdin", None, buf, mode, Some(cancel), None);
-        return emit_report(&report, out, use_color);
+        return emit_report(&report, out, width, color_support);
     }
 
     let path = PathBuf::from(target);
@@ -210,19 +279,20 @@ fn run_investigate(
     }
 
     if path.is_dir() {
-        return run_directory(&path, mode, out, use_color, cancel);
+        return run_directory(&path, mode, out, width, color_support, cancel);
     }
 
     let report = engine.investigate_path(&path, mode, Some(cancel), None)?;
     record_history(&report);
-    emit_report(&report, out, use_color)
+    emit_report(&report, out, width, color_support)
 }
 
 fn run_directory(
     dir: &Path,
     mode: InvestigationMode,
     out: Option<&str>,
-    use_color: bool,
+    width: usize,
+    color_support: ColorSupport,
     cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
     let engine = default_engine();
@@ -247,12 +317,20 @@ fn run_directory(
         return Ok(());
     }
 
-    println!(
-        "VIEWPOINT — Directory scan: {} ({} files, mode={})",
+    let theme = ThemeAnsi::for_support(color_support);
+    let mut header = String::new();
+    print_banner(&mut header, width, theme);
+    let _ = writeln!(
+        header,
+        "{}Directory scan:{} {} ({} files, mode={})",
+        theme.pink_bold,
+        theme.reset,
         dir.display(),
         entries.len(),
         mode
     );
+    print!("{header}");
+
     for p in entries.iter().take(64) {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -268,21 +346,17 @@ fn run_directory(
                 let fmt = root
                     .map(|r| r.identification.primary.label.as_str())
                     .unwrap_or("unknown");
-                let hi = report
-                    .findings
-                    .iter()
-                    .filter(|f| f.severity >= Severity::High)
-                    .count();
+                let verdict = compute_verdict(&report);
                 print_compact_row(
                     p,
                     fmt,
+                    verdict.level,
                     report.artifacts.len(),
                     report.findings.len(),
-                    hi,
-                    use_color,
+                    theme,
                 );
             }
-            Err(e) => eprintln!("  [ERROR] {}: {e}", p.display()),
+            Err(e) => eprintln!("  [!!] {}: {e}", p.display()),
         }
     }
     if entries.len() > 64 {
@@ -299,7 +373,8 @@ fn run_compare(
     b: &str,
     mode: InvestigationMode,
     out: Option<&str>,
-    _use_color: bool,
+    width: usize,
+    color_support: ColorSupport,
     cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
     let engine = default_engine();
@@ -345,41 +420,59 @@ fn run_compare(
         eprintln!("Saved compare.json and compare.md to {dir}");
     }
 
-    println!("VIEWPOINT — Compare");
-    println!(
+    let theme = ThemeAnsi::for_support(color_support);
+    let mut buf = String::new();
+    print_banner(&mut buf, width, theme);
+    let _ = writeln!(buf, "{}Compare{}", theme.pink_bold, theme.reset);
+    let _ = writeln!(
+        buf,
         "  A: {} ({})",
         ra.root_name,
         root_a.map_or("?", |r| r.identification.primary.label.as_str())
     );
-    println!(
+    let _ = writeln!(
+        buf,
         "  B: {} ({})",
         rb.root_name,
         root_b.map_or("?", |r| r.identification.primary.label.as_str())
     );
-    println!("  Identical SHA-256: {same_sha256}");
+    let (sym, col) = if same_sha256 {
+        ("[ok]", theme.green)
+    } else {
+        ("[i]", theme.yellow)
+    };
+    let _ = writeln!(
+        buf,
+        "  {col}{sym} Identical SHA-256: {same_sha256}{}",
+        theme.reset
+    );
     if let (Some(x), Some(y)) = (root_a, root_b) {
-        println!("  Size:    {} B  vs  {} B", x.size, y.size);
-        println!(
+        let _ = writeln!(buf, "  Size:    {} B  vs  {} B", x.size, y.size);
+        let _ = writeln!(
+            buf,
             "  Entropy: {:.3}  vs  {:.3}",
             x.entropy.overall, y.entropy.overall
         );
-        println!("  SHA-256 A: {}", x.hashes.sha256);
-        println!("  SHA-256 B: {}", y.hashes.sha256);
+        let _ = writeln!(buf, "  SHA-256 A: {}", x.hashes.sha256);
+        let _ = writeln!(buf, "  SHA-256 B: {}", y.hashes.sha256);
     }
-    println!(
+    let _ = writeln!(
+        buf,
         "  Artifacts: {} vs {} | Findings: {} vs {}",
         ra.artifacts.len(),
         rb.artifacts.len(),
         ra.findings.len(),
         rb.findings.len()
     );
+    print!("{buf}");
     Ok(())
 }
 
 fn emit_report(
     report: &InvestigationReport,
     out: Option<&str>,
-    use_color: bool,
+    width: usize,
+    color_support: ColorSupport,
 ) -> anyhow::Result<()> {
     if out == Some("-") {
         println!("{}", render_json(report)?);
@@ -391,42 +484,244 @@ fn emit_report(
         eprintln!("Saved {} report/artifact files to {}", written.len(), dir);
     }
 
-    let (accent, hi, med, dim, reset) = if use_color {
-        (
-            "\x1b[1;36m",
-            "\x1b[1;31m",
-            "\x1b[1;33m",
-            "\x1b[2m",
-            "\x1b[0m",
-        )
-    } else {
-        ("", "", "", "", "")
-    };
+    print!("{}", format_report(report, width, color_support));
+    Ok(())
+}
 
-    println!(
-        "{accent}VIEWPOINT // GOD'S EYE{reset}  {dim}(mode={}, {} ms){reset}",
-        report.mode, report.duration_ms
-    );
-    println!("Target: {}", report.root_name);
-    println!();
-    println!("{accent}What is this?{reset}");
-    println!("  {}", report.summary.what_is_this);
-    if let Some(root) = report.artifacts.first() {
-        println!(
-            "  {dim}CRC32={} MD5={} SHA1={} SHA256={}{reset}",
-            root.hashes.crc32, root.hashes.md5, root.hashes.sha1, root.hashes.sha256
-        );
+/// Format the beginner-friendly VIEWPOINT v2 report bounded cleanly to `width` columns.
+fn format_report(
+    report: &InvestigationReport,
+    width: usize,
+    color_support: ColorSupport,
+) -> String {
+    let theme = ThemeAnsi::for_support(color_support);
+    let box_width = width.clamp(40, 100);
+    let inner_width = box_width.saturating_sub(4);
+
+    let verdict = compute_verdict(report);
+    let flags = collect_flags(report);
+    let next_steps = suggested_next_steps(report, &verdict, &flags);
+
+    let mut out = String::new();
+    print_banner(&mut out, width, theme);
+    let _ = writeln!(out);
+
+    // 1. VERDICT BOX (always first!)
+    let (v_col, v_border) = match verdict.level {
+        VerdictLevel::Dangerous => (theme.red, theme.red),
+        VerdictLevel::Suspicious => (theme.yellow, theme.yellow),
+        VerdictLevel::NoThreatsFound => (theme.green, theme.green),
+    };
+    let mut verdict_lines = Vec::new();
+    verdict_lines.push((
+        format!(
+            "{} VERDICT: {}",
+            verdict.level.symbol(),
+            verdict.level.label()
+        ),
+        v_col,
+    ));
+    for reason in &verdict.reasons {
+        for wrapped in wrap_text(&format!("- {reason}"), inner_width) {
+            verdict_lines.push((wrapped, theme.white));
+        }
     }
-    println!();
-    println!(
-        "{accent}What is inside?{reset} ({} derived artifacts)",
-        report.artifacts.len().saturating_sub(1)
+    for wrapped in wrap_text(&verdict.disclaimer, inner_width) {
+        verdict_lines.push((wrapped, theme.dim));
+    }
+    write_box(
+        &mut out,
+        " Verdict ",
+        &verdict_lines,
+        box_width,
+        v_border,
+        theme.reset,
+    );
+    let _ = writeln!(out);
+
+    // 2. WHAT IS THIS?
+    let _ = writeln!(out, "{}What is this?{}", theme.pink_bold, theme.reset);
+    if let Some(root) = report.artifacts.first() {
+        let desc = format!(
+            "{} — {} ({}, {} bytes)",
+            report.root_name,
+            root.identification.primary.label,
+            root.identification.primary.mime,
+            root.size
+        );
+        for line in wrap_text(&desc, width.saturating_sub(2)) {
+            let _ = writeln!(out, "  {}{line}{}", theme.white, theme.reset);
+        }
+        let _ = writeln!(
+            out,
+            "  {}Mode: {} | Time: {} ms | Artifacts: {} | Findings: {}{}",
+            theme.dim,
+            report.mode,
+            report.duration_ms,
+            report.artifacts.len(),
+            report.findings.len(),
+            theme.reset
+        );
+    } else {
+        let _ = writeln!(out, "  {}", report.root_name);
+    }
+    let _ = writeln!(out);
+
+    // 3. FLAGS FOUND (highlighted blush-pink box when present)
+    if !flags.is_empty() {
+        let mut flag_lines = Vec::new();
+        for fl in &flags {
+            let safe = escape_terminal_text(fl, inner_width.saturating_sub(6));
+            flag_lines.push((format!("[ok] {safe}"), theme.green));
+        }
+        write_box(
+            &mut out,
+            &format!(" Flags Found ({}) ", flags.len()),
+            &flag_lines,
+            box_width,
+            theme.pink_bold,
+            theme.reset,
+        );
+        let _ = writeln!(out);
+    }
+
+    // 4. WHAT IS INSIDE?
+    let derived = report.artifacts.len().saturating_sub(1);
+    let _ = writeln!(
+        out,
+        "{}What is inside?{} ({derived} derived artifacts)",
+        theme.pink_bold, theme.reset
     );
     for line in &report.summary.what_is_inside {
-        println!("  {line}");
+        for wrapped in wrap_text(line, width.saturating_sub(2)) {
+            let _ = writeln!(out, "  {wrapped}");
+        }
+    }
+    let _ = writeln!(out);
+
+    // 5. NEXT STEPS
+    let _ = writeln!(out, "{}Next steps{}", theme.pink_bold, theme.reset);
+    for step in &next_steps {
+        for wrapped in wrap_text(&format!("- {step}"), width.saturating_sub(2)) {
+            let _ = writeln!(out, "  {wrapped}");
+        }
+    }
+    let _ = writeln!(out);
+
+    // 6. FINDINGS (plain sentence + suggested next step for each)
+    if !report.findings.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}Findings ({}){}",
+            theme.pink_bold,
+            report.findings.len(),
+            theme.reset
+        );
+        for f in report.findings.iter().take(25) {
+            let sym = severity_symbol(f.severity);
+            let sev_col = match f.severity {
+                Severity::Critical | Severity::High => theme.red,
+                Severity::Medium => theme.yellow,
+                Severity::Low | Severity::Info => theme.dim,
+            };
+            let off = f.offset.map(|o| format!(" @0x{o:x}")).unwrap_or_default();
+            let header = format!(
+                "{} {} ({}) {}{off}",
+                sym,
+                f.severity.to_string().to_uppercase(),
+                f.status,
+                f.title
+            );
+            for (i, wrapped) in wrap_text(&header, width.saturating_sub(2))
+                .into_iter()
+                .enumerate()
+            {
+                if i == 0 {
+                    let _ = writeln!(out, "  {sev_col}{wrapped}{}", theme.reset);
+                } else {
+                    let _ = writeln!(out, "    {sev_col}{wrapped}{}", theme.reset);
+                }
+            }
+            let (plain, next) = explain_finding(f);
+            for wrapped in wrap_text(&plain, width.saturating_sub(6)) {
+                let _ = writeln!(out, "      {}{wrapped}{}", theme.white, theme.reset);
+            }
+            for wrapped in wrap_text(&format!("Next: {next}"), width.saturating_sub(6)) {
+                let _ = writeln!(out, "      {}{wrapped}{}", theme.pink, theme.reset);
+            }
+        }
+        if report.findings.len() > 25 {
+            let _ = writeln!(
+                out,
+                "  {}... {} more findings (use --out <dir> or --out - for full report){}",
+                theme.dim,
+                report.findings.len() - 25,
+                theme.reset
+            );
+        }
+        let _ = writeln!(out);
     }
 
-    // Show a safe, escaped preview of decoded text artifacts and highlight flag patterns.
+    // 7. COULD NOT OPEN / LIMITS (if anything unresolved)
+    let has_unresolved = !report.unresolved.is_empty() || !report.limits_hit.is_empty();
+    if has_unresolved {
+        let _ = writeln!(
+            out,
+            "{}Could not open / limits{}",
+            theme.pink_bold, theme.reset
+        );
+        for line in &report.summary.what_could_not_be_opened {
+            for wrapped in wrap_text(&format!("- {line}"), width.saturating_sub(2)) {
+                let _ = writeln!(out, "  {}{wrapped}{}", theme.yellow, theme.reset);
+            }
+        }
+        let _ = writeln!(out);
+    }
+
+    // 8. TECHNICAL DETAILS (hashes, entropy, decoded previews — lower down!)
+    let _ = writeln!(
+        out,
+        "{}Technical details (hashes & previews){}",
+        theme.pink_bold, theme.reset
+    );
+    if let Some(root) = report.artifacts.first() {
+        let ent_line = format!(
+            "Entropy: {:.2} bits/byte ({})",
+            root.entropy.overall, root.entropy.classification
+        );
+        for line in wrap_text(&ent_line, width.saturating_sub(2)) {
+            let _ = writeln!(out, "  {}{line}{}", theme.dim, theme.reset);
+        }
+        let _ = writeln!(
+            out,
+            "  {}CRC32:   {}{}",
+            theme.dim, root.hashes.crc32, theme.reset
+        );
+        let _ = writeln!(
+            out,
+            "  {}MD5:     {}{}",
+            theme.dim, root.hashes.md5, theme.reset
+        );
+        let _ = writeln!(
+            out,
+            "  {}SHA-1:   {}{}",
+            theme.dim, root.hashes.sha1, theme.reset
+        );
+        let hash_max = width.saturating_sub(11);
+        for line in wrap_text(&root.hashes.sha256, hash_max) {
+            let _ = writeln!(out, "  {}SHA-256: {line}{}", theme.dim, theme.reset);
+        }
+        if width >= 76 {
+            let _ = writeln!(
+                out,
+                "  {}SHA-512: {}...{}",
+                theme.dim,
+                &root.hashes.sha512[..32.min(root.hashes.sha512.len())],
+                theme.reset
+            );
+        }
+    }
+
     let decoded_previews: Vec<(&viewpoint_core::ArtifactRecord, String)> = report
         .artifacts
         .iter()
@@ -436,49 +731,93 @@ fn emit_report(
         .take(5)
         .collect();
     if !decoded_previews.is_empty() {
-        println!();
-        println!("{accent}Decoded text previews:{reset}");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  {}Decoded text previews:{}", theme.pink, theme.reset);
         for (art, raw_preview) in decoded_previews {
-            let safe = escape_terminal_text(&raw_preview, 160);
-            let rendered = highlight_flags(&safe, use_color);
-            println!("  {} {}: \"{rendered}\"", art.id, art.name);
-        }
-    }
-    println!();
-    println!("{accent}What is suspicious?{reset}");
-    for line in &report.summary.what_is_suspicious {
-        println!("  • {line}");
-    }
-    println!();
-    println!("{accent}What could not be opened, and why?{reset}");
-    for line in &report.summary.what_could_not_be_opened {
-        println!("  • {line}");
-    }
-
-    if !report.findings.is_empty() {
-        println!();
-        println!("{accent}Findings ({}):{reset}", report.findings.len());
-        for f in report.findings.iter().take(25) {
-            let sev_col = match f.severity {
-                Severity::Critical | Severity::High => hi,
-                Severity::Medium => med,
-                _ => dim,
-            };
-            let off = f.offset.map(|o| format!(" @0x{o:x}")).unwrap_or_default();
-            println!(
-                "  {} [{sev_col}{}{reset}] ({}) {}{off}",
-                f.id, f.severity, f.status, f.title
-            );
-        }
-        if report.findings.len() > 25 {
-            println!(
-                "  {dim}... {} more findings (use --out <dir> or --out - for full report){reset}",
-                report.findings.len() - 25
-            );
+            let safe = escape_terminal_text(&raw_preview, width.saturating_sub(20).min(120));
+            let rendered = highlight_flags(&safe, theme);
+            let _ = writeln!(out, "    {} {}: \"{rendered}\"", art.id, art.name);
         }
     }
 
-    Ok(())
+    out
+}
+
+fn write_box(
+    out: &mut String,
+    title: &str,
+    lines: &[(String, &str)],
+    box_width: usize,
+    border_col: &str,
+    reset: &str,
+) {
+    let inner = box_width.saturating_sub(2);
+    let title_chars = title.chars().count();
+    let dashes = inner.saturating_sub(title_chars + 1);
+    let _ = writeln!(out, "{border_col}┌─{title}{}┐{reset}", "─".repeat(dashes));
+    let content_w = box_width.saturating_sub(4);
+    for (text, text_col) in lines {
+        let len = text.chars().count();
+        let pad = content_w.saturating_sub(len);
+        let _ = writeln!(
+            out,
+            "{border_col}│{reset} {text_col}{text}{reset}{} {border_col}│{reset}",
+            " ".repeat(pad)
+        );
+    }
+    let _ = writeln!(out, "{border_col}└{}┘{reset}", "─".repeat(inner));
+}
+
+fn wrap_text(s: &str, max_width: usize) -> Vec<String> {
+    let w = max_width.max(12);
+    let mut lines = Vec::new();
+    for para in s.split('\n') {
+        if para.chars().count() <= w {
+            lines.push(para.to_string());
+            continue;
+        }
+        let mut current = String::new();
+        for word in para.split_whitespace() {
+            let cur_len = current.chars().count();
+            let word_len = word.chars().count();
+            if cur_len == 0 {
+                if word_len <= w {
+                    current.push_str(word);
+                } else {
+                    let chars: Vec<char> = word.chars().collect();
+                    for chunk in chars.chunks(w) {
+                        lines.push(chunk.iter().collect());
+                    }
+                }
+            } else if cur_len + 1 + word_len <= w {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                lines.push(current);
+                if word_len <= w {
+                    current = word.to_string();
+                } else {
+                    let chars: Vec<char> = word.chars().collect();
+                    let mut iter = chars.chunks(w).peekable();
+                    current = String::new();
+                    while let Some(chunk) = iter.next() {
+                        if iter.peek().is_some() {
+                            lines.push(chunk.iter().collect());
+                        } else {
+                            current = chunk.iter().collect();
+                        }
+                    }
+                }
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn default_history_path() -> Option<PathBuf> {
@@ -542,35 +881,25 @@ fn escape_terminal_text(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Highlight common flag tokens (e.g. `FLAG{...}`, `flag{...}`, `CTF{...}`) in terminal output.
-fn highlight_flags(s: &str, use_color: bool) -> String {
-    if !use_color {
+/// Highlight validated `WORD{...}` flag tokens in terminal output.
+fn highlight_flags(s: &str, theme: ThemeAnsi) -> String {
+    if theme.green.is_empty() {
         return s.to_string();
     }
-    let prefixes = ["flag{", "ctf{", "key{", "secret{", "htb{", "thm{"];
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while !rest.is_empty() {
-        let lower = rest.to_ascii_lowercase();
-        let next_hit = prefixes
-            .iter()
-            .filter_map(|p| lower.find(p).map(|i| (i, *p)))
-            .min_by_key(|(i, _)| *i);
-        let Some((idx, _)) = next_hit else {
-            out.push_str(rest);
-            break;
-        };
-        if !rest.is_char_boundary(idx) {
-            out.push_str(rest);
-            break;
-        }
-        out.push_str(&rest[..idx]);
-        let tail = &rest[idx..];
-        let end = tail.find('}').map_or(tail.len(), |i| i + 1);
-        out.push_str("\x1b[1;32m");
-        out.push_str(&tail[..end]);
-        out.push_str("\x1b[0m");
-        rest = &tail[end..];
+    // Replace escaped whitespace markers with spaces of equal length so `\b`
+    // word boundaries still fire when a flag starts right after `\n`, `\r`, or `\t`.
+    let searchable = s
+        .replace("\\n", "  ")
+        .replace("\\r", "  ")
+        .replace("\\t", "  ");
+    let flags = viewpoint_core::strings::find_flags(&searchable);
+    if flags.is_empty() {
+        return s.to_string();
+    }
+    let mut out = s.to_string();
+    for fl in flags {
+        let replacement = format!("{}{fl}{}", theme.green, theme.reset);
+        out = out.replace(&fl, &replacement);
     }
     out
 }
@@ -578,23 +907,25 @@ fn highlight_flags(s: &str, use_color: bool) -> String {
 fn print_compact_row(
     path: &Path,
     fmt: &str,
+    verdict: VerdictLevel,
     artifacts: usize,
     findings: usize,
-    high: usize,
-    use_color: bool,
+    theme: ThemeAnsi,
 ) {
-    let hi_col = if use_color && high > 0 {
-        "\x1b[1;31m"
-    } else {
-        ""
+    let v_col = match verdict {
+        VerdictLevel::Dangerous => theme.red,
+        VerdictLevel::Suspicious => theme.yellow,
+        VerdictLevel::NoThreatsFound => theme.green,
     };
-    let reset = if use_color && high > 0 { "\x1b[0m" } else { "" };
     println!(
-        "  {:<32} {:<24} artifacts={:<3} findings={:<3} {hi_col}high={high}{reset}",
+        "  {v_col}{:<4}{reset} {:<30} {:<20} artifacts={:<3} findings={:<3} {v_col}{}{reset}",
+        verdict.symbol(),
         path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
         fmt,
         artifacts,
-        findings
+        findings,
+        verdict.label(),
+        reset = theme.reset
     );
 }
 
@@ -663,10 +994,43 @@ mod tests {
         assert!(escaped.contains("\\x1b[31m"));
         assert!(escaped.contains("\\n"));
 
-        let plain = highlight_flags(&escaped, false);
+        let plain = highlight_flags(&escaped, ThemeAnsi::for_support(ColorSupport::None));
         assert_eq!(plain, escaped);
 
-        let colored = highlight_flags(&escaped, true);
+        let colored = highlight_flags(&escaped, ThemeAnsi::for_support(ColorSupport::TrueColor));
         assert!(colored.contains("\x1b[1;32mFLAG{safe_preview_ok}\x1b[0m"));
+    }
+
+    #[test]
+    fn report_fits_widths_60_80_120_200_and_leads_with_verdict() {
+        let engine = default_engine();
+        let report = engine.investigate_bytes(
+            "notes.txt",
+            None,
+            b"Hello world! CTFlearn{demo_flag_123}\n".to_vec(),
+            InvestigationMode::Default,
+            None,
+            None,
+        );
+        for &w in &[60usize, 80, 120, 200] {
+            let rendered = format_report(&report, w, ColorSupport::None);
+            assert!(rendered.contains("NO THREATS FOUND"));
+            assert!(rendered.contains("not an antivirus"));
+            assert!(rendered.contains("CTFlearn{demo_flag_123}"));
+            assert!(rendered.contains("Flags Found (1)"));
+            assert!(!rendered.contains('\x1b'));
+
+            let verdict_pos = rendered.find("VERDICT:").expect("verdict");
+            let hashes_pos = rendered.find("Technical details").expect("technical");
+            assert!(verdict_pos < hashes_pos);
+
+            for line in rendered.lines() {
+                assert!(
+                    line.chars().count() <= w,
+                    "line exceeded width {w}: ({}) {line:?}",
+                    line.chars().count()
+                );
+            }
+        }
     }
 }
