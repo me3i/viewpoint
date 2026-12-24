@@ -1,3 +1,5 @@
+use std::io::{Cursor, Read};
+
 use viewpoint_core::{
     Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
     FindingDraft, MetadataEntry, Severity, StructureNode, TransformationStep, UnresolvedDraft,
@@ -7,6 +9,7 @@ use crate::decode::bounded_deflate;
 
 const MAX_ARCHIVE_ENTRIES: usize = 256;
 const MAX_ENTRY_EXTRACT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TOTAL_EXTRACT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BOMB_RATIO: u64 = 100;
 
 /// Archive inspector & safe bounded extractor for ZIP, TAR, and GZIP metadata.
@@ -39,6 +42,192 @@ impl Analyzer for ArchiveAnalyzer {
 }
 
 fn analyze_zip(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+    // Prefer the `zip` crate so the Central Directory, data descriptors (flags & 0x08),
+    // and ZIP64 headers are handled properly.
+    if analyze_zip_central_dir(data, root_name, out) {
+        return;
+    }
+    // Fallback to bounded local-header scanning for carved/truncated ZIPs without a valid EOCD.
+    out.unresolved.push(UnresolvedDraft {
+        reason: "ZIP Central Directory missing or invalid; fell back to local-header scan"
+            .to_string(),
+        offset: Some(0),
+        limit_hit: false,
+    });
+    analyze_zip_local_headers(data, root_name, out);
+}
+
+fn analyze_zip_central_dir(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) -> bool {
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) else {
+        return false;
+    };
+
+    let total_entries = archive.len();
+    let comment = archive.comment();
+    if !comment.is_empty() {
+        out.metadata.push(MetadataEntry {
+            group: "archive".to_string(),
+            key: "zip_comment".to_string(),
+            value: String::from_utf8_lossy(&comment[..comment.len().min(512)]).into_owned(),
+            offset: None,
+        });
+    }
+
+    let limit = total_entries.min(MAX_ARCHIVE_ENTRIES);
+    if total_entries > MAX_ARCHIVE_ENTRIES {
+        out.unresolved.push(UnresolvedDraft {
+            reason: format!("ZIP entry limit reached ({MAX_ARCHIVE_ENTRIES} of {total_entries})"),
+            offset: None,
+            limit_hit: true,
+        });
+    }
+
+    let mut total_extracted = 0usize;
+    for i in 0..limit {
+        let Ok(file) = archive.by_index_raw(i) else {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!("Failed to read ZIP entry #{i}"),
+                offset: None,
+                limit_hit: false,
+            });
+            continue;
+        };
+
+        let entry_name = file
+            .name()
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_else(|_| format!("entry_{i}"));
+        let encrypted = file.encrypted();
+        let comp_size = file.compressed_size();
+        let uncomp_size = file.size();
+        let header_off = file.header_start();
+        let method = format!("{:?}", file.compression());
+        let is_dir = file.is_dir();
+
+        if is_traversal_path(&entry_name) {
+            out.findings.push(FindingDraft {
+                title: "ZIP path traversal entry name".to_string(),
+                category: "archive_security".to_string(),
+                severity: Severity::High,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Confirmed,
+                description: format!(
+                    "Entry '{entry_name}' contains absolute or parent-traversal path segments."
+                ),
+                evidence: entry_name.clone(),
+                offset: Some(header_off),
+                extraction_hint: None,
+            });
+        }
+
+        if encrypted {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!("Encrypted ZIP entry '{entry_name}' (password required)"),
+                offset: Some(header_off),
+                limit_hit: false,
+            });
+            out.findings.push(FindingDraft {
+                title: "Encrypted ZIP entry detected".to_string(),
+                category: "crypto".to_string(),
+                severity: Severity::Medium,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Unresolved,
+                description: format!("ZIP entry '{entry_name}' is marked encrypted."),
+                evidence: format!("method={method}"),
+                offset: Some(header_off),
+                extraction_hint: None,
+            });
+        }
+
+        let ratio = if comp_size > 0 {
+            uncomp_size / comp_size
+        } else {
+            0
+        };
+        if ratio >= MAX_BOMB_RATIO && uncomp_size >= 1024 * 1024 {
+            out.findings.push(FindingDraft {
+                title: "Potential ZIP bomb compression ratio".to_string(),
+                category: "archive_security".to_string(),
+                severity: Severity::High,
+                confidence: Confidence::High,
+                status: EvidenceStatus::Probable,
+                description: format!(
+                    "Entry '{entry_name}' declares ratio {ratio}x ({comp_size} -> {uncomp_size} bytes)."
+                ),
+                evidence: format!("ratio={ratio}:1"),
+                offset: Some(header_off),
+                extraction_hint: None,
+            });
+        }
+
+        out.structure.push(StructureNode {
+            name: format!("ZIP:{entry_name}"),
+            offset: header_off,
+            size: comp_size,
+            detail: format!(
+                "method={method}, comp={comp_size}, uncomp={uncomp_size}{}",
+                if encrypted { ", encrypted" } else { "" }
+            ),
+            status: Some(if encrypted { "encrypted" } else { "valid" }.to_string()),
+            children: Vec::new(),
+        });
+
+        drop(file);
+
+        if !encrypted
+            && !is_dir
+            && comp_size > 0
+            && ratio < MAX_BOMB_RATIO
+            && uncomp_size <= MAX_ENTRY_EXTRACT_BYTES as u64
+            && total_extracted < MAX_TOTAL_EXTRACT_BYTES
+            && let Ok(entry) = archive.by_index(i)
+        {
+            let mut buf = Vec::new();
+            let cap = (MAX_ENTRY_EXTRACT_BYTES as u64).saturating_add(1);
+            if entry.take(cap).read_to_end(&mut buf).is_ok() {
+                if buf.len() > MAX_ENTRY_EXTRACT_BYTES {
+                    out.unresolved.push(UnresolvedDraft {
+                        reason: format!(
+                            "ZIP entry '{entry_name}' exceeded {MAX_ENTRY_EXTRACT_BYTES} byte extraction limit"
+                        ),
+                        offset: Some(header_off),
+                        limit_hit: true,
+                    });
+                } else {
+                    total_extracted = total_extracted.saturating_add(buf.len());
+                    let safe_name = sanitize_entry(&entry_name);
+                    out.extracted.push(ExtractedArtifact {
+                        name: format!("{root_name}.{safe_name}"),
+                        data: buf,
+                        step: TransformationStep {
+                            method: format!("zip_extract_{method}"),
+                            detail: format!("ZIP entry '{entry_name}' (central directory)"),
+                            offset: Some(header_off),
+                            length: Some(comp_size),
+                        },
+                        is_decode_step: false,
+                    });
+                }
+            }
+        }
+    }
+
+    out.metadata.push(MetadataEntry {
+        group: "archive".to_string(),
+        key: "zip_entries".to_string(),
+        value: total_entries.to_string(),
+        offset: Some(0),
+    });
+    out.metadata.push(MetadataEntry {
+        group: "archive".to_string(),
+        key: "zip_source".to_string(),
+        value: "central_directory".to_string(),
+        offset: Some(0),
+    });
+    true
+}
+
+fn analyze_zip_local_headers(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
     let mut off = 0usize;
     let mut entries = 0usize;
     let mut total_extracted = 0usize;
@@ -426,5 +615,53 @@ mod tests {
         };
         let out = ArchiveAnalyzer.analyze(&ctx);
         assert!(out.findings.is_empty());
+    }
+
+    #[test]
+    fn reads_central_directory_and_data_descriptor_zip() {
+        // Build a valid deflated ZIP with Central Directory using `zip::ZipWriter`.
+        // Verify `zip_source = central_directory` and that entry data is extracted even
+        // when the local header uses a data descriptor (flags & 0x08).
+        use std::io::Write;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("nested/flag.txt", opts).expect("start file");
+            w.write_all(b"FLAG{central_dir_zip_ok}").expect("write");
+            w.set_comment("forensic test comment").expect("set comment");
+            w.finish().expect("finish");
+        }
+        let zip_bytes = cursor.into_inner();
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&zip_bytes, "cd.zip");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "cd.zip",
+            data: &zip_bytes,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = ArchiveAnalyzer.analyze(&ctx);
+        assert!(
+            out.metadata
+                .iter()
+                .any(|m| m.key == "zip_source" && m.value == "central_directory")
+        );
+        assert!(
+            out.metadata
+                .iter()
+                .any(|m| m.key == "zip_comment" && m.value.contains("forensic"))
+        );
+        assert!(
+            out.extracted
+                .iter()
+                .any(|e| e.data == b"FLAG{central_dir_zip_ok}")
+        );
     }
 }

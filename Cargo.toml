@@ -37,6 +37,8 @@ ratatui = "0.30"
 crossterm = "0.29"
 clap = { version = "4.6", features = ["derive"] }
 rusqlite = "0.44"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+signal-hook = "0.4"
 viewpoint-core = { path = "crates/viewpoint-core" }
 viewpoint-analyzers = { path = "crates/viewpoint-analyzers" }
 viewpoint-report = { path = "crates/viewpoint-report" }
