@@ -562,3 +562,128 @@ fn engine_handles_large_10mib_and_hostile_truncated_inputs() {
         assert!(!r.artifacts.is_empty());
     }
 }
+
+fn build_minimal_png() -> Vec<u8> {
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&[0, 0, 0, 0]).expect("zlib");
+    let idat = enc.finish().expect("finish");
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    png.extend_from_slice(&png_chunk(b"IDAT", &idat));
+    png.extend_from_slice(&png_chunk(b"IEND", &[]));
+    png
+}
+
+#[test]
+fn end_to_end_png_with_appended_zip_flag() {
+    let png = build_minimal_png();
+    let trail_off = png.len() as u64;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        w.start_file("secret.txt", opts).expect("start file");
+        w.write_all(b"flag{png_zip_e2e}").expect("write");
+        w.finish().expect("finish");
+    }
+    let mut blob = png;
+    blob.extend_from_slice(&cursor.into_inner());
+
+    let engine = default_engine();
+    let report = engine.investigate_bytes(
+        "poly.png",
+        None,
+        blob,
+        InvestigationMode::Default,
+        None,
+        None,
+    );
+
+    // 1. "Trailing data" and "Embedded ZIP" at the same offset are merged into 1 finding.
+    let at_trail: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.artifact_id.0 == "A0001" && f.offset == Some(trail_off))
+        .collect();
+    assert_eq!(
+        at_trail.len(),
+        1,
+        "expected 1 merged finding at offset {trail_off}, got: {:?}",
+        at_trail.iter().map(|f| &f.title).collect::<Vec<_>>()
+    );
+    assert!(at_trail[0].title.contains("Trailing data"));
+    assert!(at_trail[0].title.contains("Embedded ZIP"));
+
+    // 2. Lowercase flag{...} inside extracted ZIP entry raises "Flag-like token detected".
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.title == "Flag-like token detected" && f.evidence == "flag{png_zip_e2e}"),
+        "expected Flag-like token detected for flag{{png_zip_e2e}}, got: {:?}",
+        report
+            .findings
+            .iter()
+            .map(|f| (&f.title, &f.evidence))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn end_to_end_png_with_appended_gzip_flag() {
+    use flate2::write::GzEncoder;
+
+    let png = build_minimal_png();
+    let trail_off = png.len() as u64;
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(b"flag{png_gz_e2e}").expect("gz write");
+    let gz_bytes = gz.finish().expect("gz finish");
+
+    let mut blob = png;
+    blob.extend_from_slice(&gz_bytes);
+
+    let engine = default_engine();
+    let report = engine.investigate_bytes(
+        "poly_gz.png",
+        None,
+        blob,
+        InvestigationMode::Default,
+        None,
+        None,
+    );
+
+    // 1. "Trailing data" and "Embedded GZIP" at the same offset are merged into 1 finding.
+    let at_trail: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.artifact_id.0 == "A0001" && f.offset == Some(trail_off))
+        .collect();
+    assert_eq!(
+        at_trail.len(),
+        1,
+        "expected 1 merged finding at offset {trail_off}, got: {:?}",
+        at_trail.iter().map(|f| &f.title).collect::<Vec<_>>()
+    );
+    assert!(at_trail[0].title.contains("Trailing data"));
+    assert!(at_trail[0].title.contains("Embedded GZIP"));
+
+    // 2. Lowercase flag{...} inside decompressed GZIP raises "Flag-like token detected".
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.title == "Flag-like token detected" && f.evidence == "flag{png_gz_e2e}"),
+        "expected Flag-like token detected for flag{{png_gz_e2e}}, got: {:?}",
+        report
+            .findings
+            .iter()
+            .map(|f| (&f.title, &f.evidence))
+            .collect::<Vec<_>>()
+    );
+}

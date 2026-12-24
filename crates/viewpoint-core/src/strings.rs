@@ -30,7 +30,7 @@ static SECRET_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap_or_else(|_| unreachable!("static regex"))
 });
 static FLAG_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:CTF|FLAG|HTB|THM|PICOCTF)\{[^}\r\n]{2,128}\}")
+    Regex::new(r"(?i)\b(?:CTF|FLAG|HTB|THM|PICOCTF)\{[^}\r\n]{2,128}\}")
         .unwrap_or_else(|_| unreachable!("static regex"))
 });
 

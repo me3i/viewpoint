@@ -601,6 +601,7 @@ fn deduplicate_and_rank_findings(findings: &mut Vec<Finding>) {
     // (as well as exact (artifact, title, offset, evidence) duplicates).
     let mut merged: Vec<Finding> = Vec::with_capacity(findings.len());
     let mut by_data: BTreeMap<(String, u64, String), usize> = BTreeMap::new();
+    let mut by_embedded_off: BTreeMap<(String, u64), usize> = BTreeMap::new();
     let mut exact_seen: HashSet<(String, String, Option<u64>, String)> = HashSet::new();
 
     for f in findings.drain(..) {
@@ -611,6 +612,36 @@ fn deduplicate_and_rank_findings(findings: &mut Vec<Finding>) {
             f.evidence.clone(),
         )) {
             continue;
+        }
+        if let Some(off) = f.offset
+            && (f.category == "embedded" || f.title.starts_with("Trailing data"))
+        {
+            let emb_key = (f.artifact_id.0.clone(), off);
+            if let Some(&idx) = by_embedded_off.get(&emb_key) {
+                let existing = &mut merged[idx];
+                if f.severity > existing.severity {
+                    existing.severity = f.severity;
+                }
+                if f.confidence > existing.confidence {
+                    existing.confidence = f.confidence;
+                }
+                if existing.extraction_ref.is_none() {
+                    existing.extraction_ref = f.extraction_ref;
+                }
+                if !existing.analyzer.split('+').any(|a| a == f.analyzer) {
+                    existing.analyzer.push('+');
+                    existing.analyzer.push_str(&f.analyzer);
+                }
+                if existing.title != f.title && !existing.title.contains(&f.title) {
+                    existing.title = format!("{} + {}", existing.title, f.title);
+                }
+                if !existing.description.contains(&f.description) {
+                    existing.description.push(' ');
+                    existing.description.push_str(&f.description);
+                }
+                continue;
+            }
+            by_embedded_off.insert(emb_key, merged.len());
         }
         if let Some(off) = f.offset
             && !f.evidence.is_empty()

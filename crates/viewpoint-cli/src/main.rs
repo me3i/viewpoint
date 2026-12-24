@@ -525,8 +525,7 @@ fn record_history(report: &InvestigationReport) {
 /// can never inject terminal escape sequences.
 fn escape_terminal_text(s: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max_chars));
-    let mut count = 0usize;
-    for ch in s.chars() {
+    for (count, ch) in s.chars().enumerate() {
         if count >= max_chars {
             out.push('…');
             break;
@@ -539,28 +538,32 @@ fn escape_terminal_text(s: &str, max_chars: usize) -> String {
             c if c.is_control() => out.push_str(&format!("\\u{{{:04x}}}", c as u32)),
             c => out.push(c),
         }
-        count += 1;
     }
     out
 }
 
-/// Highlight common flag tokens (e.g. `FLAG{...}`, `CTF{...}`) in terminal output.
+/// Highlight common flag tokens (e.g. `FLAG{...}`, `flag{...}`, `CTF{...}`) in terminal output.
 fn highlight_flags(s: &str, use_color: bool) -> String {
     if !use_color {
         return s.to_string();
     }
-    let prefixes = ["FLAG{", "CTF{", "KEY{", "SECRET{", "HTB{", "THM{"];
+    let prefixes = ["flag{", "ctf{", "key{", "secret{", "htb{", "thm{"];
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
         let next_hit = prefixes
             .iter()
-            .filter_map(|p| rest.find(p).map(|i| (i, *p)))
+            .filter_map(|p| lower.find(p).map(|i| (i, *p)))
             .min_by_key(|(i, _)| *i);
         let Some((idx, _)) = next_hit else {
             out.push_str(rest);
             break;
         };
+        if !rest.is_char_boundary(idx) {
+            out.push_str(rest);
+            break;
+        }
         out.push_str(&rest[..idx]);
         let tail = &rest[idx..];
         let end = tail.find('}').map_or(tail.len(), |i| i + 1);
