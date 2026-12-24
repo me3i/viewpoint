@@ -479,10 +479,11 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
                 | b"\xCE\xFA\xED\xFE"
                 | b"\xCF\xFA\xED\xFE"
                 | b"\xCA\xFE\xBA\xBE"
+                | b"\xCA\xFE\xBA\xBF"
         ) {
-            if magic == b"\xCA\xFE\xBA\xBE" && data.len() >= 8 {
+            if matches!(magic, b"\xCA\xFE\xBA\xBE" | b"\xCA\xFE\xBA\xBF") && data.len() >= 8 {
                 let n = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-                if n >= 40 {
+                if magic == b"\xCA\xFE\xBA\xBE" && n >= 40 {
                     push(
                         out,
                         "java_class",
@@ -492,7 +493,7 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
                         92,
                         "CAFEBABE with Java class version",
                     );
-                } else {
+                } else if (1..=39).contains(&n) {
                     push(
                         out,
                         "macho",
@@ -500,7 +501,7 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
                         "application/x-mach-binary",
                         FormatCategory::Executable,
                         92,
-                        "CAFEBABE universal binary header",
+                        "CAFEBABE/CAFEBABF universal binary header",
                     );
                 }
             } else {

@@ -5,6 +5,7 @@ use viewpoint_core::{
     FindingDraft, MetadataEntry, Severity, StructureNode, TransformationStep, UnresolvedDraft,
 };
 
+use crate::archive_ext;
 use crate::decode::bounded_deflate;
 
 const MAX_ARCHIVE_ENTRIES: usize = 256;
@@ -12,7 +13,7 @@ const MAX_ENTRY_EXTRACT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOTAL_EXTRACT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BOMB_RATIO: u64 = 100;
 
-/// Archive inspector & safe bounded extractor for ZIP, TAR, and GZIP metadata.
+/// Archive inspector & safe bounded extractor for ZIP, TAR, GZIP, BZIP2, XZ, Zstd, and 7z.
 pub struct ArchiveAnalyzer;
 
 impl Analyzer for ArchiveAnalyzer {
@@ -26,6 +27,7 @@ impl Analyzer for ArchiveAnalyzer {
             || d.starts_with(b"PK\x05\x06")
             || (d.len() >= 265 && &d[257..262] == b"ustar")
             || d.starts_with(&[0x1F, 0x8B, 0x08])
+            || archive_ext::is_extended_archive(d)
     }
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
@@ -36,6 +38,8 @@ impl Analyzer for ArchiveAnalyzer {
             analyze_tar(ctx.data, ctx.name, &mut out);
         } else if ctx.data.starts_with(&[0x1F, 0x8B, 0x08]) {
             analyze_gzip_header(ctx.data, &mut out);
+        } else if archive_ext::is_extended_archive(ctx.data) {
+            archive_ext::analyze_extended_archive(ctx.data, ctx.name, &mut out);
         }
         out
     }

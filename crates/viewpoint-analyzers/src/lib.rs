@@ -1,13 +1,16 @@
 //! Format, decoding, discovery, and forensic analyzers for VIEWPOINT.
 
 pub mod archive;
+pub mod archive_ext;
 pub mod binary;
+pub mod binary_ext;
 pub mod crypto;
 pub mod decode;
 pub mod discovery;
 pub mod document;
 pub mod image_ext;
 pub mod jpeg;
+pub mod media;
 pub mod network;
 pub mod pdf;
 pub mod png;
@@ -28,6 +31,7 @@ pub fn default_registry() -> AnalyzerRegistry {
     registry.register(pdf::PdfAnalyzer);
     registry.register(document::DocumentAnalyzer);
     registry.register(network::NetworkAnalyzer);
+    registry.register(media::MediaAnalyzer);
     registry.register(sqlite::SqliteAnalyzer);
     registry.register(script::ScriptAnalyzer);
     registry.register(crypto::CryptoAnalyzer);

@@ -4,7 +4,9 @@ use viewpoint_core::{
     entropy::shannon_entropy,
 };
 
-/// Static ELF and PE/COFF executable header, section, entropy, and anomaly analyzer.
+use crate::binary_ext;
+
+/// Static ELF, PE/COFF, Mach-O, and WebAssembly executable header, section, entropy, and anomaly analyzer.
 pub struct BinaryAnalyzer;
 
 impl Analyzer for BinaryAnalyzer {
@@ -13,7 +15,10 @@ impl Analyzer for BinaryAnalyzer {
     }
 
     fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
-        ctx.data.starts_with(b"\x7FELF") || (ctx.data.starts_with(b"MZ") && ctx.data.len() >= 64)
+        ctx.data.starts_with(b"\x7FELF")
+            || (ctx.data.starts_with(b"MZ") && ctx.data.len() >= 64)
+            || binary_ext::is_macho(ctx.data)
+            || binary_ext::is_wasm(ctx.data)
     }
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
@@ -22,6 +27,10 @@ impl Analyzer for BinaryAnalyzer {
             analyze_elf(ctx.data, &mut out);
         } else if ctx.data.starts_with(b"MZ") {
             analyze_pe(ctx.data, ctx.name, &mut out);
+        } else if binary_ext::is_macho(ctx.data) {
+            binary_ext::analyze_macho(ctx.data, &mut out);
+        } else if binary_ext::is_wasm(ctx.data) {
+            binary_ext::analyze_wasm(ctx.data, &mut out);
         }
         out
     }
