@@ -447,6 +447,7 @@ dependencies = [
  "viewpoint-analyzers",
  "viewpoint-core",
  "viewpoint-report",
+ "viewpoint-store",
  "viewpoint-tui",
 ]
 
@@ -467,6 +468,14 @@ name = "viewpoint-report"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "thiserror",
+ "viewpoint-core",
+]
+
+[[package]]
+name = "viewpoint-store"
+version = "0.1.0"
+dependencies = [
  "thiserror",
  "viewpoint-core",
 ]

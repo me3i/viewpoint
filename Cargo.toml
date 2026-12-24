@@ -4,6 +4,7 @@ members = [
     "crates/viewpoint-core",
     "crates/viewpoint-analyzers",
     "crates/viewpoint-report",
+    "crates/viewpoint-store",
     "crates/viewpoint-tui",
     "crates/viewpoint-cli",
 ]
@@ -30,6 +31,7 @@ terminal_size = "0.4"
 viewpoint-core = { path = "crates/viewpoint-core" }
 viewpoint-analyzers = { path = "crates/viewpoint-analyzers" }
 viewpoint-report = { path = "crates/viewpoint-report" }
+viewpoint-store = { path = "crates/viewpoint-store" }
 viewpoint-tui = { path = "crates/viewpoint-tui" }
 
 [workspace.lints.rust]

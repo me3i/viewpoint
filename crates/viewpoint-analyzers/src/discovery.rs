@@ -77,8 +77,8 @@ impl Analyzer for DiscoveryAnalyzer {
     }
 
     fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
-        // Avoid carving recursively inside tiny buffers or excessively deep layers.
-        ctx.data.len() >= 16 && ctx.depth < ctx.limits.max_depth
+        // Avoid carving recursively inside tiny buffers, already-carved raw slices, or deep layers.
+        ctx.data.len() >= 16 && ctx.depth < ctx.limits.max_depth && !ctx.name.contains(".carved_")
     }
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
@@ -160,8 +160,25 @@ fn validate_hit(data: &[u8], off: usize, id: &str) -> bool {
         }
         "gzip" => rem.len() >= 18 && (rem[3] & 0xE0) == 0,
         "elf" => rem.len() >= 16 && matches!(rem[4], 1 | 2) && matches!(rem[5], 1 | 2),
-        "sqlite" => rem.len() >= 100,
-        "gif" => rem.len() >= 14,
+        "sqlite" => {
+            if rem.len() < 100 {
+                return false;
+            }
+            let ps = u16::from_be_bytes([rem[16], rem[17]]);
+            matches!(ps, 1 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768)
+                && rem[18] <= 2
+                && rem[19] <= 2
+        }
+        "gif" => {
+            if rem.len() < 14 {
+                return false;
+            }
+            let w = u16::from_le_bytes([rem[6], rem[7]]);
+            let h = u16::from_le_bytes([rem[8], rem[9]]);
+            w > 0 && h > 0 && w <= 16384 && h <= 16384 && rem[12] == 0
+        }
+        "7z" => rem.len() >= 32 && rem[6] == 0x00 && rem[7] <= 0x05,
+        "xz" => rem.len() >= 24 && rem[6] == 0x00 && (rem[7] & 0xF0) == 0x00,
         _ => rem.len() >= 16,
     }
 }

@@ -1,18 +1,32 @@
 //! Format, decoding, discovery, and forensic analyzers for VIEWPOINT.
 
+pub mod archive;
+pub mod binary;
+pub mod crypto;
 pub mod decode;
 pub mod discovery;
 pub mod jpeg;
+pub mod network;
+pub mod pdf;
 pub mod png;
+pub mod script;
+pub mod sqlite;
 
 use viewpoint_core::{AnalyzerRegistry, Engine};
 
-/// Build the default Stage 1 analyzer registry with all safe automatic analyzers enabled.
+/// Build the default analyzer registry with all safe automatic analyzers enabled.
 #[must_use]
 pub fn default_registry() -> AnalyzerRegistry {
     let mut registry = AnalyzerRegistry::new();
     registry.register(png::PngAnalyzer);
     registry.register(jpeg::JpegAnalyzer);
+    registry.register(archive::ArchiveAnalyzer);
+    registry.register(binary::BinaryAnalyzer);
+    registry.register(pdf::PdfAnalyzer);
+    registry.register(network::NetworkAnalyzer);
+    registry.register(sqlite::SqliteAnalyzer);
+    registry.register(script::ScriptAnalyzer);
+    registry.register(crypto::CryptoAnalyzer);
     registry.register(discovery::DiscoveryAnalyzer);
     registry.register(decode::DecodeAnalyzer);
     registry

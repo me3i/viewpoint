@@ -1,0 +1,430 @@
+use viewpoint_core::{
+    Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
+    FindingDraft, MetadataEntry, Severity, StructureNode, TransformationStep, UnresolvedDraft,
+};
+
+use crate::decode::bounded_deflate;
+
+const MAX_ARCHIVE_ENTRIES: usize = 256;
+const MAX_ENTRY_EXTRACT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BOMB_RATIO: u64 = 100;
+
+/// Archive inspector & safe bounded extractor for ZIP, TAR, and GZIP metadata.
+pub struct ArchiveAnalyzer;
+
+impl Analyzer for ArchiveAnalyzer {
+    fn name(&self) -> &'static str {
+        "archive"
+    }
+
+    fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
+        let d = ctx.data;
+        d.starts_with(b"PK\x03\x04")
+            || d.starts_with(b"PK\x05\x06")
+            || (d.len() >= 265 && &d[257..262] == b"ustar")
+            || d.starts_with(&[0x1F, 0x8B, 0x08])
+    }
+
+    fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
+        let mut out = AnalyzerOutput::default();
+        if ctx.data.starts_with(b"PK\x03\x04") || ctx.data.starts_with(b"PK\x05\x06") {
+            analyze_zip(ctx.data, ctx.name, &mut out);
+        } else if ctx.data.len() >= 265 && &ctx.data[257..262] == b"ustar" {
+            analyze_tar(ctx.data, ctx.name, &mut out);
+        } else if ctx.data.starts_with(&[0x1F, 0x8B, 0x08]) {
+            analyze_gzip_header(ctx.data, &mut out);
+        }
+        out
+    }
+}
+
+fn analyze_zip(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+    let mut off = 0usize;
+    let mut entries = 0usize;
+    let mut total_extracted = 0usize;
+
+    while off + 30 <= data.len() {
+        if &data[off..off + 4] != b"PK\x03\x04" {
+            break;
+        }
+        if entries >= MAX_ARCHIVE_ENTRIES {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!("ZIP entry limit reached ({MAX_ARCHIVE_ENTRIES})"),
+                offset: Some(off as u64),
+                limit_hit: true,
+            });
+            break;
+        }
+
+        let flags = u16::from_le_bytes([data[off + 6], data[off + 7]]);
+        let method = u16::from_le_bytes([data[off + 8], data[off + 9]]);
+        let comp_size = u32::from_le_bytes([
+            data[off + 18],
+            data[off + 19],
+            data[off + 20],
+            data[off + 21],
+        ]) as usize;
+        let uncomp_size = u32::from_le_bytes([
+            data[off + 22],
+            data[off + 23],
+            data[off + 24],
+            data[off + 25],
+        ]) as u64;
+        let name_len = u16::from_le_bytes([data[off + 26], data[off + 27]]) as usize;
+        let extra_len = u16::from_le_bytes([data[off + 28], data[off + 29]]) as usize;
+
+        let hdr_end = match off
+            .checked_add(30)
+            .and_then(|v| v.checked_add(name_len))
+            .and_then(|v| v.checked_add(extra_len))
+        {
+            Some(v) if v <= data.len() => v,
+            _ => {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!("Truncated ZIP local header at offset {off}"),
+                    offset: Some(off as u64),
+                    limit_hit: false,
+                });
+                break;
+            }
+        };
+
+        let entry_name = String::from_utf8_lossy(&data[off + 30..off + 30 + name_len]).into_owned();
+        let encrypted = (flags & 1) != 0;
+        let suspicious_path = is_traversal_path(&entry_name);
+
+        if suspicious_path {
+            out.findings.push(FindingDraft {
+                title: "ZIP path traversal entry name".to_string(),
+                category: "archive_security".to_string(),
+                severity: Severity::High,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Confirmed,
+                description: format!(
+                    "Entry '{entry_name}' contains absolute or parent-traversal path segments."
+                ),
+                evidence: entry_name.clone(),
+                offset: Some(off as u64),
+                extraction_hint: None,
+            });
+        }
+
+        if encrypted {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!("Encrypted ZIP entry '{entry_name}' (password required)"),
+                offset: Some(off as u64),
+                limit_hit: false,
+            });
+            out.findings.push(FindingDraft {
+                title: "Encrypted ZIP entry detected".to_string(),
+                category: "crypto".to_string(),
+                severity: Severity::Medium,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Unresolved,
+                description: format!("ZIP entry '{entry_name}' is marked encrypted (flag bit 0)."),
+                evidence: format!("method={method}, flags=0x{flags:04x}"),
+                offset: Some(off as u64),
+                extraction_hint: None,
+            });
+        }
+
+        let ratio = if comp_size > 0 {
+            uncomp_size / (comp_size as u64)
+        } else {
+            0
+        };
+        if ratio >= MAX_BOMB_RATIO && uncomp_size >= 1024 * 1024 {
+            out.findings.push(FindingDraft {
+                title: "Potential ZIP bomb compression ratio".to_string(),
+                category: "archive_security".to_string(),
+                severity: Severity::High,
+                confidence: Confidence::High,
+                status: EvidenceStatus::Probable,
+                description: format!(
+                    "Entry '{entry_name}' declares ratio {ratio}x ({comp_size} -> {uncomp_size} bytes)."
+                ),
+                evidence: format!("ratio={ratio}:1"),
+                offset: Some(off as u64),
+                extraction_hint: None,
+            });
+        }
+
+        let data_end = match hdr_end.checked_add(comp_size) {
+            Some(v) if v <= data.len() => v,
+            _ => {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!("Truncated ZIP payload for '{entry_name}' at offset {off}"),
+                    offset: Some(off as u64),
+                    limit_hit: false,
+                });
+                break;
+            }
+        };
+
+        let payload = &data[hdr_end..data_end];
+        out.structure.push(StructureNode {
+            name: format!("ZIP:{entry_name}"),
+            offset: off as u64,
+            size: (data_end - off) as u64,
+            detail: format!(
+                "method={method}, comp={comp_size}, uncomp={uncomp_size}{}",
+                if encrypted { ", encrypted" } else { "" }
+            ),
+            status: Some(if encrypted { "encrypted" } else { "valid" }.to_string()),
+            children: Vec::new(),
+        });
+
+        let is_dir = entry_name.ends_with('/');
+        if !encrypted
+            && !is_dir
+            && comp_size > 0
+            && ratio < MAX_BOMB_RATIO
+            && uncomp_size <= MAX_ENTRY_EXTRACT_BYTES as u64
+            && total_extracted < 32 * 1024 * 1024
+        {
+            let extracted_opt = match method {
+                0 => Some(payload.to_vec()),
+                8 => bounded_deflate(payload, MAX_ENTRY_EXTRACT_BYTES),
+                _ => None,
+            };
+            if let Some(bytes) = extracted_opt {
+                total_extracted = total_extracted.saturating_add(bytes.len());
+                let safe_name = sanitize_entry(&entry_name);
+                let child_name = format!("{root_name}.{safe_name}");
+                out.extracted.push(ExtractedArtifact {
+                    name: child_name,
+                    data: bytes,
+                    step: TransformationStep {
+                        method: format!("zip_extract_m{method}"),
+                        detail: format!("ZIP entry '{entry_name}'"),
+                        offset: Some(off as u64),
+                        length: Some(comp_size as u64),
+                    },
+                    is_decode_step: false,
+                });
+            }
+        }
+
+        off = data_end;
+        entries += 1;
+    }
+
+    out.metadata.push(MetadataEntry {
+        group: "archive".to_string(),
+        key: "zip_entries".to_string(),
+        value: entries.to_string(),
+        offset: Some(0),
+    });
+}
+
+fn analyze_tar(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+    let mut off = 0usize;
+    let mut entries = 0usize;
+
+    while off + 512 <= data.len() {
+        let hdr = &data[off..off + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        if entries >= MAX_ARCHIVE_ENTRIES {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!("TAR entry limit reached ({MAX_ARCHIVE_ENTRIES})"),
+                offset: Some(off as u64),
+                limit_hit: true,
+            });
+            break;
+        }
+
+        let name = read_cstr(&hdr[0..100]);
+        let size_str = read_cstr(&hdr[124..136]);
+        let Ok(size) = usize::from_str_radix(size_str.trim(), 8) else {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!("Malformed TAR size field '{size_str}' at offset {off}"),
+                offset: Some(off as u64),
+                limit_hit: false,
+            });
+            break;
+        };
+        let typeflag = hdr[156];
+
+        if is_traversal_path(&name) {
+            out.findings.push(FindingDraft {
+                title: "TAR path traversal entry name".to_string(),
+                category: "archive_security".to_string(),
+                severity: Severity::High,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Confirmed,
+                description: format!("TAR entry '{name}' contains traversal path segments."),
+                evidence: name.clone(),
+                offset: Some(off as u64),
+                extraction_hint: None,
+            });
+        }
+
+        let data_start = off + 512;
+        let data_end = match data_start.checked_add(size) {
+            Some(v) if v <= data.len() => v,
+            _ => {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!("Truncated TAR entry '{name}' at offset {off}"),
+                    offset: Some(off as u64),
+                    limit_hit: false,
+                });
+                break;
+            }
+        };
+
+        out.structure.push(StructureNode {
+            name: format!("TAR:{name}"),
+            offset: off as u64,
+            size: (512 + size) as u64,
+            detail: format!("type={}, size={size}", typeflag as char),
+            status: Some("valid".to_string()),
+            children: Vec::new(),
+        });
+
+        if (typeflag == b'0' || typeflag == 0) && size > 0 && size <= MAX_ENTRY_EXTRACT_BYTES {
+            out.extracted.push(ExtractedArtifact {
+                name: format!("{root_name}.{}", sanitize_entry(&name)),
+                data: data[data_start..data_end].to_vec(),
+                step: TransformationStep {
+                    method: "tar_extract".to_string(),
+                    detail: format!("TAR entry '{name}'"),
+                    offset: Some(data_start as u64),
+                    length: Some(size as u64),
+                },
+                is_decode_step: false,
+            });
+        }
+
+        let padded = size.div_ceil(512).saturating_mul(512);
+        off = match data_start.checked_add(padded) {
+            Some(next) => next,
+            None => break,
+        };
+        entries += 1;
+    }
+
+    out.metadata.push(MetadataEntry {
+        group: "archive".to_string(),
+        key: "tar_entries".to_string(),
+        value: entries.to_string(),
+        offset: Some(0),
+    });
+}
+
+fn analyze_gzip_header(data: &[u8], out: &mut AnalyzerOutput) {
+    if data.len() < 10 {
+        return;
+    }
+    let flg = data[3];
+    let mtime = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    out.metadata.push(MetadataEntry {
+        group: "gzip".to_string(),
+        key: "mtime".to_string(),
+        value: mtime.to_string(),
+        offset: Some(4),
+    });
+    let mut off = 10usize;
+    if (flg & 0x04) != 0 && off + 2 <= data.len() {
+        let xlen = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off = off.saturating_add(2 + xlen);
+    }
+    if (flg & 0x08) != 0 && off < data.len() {
+        let fname = read_cstr(&data[off..data.len().min(off + 256)]);
+        if !fname.is_empty() {
+            out.metadata.push(MetadataEntry {
+                group: "gzip".to_string(),
+                key: "original_filename".to_string(),
+                value: fname,
+                offset: Some(off as u64),
+            });
+        }
+    }
+}
+
+fn is_traversal_path(name: &str) -> bool {
+    name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains("../")
+        || name.contains("..\\")
+        || name == ".."
+}
+
+fn sanitize_entry(name: &str) -> String {
+    name.replace(['/', '\\', '\0'], "_")
+        .replace("..", "_")
+        .chars()
+        .take(64)
+        .collect()
+}
+
+fn read_cstr(slice: &[u8]) -> String {
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use viewpoint_core::{ArtifactId, InvestigationMode, Limits, identify::identify};
+
+    fn make_stored_zip(entry_name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut z = Vec::new();
+        z.extend_from_slice(b"PK\x03\x04");
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes()); // flags
+        z.extend_from_slice(&0u16.to_le_bytes()); // store
+        z.extend_from_slice(&0u16.to_le_bytes()); // time
+        z.extend_from_slice(&0u16.to_le_bytes()); // date
+        z.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(entry_name.as_bytes());
+        z.extend_from_slice(payload);
+        z
+    }
+
+    #[test]
+    fn extracts_zip_and_flags_traversal() {
+        let zip = make_stored_zip("../evil.txt", b"hello_from_zip");
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&zip, "a.zip");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "a.zip",
+            data: &zip,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = ArchiveAnalyzer.analyze(&ctx);
+        assert!(out.findings.iter().any(|f| f.title.contains("traversal")));
+        assert!(out.extracted.iter().any(|e| e.data == b"hello_from_zip"));
+    }
+
+    #[test]
+    fn handles_truncated_zip_without_panic() {
+        let id = ArtifactId("A0001".to_string());
+        let data = b"PK\x03\x04\x14\x00\x00\x00";
+        let ident = identify(data, "bad.zip");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "bad.zip",
+            data,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = ArchiveAnalyzer.analyze(&ctx);
+        assert!(out.findings.is_empty());
+    }
+}

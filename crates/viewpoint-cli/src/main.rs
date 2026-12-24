@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use viewpoint_analyzers::default_engine;
 use viewpoint_core::{InvestigationMode, InvestigationReport, Limits, Severity};
 use viewpoint_report::{render_json, write_bundle};
+use viewpoint_store::WorkspaceStore;
 
 const MAX_STDIN_BYTES: usize = 64 * 1024 * 1024;
 
@@ -166,6 +167,10 @@ fn print_doctor() {
         "Registered Analyzers: {}",
         engine.registry().names().join(", ")
     );
+    let db_status = default_history_path()
+        .map(|p| format!("available ({})", p.display()))
+        .unwrap_or_else(|| "disabled (no writable home/XDG dir)".to_string());
+    println!("SQLite Workspace Store: {db_status}");
     println!(
         "Default Limits: depth={}, artifacts={}, max_file={} MiB, decode_chain={}, time={}s",
         def_lim.max_depth,
@@ -214,6 +219,7 @@ fn run_investigate(
     }
 
     let report = engine.investigate_path(&path, mode, None, None)?;
+    record_history(&report);
     emit_report(&report, out, use_color)
 }
 
@@ -424,6 +430,42 @@ fn emit_report(
     }
 
     Ok(())
+}
+
+fn default_history_path() -> Option<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
+        Some(PathBuf::from(xdg).join("viewpoint").join("history.db"))
+    } else {
+        env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join("viewpoint")
+                .join("history.db")
+        })
+    }
+}
+
+fn record_history(report: &InvestigationReport) {
+    let Some(db_path) = default_history_path() else {
+        return;
+    };
+    if let Some(parent) = db_path.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    if let Ok(store) = WorkspaceStore::open(&db_path) {
+        if let Some(root) = report.artifacts.first()
+            && let Ok(true) = store.check_changed(&report.root_name, &root.hashes.sha256)
+        {
+            eprintln!(
+                "viewpoint note: evidence '{}' hash changed since previous investigation",
+                report.root_name
+            );
+        }
+        let _ = store.record(report);
+    }
 }
 
 fn print_compact_row(
