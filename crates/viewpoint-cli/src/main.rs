@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -9,11 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{ArgAction, Parser};
 use viewpoint_analyzers::default_engine;
-use viewpoint_core::brand::{ColorSupport, ThemeAnsi, banner_lines, severity_symbol};
-use viewpoint_core::verdict::{
-    VerdictLevel, collect_flags, compute_verdict, explain_finding, suggested_next_steps,
+use viewpoint_core::brand::{
+    BANNER_PLAIN, ColorSupport, ThemeAnsi, display_width, format_human_size, severity_symbol,
+    short_child_name, shorten_middle,
 };
-use viewpoint_core::{InvestigationMode, InvestigationReport, Limits, Severity};
+use viewpoint_core::verdict::{VerdictLevel, collect_flags, compute_verdict, explain_finding};
+use viewpoint_core::{ArtifactRecord, InvestigationMode, InvestigationReport, Limits, Severity};
 use viewpoint_report::{render_json, write_bundle};
 use viewpoint_store::WorkspaceStore;
 
@@ -168,16 +170,33 @@ fn main() -> ExitCode {
     }
 }
 
-fn print_banner(out: &mut String, width: usize, theme: ThemeAnsi) {
-    for line in banner_lines(width) {
-        let _ = writeln!(out, "{}{}{}", theme.pink_bold, line, theme.reset);
+fn print_header(out: &mut String, width: usize, theme: ThemeAnsi) {
+    let header = if display_width(BANNER_PLAIN) <= width {
+        BANNER_PLAIN
+    } else {
+        "[X] VIEWPOINT"
+    };
+    if theme.reset.is_empty() {
+        let _ = writeln!(out, "{header}");
+    } else if header == BANNER_PLAIN {
+        let _ = writeln!(
+            out,
+            "{}[X]{} {}VIEWPOINT{} {}// GOD'S EYE{}",
+            theme.crimson, theme.reset, theme.pink_bold, theme.reset, theme.pink, theme.reset
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{}[X]{} {}VIEWPOINT{}",
+            theme.crimson, theme.reset, theme.pink_bold, theme.reset
+        );
     }
 }
 
 fn print_doctor(width: usize, color_support: ColorSupport) {
     let theme = ThemeAnsi::for_support(color_support);
     let mut out = String::new();
-    print_banner(&mut out, width, theme);
+    print_header(&mut out, width, theme);
     let _ = writeln!(out);
 
     let engine = default_engine();
@@ -319,7 +338,7 @@ fn run_directory(
 
     let theme = ThemeAnsi::for_support(color_support);
     let mut header = String::new();
-    print_banner(&mut header, width, theme);
+    print_header(&mut header, width, theme);
     let _ = writeln!(
         header,
         "{}Directory scan:{} {} ({} files, mode={})",
@@ -422,7 +441,7 @@ fn run_compare(
 
     let theme = ThemeAnsi::for_support(color_support);
     let mut buf = String::new();
-    print_banner(&mut buf, width, theme);
+    print_header(&mut buf, width, theme);
     let _ = writeln!(buf, "{}Compare{}", theme.pink_bold, theme.reset);
     let _ = writeln!(
         buf,
@@ -488,258 +507,374 @@ fn emit_report(
     Ok(())
 }
 
-/// Format the beginner-friendly VIEWPOINT v2 report bounded cleanly to `width` columns.
+/// Format the concise VIEWPOINT v1.1 CLI report bounded cleanly to `width` columns.
 fn format_report(
     report: &InvestigationReport,
     width: usize,
     color_support: ColorSupport,
 ) -> String {
     let theme = ThemeAnsi::for_support(color_support);
-    let box_width = width.clamp(40, 100);
+    let effective_w = width.max(28);
+    let box_width = effective_w.clamp(28, 72);
     let inner_width = box_width.saturating_sub(4);
+    let text_w = effective_w.saturating_sub(2);
 
     let verdict = compute_verdict(report);
     let flags = collect_flags(report);
-    let next_steps = suggested_next_steps(report, &verdict, &flags);
+    let is_deep = report.mode == InvestigationMode::Deep;
 
     let mut out = String::new();
-    print_banner(&mut out, width, theme);
+    print_header(&mut out, effective_w, theme);
     let _ = writeln!(out);
 
-    // 1. VERDICT BOX (always first!)
-    let (v_col, v_border) = match verdict.level {
-        VerdictLevel::Dangerous => (theme.red, theme.red),
-        VerdictLevel::Suspicious => (theme.yellow, theme.yellow),
-        VerdictLevel::NoThreatsFound => (theme.green, theme.green),
+    // 1. VERDICT BOX (always first, rounded, crimson border)
+    let v_col = match verdict.level {
+        VerdictLevel::Dangerous => theme.red,
+        VerdictLevel::Suspicious => theme.yellow,
+        VerdictLevel::NoThreatsFound => theme.green,
     };
     let mut verdict_lines = Vec::new();
-    verdict_lines.push((
-        format!(
-            "{} VERDICT: {}",
-            verdict.level.symbol(),
-            verdict.level.label()
-        ),
-        v_col,
-    ));
-    for reason in &verdict.reasons {
-        for wrapped in wrap_text(&format!("- {reason}"), inner_width) {
-            verdict_lines.push((wrapped, theme.white));
-        }
+    let v_headline = format!("{} {}", verdict.level.symbol(), verdict.level.label());
+    for wrapped in wrap_text(&v_headline, inner_width) {
+        verdict_lines.push((wrapped, v_col));
     }
-    for wrapped in wrap_text(&verdict.disclaimer, inner_width) {
-        verdict_lines.push((wrapped, theme.dim));
+    if verdict.level != VerdictLevel::NoThreatsFound {
+        for reason in verdict.reasons.iter().take(4) {
+            for wrapped in wrap_text(&format!("- {reason}"), inner_width) {
+                verdict_lines.push((wrapped, theme.white));
+            }
+        }
     }
     write_box(
         &mut out,
-        " Verdict ",
+        "VERDICT",
         &verdict_lines,
         box_width,
-        v_border,
+        theme.crimson,
+        theme.pink_bold,
         theme.reset,
     );
-    let _ = writeln!(out);
 
-    // 2. WHAT IS THIS?
-    let _ = writeln!(out, "{}What is this?{}", theme.pink_bold, theme.reset);
-    if let Some(root) = report.artifacts.first() {
-        let desc = format!(
-            "{} — {} ({}, {} bytes)",
-            report.root_name,
-            root.identification.primary.label,
-            root.identification.primary.mime,
-            root.size
-        );
-        for line in wrap_text(&desc, width.saturating_sub(2)) {
-            let _ = writeln!(out, "  {}{line}{}", theme.white, theme.reset);
-        }
-        let _ = writeln!(
-            out,
-            "  {}Mode: {} | Time: {} ms | Artifacts: {} | Findings: {}{}",
-            theme.dim,
-            report.mode,
-            report.duration_ms,
-            report.artifacts.len(),
-            report.findings.len(),
-            theme.reset
-        );
-    } else {
-        let _ = writeln!(out, "  {}", report.root_name);
-    }
-    let _ = writeln!(out);
-
-    // 3. FLAGS FOUND (highlighted blush-pink box when present)
+    // 2. FLAGS BOX (directly under verdict when flags exist)
     if !flags.is_empty() {
         let mut flag_lines = Vec::new();
         for fl in &flags {
-            let safe = escape_terminal_text(fl, inner_width.saturating_sub(6));
-            flag_lines.push((format!("[ok] {safe}"), theme.green));
+            let safe = escape_terminal_text(fl, inner_width.saturating_sub(5));
+            for wrapped in wrap_text(&format!("[ok] {safe}"), inner_width) {
+                flag_lines.push((wrapped, theme.green));
+            }
         }
+        let f_title = format!("FLAGS FOUND ({})", flags.len());
         write_box(
             &mut out,
-            &format!(" Flags Found ({}) ", flags.len()),
+            &f_title,
             &flag_lines,
             box_width,
+            theme.crimson,
             theme.pink_bold,
             theme.reset,
         );
-        let _ = writeln!(out);
     }
 
-    // 4. WHAT IS INSIDE?
-    let derived = report.artifacts.len().saturating_sub(1);
-    let _ = writeln!(
-        out,
-        "{}What is inside?{} ({derived} derived artifacts)",
-        theme.pink_bold, theme.reset
-    );
-    for line in &report.summary.what_is_inside {
-        for wrapped in wrap_text(line, width.saturating_sub(2)) {
-            let _ = writeln!(out, "  {wrapped}");
-        }
-    }
-    let _ = writeln!(out);
-
-    // 5. NEXT STEPS
-    let _ = writeln!(out, "{}Next steps{}", theme.pink_bold, theme.reset);
-    for step in &next_steps {
-        for wrapped in wrap_text(&format!("- {step}"), width.saturating_sub(2)) {
-            let _ = writeln!(out, "  {wrapped}");
-        }
-    }
-    let _ = writeln!(out);
-
-    // 6. FINDINGS (plain sentence + suggested next step for each)
-    if !report.findings.is_empty() {
+    // 3. FILE / TYPE / SHORT SHA-256
+    if let Some(root) = report.artifacts.first() {
+        let val_w = effective_w.saturating_sub(10).max(12);
+        let short_name = shorten_middle(&report.root_name, val_w);
+        let type_str = format!(
+            "{}, {}",
+            root.identification.primary.label,
+            format_human_size(root.size)
+        );
+        let short_sha = if is_deep && effective_w >= 76 {
+            root.hashes.sha256.clone()
+        } else {
+            let prefix: String = root.hashes.sha256.chars().take(16).collect();
+            format!("{prefix}...")
+        };
         let _ = writeln!(
             out,
-            "{}Findings ({}){}",
-            theme.pink_bold,
-            report.findings.len(),
+            "  {}File{}    {}{short_name}{}",
+            theme.dim, theme.reset, theme.white, theme.reset
+        );
+        let _ = writeln!(
+            out,
+            "  {}Type{}    {}{}{}",
+            theme.dim,
+            theme.reset,
+            theme.white,
+            shorten_middle(&type_str, val_w),
             theme.reset
         );
-        for f in report.findings.iter().take(25) {
-            let sym = severity_symbol(f.severity);
-            let sev_col = match f.severity {
-                Severity::Critical | Severity::High => theme.red,
-                Severity::Medium => theme.yellow,
-                Severity::Low | Severity::Info => theme.dim,
+        let _ = writeln!(
+            out,
+            "  {}SHA-256{} {}{short_sha}{}",
+            theme.dim, theme.reset, theme.dim, theme.reset
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  {}File{}    {}",
+            theme.dim,
+            theme.reset,
+            shorten_middle(&report.root_name, text_w.saturating_sub(8))
+        );
+    }
+
+    // 4. INSIDE (grouped routine children; individual lines for any child with flag/finding)
+    let inside_lines = summarize_inside(report);
+    if !inside_lines.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  {}INSIDE{}", theme.pink_bold, theme.reset);
+        for (line, is_flagged) in inside_lines {
+            let col = if is_flagged {
+                theme.yellow
+            } else {
+                theme.white
             };
-            let off = f.offset.map(|o| format!(" @0x{o:x}")).unwrap_or_default();
-            let header = format!(
-                "{} {} ({}) {}{off}",
-                sym,
-                f.severity.to_string().to_uppercase(),
-                f.status,
-                f.title
-            );
-            for (i, wrapped) in wrap_text(&header, width.saturating_sub(2))
-                .into_iter()
-                .enumerate()
-            {
-                if i == 0 {
-                    let _ = writeln!(out, "  {sev_col}{wrapped}{}", theme.reset);
-                } else {
-                    let _ = writeln!(out, "    {sev_col}{wrapped}{}", theme.reset);
-                }
-            }
-            let (plain, next) = explain_finding(f);
-            for wrapped in wrap_text(&plain, width.saturating_sub(6)) {
-                let _ = writeln!(out, "      {}{wrapped}{}", theme.white, theme.reset);
-            }
-            for wrapped in wrap_text(&format!("Next: {next}"), width.saturating_sub(6)) {
-                let _ = writeln!(out, "      {}{wrapped}{}", theme.pink, theme.reset);
+            for wrapped in wrap_text(&line, effective_w.saturating_sub(4)) {
+                let _ = writeln!(out, "    {col}{wrapped}{}", theme.reset);
             }
         }
-        if report.findings.len() > 25 {
+    }
+
+    // 5. FINDINGS (severity, one plain sentence, offset; `Next:` only for medium and above)
+    if !report.findings.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  {}FINDINGS{}", theme.pink_bold, theme.reset);
+        let limit = if is_deep { 25 } else { 15 };
+        for f in report.findings.iter().take(limit) {
+            let sym = severity_symbol(f.severity);
+            let (sev_label, sev_col) = match f.severity {
+                Severity::Critical => ("CRIT", theme.red),
+                Severity::High => ("HIGH", theme.red),
+                Severity::Medium => ("MED ", theme.yellow),
+                Severity::Low => ("LOW ", theme.dim),
+                Severity::Info => ("INFO", theme.dim),
+            };
+            let (plain, next) = explain_finding(f);
+            let off = f.offset.map(|o| format!(" @0x{o:x}")).unwrap_or_default();
+            let prefix = format!("{sym} {sev_label}  ");
+            let prefix_w = display_width(&prefix);
+            let sentence = format!("{plain}{off}");
+            let wrap_w = effective_w.saturating_sub(4 + prefix_w).max(16);
+            for (i, wrapped) in wrap_text(&sentence, wrap_w).into_iter().enumerate() {
+                if i == 0 {
+                    let _ = writeln!(
+                        out,
+                        "    {sev_col}{prefix}{}{}{wrapped}{}",
+                        theme.reset, theme.white, theme.reset
+                    );
+                } else {
+                    let pad = " ".repeat(prefix_w);
+                    let _ = writeln!(out, "    {pad}{}{wrapped}{}", theme.white, theme.reset);
+                }
+            }
+            if f.severity >= Severity::Medium && !next.is_empty() {
+                let pad = " ".repeat(prefix_w);
+                let next_w = effective_w.saturating_sub(4 + prefix_w).max(16);
+                for wrapped in wrap_text(&format!("Next: {next}"), next_w) {
+                    let _ = writeln!(out, "    {pad}{}{wrapped}{}", theme.pink, theme.reset);
+                }
+            }
+        }
+        if report.findings.len() > limit {
             let _ = writeln!(
                 out,
-                "  {}... {} more findings (use --out <dir> or --out - for full report){}",
+                "    {}... {} more (run `viewpoint` or add --out <dir>){}",
                 theme.dim,
-                report.findings.len() - 25,
+                report.findings.len() - limit,
                 theme.reset
             );
         }
-        let _ = writeln!(out);
     }
 
-    // 7. COULD NOT OPEN / LIMITS (if anything unresolved)
-    let has_unresolved = !report.unresolved.is_empty() || !report.limits_hit.is_empty();
-    if has_unresolved {
+    // 6. COULD NOT OPEN / LIMITS (always shown when anything failed or hit a limit)
+    if !report.unresolved.is_empty() || !report.limits_hit.is_empty() {
+        let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "{}Could not open / limits{}",
+            "  {}COULD NOT OPEN / LIMITS{}",
             theme.pink_bold, theme.reset
         );
         for line in &report.summary.what_could_not_be_opened {
-            for wrapped in wrap_text(&format!("- {line}"), width.saturating_sub(2)) {
-                let _ = writeln!(out, "  {}{wrapped}{}", theme.yellow, theme.reset);
+            for wrapped in wrap_text(&format!("- {line}"), effective_w.saturating_sub(4)) {
+                let _ = writeln!(out, "    {}{wrapped}{}", theme.yellow, theme.reset);
             }
         }
-        let _ = writeln!(out);
     }
 
-    // 8. TECHNICAL DETAILS (hashes, entropy, decoded previews — lower down!)
-    let _ = writeln!(
-        out,
-        "{}Technical details (hashes & previews){}",
-        theme.pink_bold, theme.reset
-    );
-    if let Some(root) = report.artifacts.first() {
-        let ent_line = format!(
+    // 7. DEEP-ONLY TECHNICAL DETAILS
+    if is_deep && let Some(root) = report.artifacts.first() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  {}DETAILS (--deep){}", theme.pink_bold, theme.reset);
+        let meta = format!(
+            "Mode: {} | Time: {} ms | Artifacts: {} | Findings: {}",
+            report.mode,
+            report.duration_ms,
+            report.artifacts.len(),
+            report.findings.len()
+        );
+        for wrapped in wrap_text(&meta, effective_w.saturating_sub(4)) {
+            let _ = writeln!(out, "    {}{wrapped}{}", theme.dim, theme.reset);
+        }
+        let ent = format!(
             "Entropy: {:.2} bits/byte ({})",
             root.entropy.overall, root.entropy.classification
         );
-        for line in wrap_text(&ent_line, width.saturating_sub(2)) {
-            let _ = writeln!(out, "  {}{line}{}", theme.dim, theme.reset);
+        for wrapped in wrap_text(&ent, effective_w.saturating_sub(4)) {
+            let _ = writeln!(out, "    {}{wrapped}{}", theme.dim, theme.reset);
         }
         let _ = writeln!(
             out,
-            "  {}CRC32:   {}{}",
+            "    {}CRC32   {}{}",
             theme.dim, root.hashes.crc32, theme.reset
         );
         let _ = writeln!(
             out,
-            "  {}MD5:     {}{}",
+            "    {}MD5     {}{}",
             theme.dim, root.hashes.md5, theme.reset
         );
         let _ = writeln!(
             out,
-            "  {}SHA-1:   {}{}",
+            "    {}SHA-1   {}{}",
             theme.dim, root.hashes.sha1, theme.reset
         );
-        let hash_max = width.saturating_sub(11);
-        for line in wrap_text(&root.hashes.sha256, hash_max) {
-            let _ = writeln!(out, "  {}SHA-256: {line}{}", theme.dim, theme.reset);
-        }
-        if width >= 76 {
-            let _ = writeln!(
-                out,
-                "  {}SHA-512: {}...{}",
-                theme.dim,
-                &root.hashes.sha512[..32.min(root.hashes.sha512.len())],
-                theme.reset
-            );
+        let decoded_previews: Vec<(&ArtifactRecord, String)> = report
+            .artifacts
+            .iter()
+            .skip(1)
+            .filter(|a| {
+                a.transformation_chain
+                    .last()
+                    .is_some_and(|s| s.method != "pdf_flate_stream")
+            })
+            .filter_map(|a| a.text_preview.as_ref().map(|t| (a, t.clone())))
+            .take(3)
+            .collect();
+        if !decoded_previews.is_empty() {
+            for (art, raw_preview) in decoded_previews {
+                let short = short_child_name(&report.root_name, &art.name);
+                let safe =
+                    escape_terminal_text(&raw_preview, effective_w.saturating_sub(20).min(100));
+                let rendered = highlight_flags(&safe, theme);
+                let _ = writeln!(out, "    {short}: \"{rendered}\"");
+            }
         }
     }
 
-    let decoded_previews: Vec<(&viewpoint_core::ArtifactRecord, String)> = report
-        .artifacts
+    // 8. Footer disclaimer & hint
+    let _ = writeln!(out);
+    for wrapped in wrap_text(&verdict.disclaimer, text_w) {
+        let _ = writeln!(out, "  {}{wrapped}{}", theme.dim, theme.reset);
+    }
+    for wrapped in wrap_text("Full details: run `viewpoint` or add --out <dir>", text_w) {
+        let _ = writeln!(out, "  {}{wrapped}{}", theme.dim, theme.reset);
+    }
+
+    out
+}
+
+fn artifact_has_flag_or_finding(art: &ArtifactRecord, finding_artifacts: &HashSet<&str>) -> bool {
+    finding_artifacts.contains(art.id.0.as_str())
+        || art.indicators.iter().any(|i| i.kind == "flag_pattern")
+}
+
+fn is_office_package(report: &InvestigationReport) -> bool {
+    report.artifacts.first().is_some_and(|root| {
+        let ext = root
+            .name
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        matches!(
+            ext.as_str(),
+            "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp"
+        )
+    })
+}
+
+/// Group routine children into counted lines while always listing flagged/finding children individually.
+fn summarize_inside(report: &InvestigationReport) -> Vec<(String, bool)> {
+    let children: Vec<&ArtifactRecord> = report.artifacts.iter().skip(1).collect();
+    if children.is_empty() {
+        return Vec::new();
+    }
+
+    let finding_artifacts: HashSet<&str> = report
+        .findings
         .iter()
-        .skip(1)
-        .filter(|a| !a.transformation_chain.is_empty())
-        .filter_map(|a| a.text_preview.as_ref().map(|t| (a, t.clone())))
-        .take(5)
+        .map(|f| f.artifact_id.0.as_str())
         .collect();
-    if !decoded_previews.is_empty() {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "  {}Decoded text previews:{}", theme.pink, theme.reset);
-        for (art, raw_preview) in decoded_previews {
-            let safe = escape_terminal_text(&raw_preview, width.saturating_sub(20).min(120));
-            let rendered = highlight_flags(&safe, theme);
-            let _ = writeln!(out, "    {} {}: \"{rendered}\"", art.id, art.name);
+    let office_pkg = is_office_package(report);
+
+    let mut pdf_streams = 0usize;
+    let mut doc_parts = 0usize;
+    let mut routine_other = 0usize;
+    let mut notable: Vec<(String, bool)> = Vec::new();
+
+    for art in children {
+        let has_hit = artifact_has_flag_or_finding(art, &finding_artifacts);
+        let method = art
+            .transformation_chain
+            .last()
+            .map(|s| s.method.as_str())
+            .unwrap_or("");
+        if has_hit {
+            let short = short_child_name(&report.root_name, &art.name);
+            let label = format!(
+                "{short} ({}, {})",
+                art.identification.primary.label,
+                format_human_size(art.size)
+            );
+            notable.push((label, true));
+        } else if method == "pdf_flate_stream" {
+            pdf_streams += 1;
+        } else if office_pkg && method == "zip_entry" {
+            doc_parts += 1;
+        } else {
+            let short = short_child_name(&report.root_name, &art.name);
+            if notable.len() < 4 && routine_other == 0 {
+                notable.push((
+                    format!(
+                        "{short} ({}, {})",
+                        art.identification.primary.label,
+                        format_human_size(art.size)
+                    ),
+                    false,
+                ));
+            } else {
+                routine_other += 1;
+            }
         }
     }
 
+    let mut out = Vec::new();
+    if pdf_streams > 0 {
+        let noun = if pdf_streams == 1 {
+            "compressed PDF stream"
+        } else {
+            "compressed PDF streams"
+        };
+        out.push((format!("{pdf_streams} {noun}"), false));
+    }
+    if doc_parts > 0 {
+        let noun = if doc_parts == 1 {
+            "document part"
+        } else {
+            "document parts"
+        };
+        out.push((format!("{doc_parts} {noun}"), false));
+    }
+    out.extend(notable);
+    if routine_other > 0 {
+        let noun = if routine_other == 1 {
+            "other extracted item"
+        } else {
+            "other extracted items"
+        };
+        out.push((format!("{routine_other} {noun}"), false));
+    }
     out
 }
 
@@ -749,23 +884,29 @@ fn write_box(
     lines: &[(String, &str)],
     box_width: usize,
     border_col: &str,
+    title_col: &str,
     reset: &str,
 ) {
     let inner = box_width.saturating_sub(2);
-    let title_chars = title.chars().count();
-    let dashes = inner.saturating_sub(title_chars + 1);
-    let _ = writeln!(out, "{border_col}┌─{title}{}┐{reset}", "─".repeat(dashes));
+    let title_part = format!("─ {title} ");
+    let title_w = display_width(&title_part);
+    let dashes = inner.saturating_sub(title_w);
+    let _ = writeln!(
+        out,
+        "{border_col}╭─ {reset}{title_col}{title}{reset}{border_col} {}╮{reset}",
+        "─".repeat(dashes)
+    );
     let content_w = box_width.saturating_sub(4);
     for (text, text_col) in lines {
-        let len = text.chars().count();
-        let pad = content_w.saturating_sub(len);
+        let vis_w = display_width(text);
+        let pad = content_w.saturating_sub(vis_w);
         let _ = writeln!(
             out,
             "{border_col}│{reset} {text_col}{text}{reset}{} {border_col}│{reset}",
             " ".repeat(pad)
         );
     }
-    let _ = writeln!(out, "{border_col}└{}┘{reset}", "─".repeat(inner));
+    let _ = writeln!(out, "{border_col}╰{}╯{reset}", "─".repeat(inner));
 }
 
 fn wrap_text(s: &str, max_width: usize) -> Vec<String> {
@@ -1002,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn report_fits_widths_60_80_120_200_and_leads_with_verdict() {
+    fn report_fits_widths_40_60_80_120_200_with_aligned_boxes_and_no_default_noise() {
         let engine = default_engine();
         let report = engine.investigate_bytes(
             "notes.txt",
@@ -1012,25 +1153,98 @@ mod tests {
             None,
             None,
         );
-        for &w in &[60usize, 80, 120, 200] {
+        for &w in &[40usize, 60, 80, 120, 200] {
             let rendered = format_report(&report, w, ColorSupport::None);
+            assert!(rendered.starts_with("[X] VIEWPOINT"));
             assert!(rendered.contains("NO THREATS FOUND"));
             assert!(rendered.contains("not an antivirus"));
             assert!(rendered.contains("CTFlearn{demo_flag_123}"));
-            assert!(rendered.contains("Flags Found (1)"));
+            assert!(rendered.contains("FLAGS FOUND (1)"));
             assert!(!rendered.contains('\x1b'));
+            assert!(rendered.contains('╭') && rendered.contains('╯'));
+            // Removed from default CLI output:
+            assert!(!rendered.contains("CRC32"));
+            assert!(!rendered.contains("MD5"));
+            assert!(!rendered.contains("SHA-1"));
+            assert!(!rendered.contains("SHA-512"));
+            assert!(!rendered.contains("Entropy"));
+            assert!(!rendered.contains("Mode:"));
 
-            let verdict_pos = rendered.find("VERDICT:").expect("verdict");
-            let hashes_pos = rendered.find("Technical details").expect("technical");
-            assert!(verdict_pos < hashes_pos);
+            let verdict_pos = rendered.find("VERDICT").expect("verdict");
+            let flags_pos = rendered.find("FLAGS FOUND").expect("flags");
+            assert!(verdict_pos < flags_pos, "flags box must be under verdict");
 
             for line in rendered.lines() {
                 assert!(
-                    line.chars().count() <= w,
+                    display_width(line) <= w,
                     "line exceeded width {w}: ({}) {line:?}",
-                    line.chars().count()
+                    display_width(line)
                 );
             }
+            assert!(
+                rendered.lines().count() <= 25,
+                "ordinary file report too long ({} lines):\n{rendered}",
+                rendered.lines().count()
+            );
+
+            // Check that every box line has identical display width.
+            let box_widths: Vec<usize> = rendered
+                .lines()
+                .filter(|l| l.starts_with('╭') || l.starts_with('│') || l.starts_with('╰'))
+                .map(display_width)
+                .collect();
+            assert!(!box_widths.is_empty());
+            let first = box_widths[0];
+            assert!(
+                box_widths.iter().all(|&bw| bw == first),
+                "misaligned box widths at width {w}: {box_widths:?}\n{rendered}"
+            );
         }
+    }
+
+    #[test]
+    fn cli_report_verdicts_pdf_clean_vs_js_and_disguised_exec() {
+        let engine = default_engine();
+        let clean_pdf = b"%PDF-1.4\n1 0 obj\n<< /OpenAction [3 0 R /Fit] >>\nendobj\n2 0 obj\n<< /Type /Page >>\nendobj\n%%EOF";
+        let r_clean = engine.investigate_bytes(
+            "certificate.pdf",
+            None,
+            clean_pdf.to_vec(),
+            InvestigationMode::Default,
+            None,
+            None,
+        );
+        let out_clean = format_report(&r_clean, 80, ColorSupport::None);
+        assert!(out_clean.contains("NO THREATS FOUND"), "{out_clean}");
+        assert!(
+            !out_clean.to_ascii_lowercase().contains("automatic action"),
+            "{out_clean}"
+        );
+
+        let js_pdf = b"%PDF-1.7\n1 0 obj\n<< /OpenAction 2 0 R >>\nendobj\n2 0 obj\n<< /S /JavaScript /JS (app.alert(1)) >>\nendobj\n%%EOF";
+        let r_js = engine.investigate_bytes(
+            "evil.pdf",
+            None,
+            js_pdf.to_vec(),
+            InvestigationMode::Default,
+            None,
+            None,
+        );
+        let out_js = format_report(&r_js, 80, ColorSupport::None);
+        assert!(out_js.contains("DANGEROUS"), "{out_js}");
+        assert!(out_js.contains("HIGH"), "{out_js}");
+
+        let elf = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let r_exec = engine.investigate_bytes(
+            "vacation.jpg",
+            None,
+            elf.to_vec(),
+            InvestigationMode::Default,
+            None,
+            None,
+        );
+        let out_exec = format_report(&r_exec, 80, ColorSupport::None);
+        assert!(out_exec.contains("DANGEROUS"), "{out_exec}");
+        assert!(out_exec.contains("HIGH"), "{out_exec}");
     }
 }

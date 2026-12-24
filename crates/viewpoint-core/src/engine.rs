@@ -12,8 +12,8 @@ use crate::hash::compute_hashes;
 use crate::identify::identify;
 use crate::model::{
     AnalysisRun, AnalyzerOutput, ArtifactId, ArtifactRecord, Confidence, EvidenceStatus, Finding,
-    Identification, InvestigationMode, InvestigationReport, Limits, ProgressEvent, Severity,
-    SummaryAnswer, TransformationStep, UnresolvedItem,
+    FormatCategory, Identification, InvestigationMode, InvestigationReport, Limits, ProgressEvent,
+    Severity, SummaryAnswer, TransformationStep, UnresolvedItem,
 };
 use crate::strings::extract_strings_with_limit;
 
@@ -286,12 +286,17 @@ impl Engine {
 
             // Built-in core observations
             if let Some(mismatch) = &identification.extension_mismatch {
+                let sev = if identification.primary.category == FormatCategory::Executable {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                };
                 findings.push(Finding {
                     id: format!("F{:04}", next_finding_num),
                     artifact_id: item.id.clone(),
                     title: "File extension mismatch".to_string(),
                     category: "identity".to_string(),
-                    severity: Severity::Medium,
+                    severity: sev,
                     confidence: Confidence::High,
                     status: EvidenceStatus::Confirmed,
                     description: mismatch.clone(),

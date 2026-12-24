@@ -1,5 +1,6 @@
 //! Interactive terminal environment for VIEWPOINT built on `ratatui` + `crossterm`.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal};
@@ -15,16 +16,16 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Tabs, Wrap};
 use ratatui::{Frame, Terminal};
 use viewpoint_analyzers::default_engine;
 use viewpoint_core::brand::{
-    BLUSH_PINK_256, BLUSH_PINK_RGB, ColorSupport, banner_lines, severity_symbol,
+    BLUSH_PINK_256, BLUSH_PINK_RGB, BannerLineRole, CRIMSON_256, CRIMSON_RGB, ColorSupport,
+    DANGER_RED_256, DANGER_RED_RGB, WORDMARK_GRADIENT_256, WORDMARK_GRADIENT_RGB, display_width,
+    format_human_size, severity_symbol, short_child_name, shorten_middle, styled_banner_lines,
 };
-use viewpoint_core::verdict::{
-    VerdictLevel, collect_flags, compute_verdict, explain_finding, suggested_next_steps,
-};
-use viewpoint_core::{InvestigationMode, InvestigationReport, Severity};
+use viewpoint_core::verdict::{VerdictLevel, collect_flags, compute_verdict, explain_finding};
+use viewpoint_core::{ArtifactRecord, InvestigationMode, InvestigationReport, Severity};
 use viewpoint_report::{sanitize_filename, write_bundle};
 use viewpoint_store::{HistoryEntry, WorkspaceStore};
 
@@ -651,9 +652,56 @@ impl App {
         }
     }
 
+    fn crimson(&self) -> Color {
+        match self.color_support {
+            ColorSupport::TrueColor => Color::Rgb(CRIMSON_RGB.0, CRIMSON_RGB.1, CRIMSON_RGB.2),
+            ColorSupport::Ansi256 => Color::Indexed(CRIMSON_256),
+            ColorSupport::Ansi16 => Color::Red,
+            ColorSupport::None => Color::Reset,
+        }
+    }
+
+    fn danger_red(&self) -> Color {
+        match self.color_support {
+            ColorSupport::TrueColor => {
+                Color::Rgb(DANGER_RED_RGB.0, DANGER_RED_RGB.1, DANGER_RED_RGB.2)
+            }
+            ColorSupport::Ansi256 => Color::Indexed(DANGER_RED_256),
+            ColorSupport::Ansi16 => Color::LightRed,
+            ColorSupport::None => Color::Reset,
+        }
+    }
+
+    fn wordmark_color(&self, row: usize) -> Color {
+        let idx = row.min(WORDMARK_GRADIENT_RGB.len() - 1);
+        match self.color_support {
+            ColorSupport::TrueColor => {
+                let (r, g, b) = WORDMARK_GRADIENT_RGB[idx];
+                Color::Rgb(r, g, b)
+            }
+            ColorSupport::Ansi256 => Color::Indexed(WORDMARK_GRADIENT_256[idx]),
+            ColorSupport::Ansi16 => {
+                if idx < 3 {
+                    Color::LightMagenta
+                } else {
+                    Color::White
+                }
+            }
+            ColorSupport::None => Color::Reset,
+        }
+    }
+
+    fn rounded_block<'a>(&self, title: impl Into<Line<'a>>) -> Block<'a> {
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(self.border_style())
+    }
+
     fn border_style(&self) -> Style {
         if self.color_support.enabled() {
-            Style::default().fg(self.pink())
+            Style::default().fg(self.crimson())
         } else {
             Style::default()
         }
@@ -687,7 +735,9 @@ impl App {
 
     fn red_style(&self) -> Style {
         if self.color_support.enabled() {
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(self.danger_red())
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().add_modifier(Modifier::BOLD)
         }
@@ -727,74 +777,73 @@ impl App {
     /// Render the current screen into a `ratatui::Frame`.
     pub fn render(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(1),
-                Constraint::Length(3),
-            ])
-            .split(area);
-
-        let screen_label = match self.screen {
-            Screen::Home => "HOME",
-            Screen::Browser => "BROWSER",
-            Screen::Investigation => "INVESTIGATION",
-            Screen::Workspaces => "WORKSPACES",
-            Screen::History => "HISTORY",
-        };
-        let header = Paragraph::new(Line::from(vec![
-            Span::styled(" (o) VIEWPOINT ", self.accent_style()),
-            Span::styled("// GOD'S EYE  ", self.dim_style()),
-            Span::styled("mode: ", self.text_style()),
-            Span::styled(self.mode.to_string(), self.accent_style()),
-            Span::styled(format!("  [{screen_label}]"), self.text_style()),
-        ]))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(self.border_style()),
-        );
-        frame.render_widget(header, chunks[0]);
-
-        match self.screen {
-            Screen::Home => self.render_home(frame, chunks[1]),
-            Screen::Browser => self.render_browser(frame, chunks[1]),
-            Screen::Investigation => self.render_investigation(frame, chunks[1]),
-            Screen::Workspaces => self.render_workspaces(frame, chunks[1]),
-            Screen::History => self.render_history(frame, chunks[1]),
-        }
-
         let footer_text = if self.search_active {
             format!(
-                "Search all artifacts: {}_  (Enter apply, Esc clear)",
+                " Search all artifacts: {}_  (Enter apply, Esc clear)",
                 self.search_query
             )
         } else if !self.search_query.is_empty() && self.screen == Screen::Investigation {
             format!(
-                "Filter: '{}' (Esc clear) | [/] [e] [?] [h] [q]",
+                " Filter: '{}' (Esc clear)   ? help   / search   e export   d deep   h home   q quit",
                 self.search_query
             )
         } else {
-            let hints = if self.screen == Screen::Investigation {
-                "[?] [e] [/] [d] [h] [q]"
-            } else {
-                "[?] [b] [w] [y] [d] [q]"
-            };
-            format!(
-                "{} | {hints}",
-                clip_plain(
-                    &self.status_msg,
-                    area.width.saturating_sub(hints.len() as u16 + 6) as usize
-                )
-            )
+            " ? help   / search   e export   d deep   h home   q quit".to_string()
         };
-        let footer = Paragraph::new(Span::styled(footer_text, self.text_style())).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(self.border_style()),
-        );
-        frame.render_widget(footer, chunks[2]);
+
+        if self.screen == Screen::Home {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(1)])
+                .split(area);
+            self.render_home(frame, chunks[0]);
+            let footer = Paragraph::new(Span::styled(
+                clip_plain(&footer_text, area.width as usize),
+                self.dim_style(),
+            ));
+            frame.render_widget(footer, chunks[1]);
+        } else {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                ])
+                .split(area);
+
+            let screen_label = match self.screen {
+                Screen::Home => "HOME",
+                Screen::Browser => "BROWSER",
+                Screen::Investigation => "INVESTIGATION",
+                Screen::Workspaces => "WORKSPACES",
+                Screen::History => "HISTORY",
+            };
+            let header = Paragraph::new(Line::from(vec![
+                Span::styled(" [X] ", self.border_style()),
+                Span::styled("VIEWPOINT ", self.accent_style()),
+                Span::styled("// GOD'S EYE  ", self.dim_style()),
+                Span::styled("mode: ", self.text_style()),
+                Span::styled(self.mode.to_string(), self.accent_style()),
+                Span::styled(format!("  [{screen_label}]"), self.text_style()),
+            ]))
+            .block(self.rounded_block(""));
+            frame.render_widget(header, chunks[0]);
+
+            match self.screen {
+                Screen::Home => self.render_home(frame, chunks[1]),
+                Screen::Browser => self.render_browser(frame, chunks[1]),
+                Screen::Investigation => self.render_investigation(frame, chunks[1]),
+                Screen::Workspaces => self.render_workspaces(frame, chunks[1]),
+                Screen::History => self.render_history(frame, chunks[1]),
+            }
+
+            let footer = Paragraph::new(Span::styled(
+                clip_plain(&footer_text, area.width as usize),
+                self.dim_style(),
+            ));
+            frame.render_widget(footer, chunks[2]);
+        }
 
         if self.show_help {
             self.render_help_overlay(frame, area);
@@ -804,76 +853,89 @@ impl App {
     }
 
     fn render_home(&self, frame: &mut Frame<'_>, area: Rect) {
-        let cores = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1);
-        let inner_w = area.width.saturating_sub(4) as usize;
+        let inner_w = area.width.saturating_sub(2) as usize;
+        let inner_h = area.height.saturating_sub(2) as usize;
+        let styled = styled_banner_lines(inner_w);
+        let max_banner_w = styled
+            .iter()
+            .map(|(l, _)| display_width(l))
+            .max()
+            .unwrap_or(0);
+        let left_pad = " ".repeat(inner_w.saturating_sub(max_banner_w) / 2);
+
         let mut lines = Vec::new();
-        lines.push(Line::from(""));
-        for b in banner_lines(inner_w) {
-            lines.push(Line::from(Span::styled(
-                format!(" {b}"),
-                self.accent_style(),
-            )));
+        if inner_h >= styled.len() + 6 {
+            lines.push(Line::from(""));
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            " Quick Actions:",
-            self.accent_style(),
-        )));
-        lines.push(Line::from(Span::styled(
-            "   [b] / [Enter]  Browse & investigate a file",
-            self.text_style(),
-        )));
-        lines.push(Line::from(Span::styled(
-            "   [w]            Workspaces (SQLite store)",
-            self.text_style(),
-        )));
-        lines.push(Line::from(Span::styled(
-            "   [y]            History of past investigations",
-            self.text_style(),
-        )));
-        lines.push(Line::from(Span::styled(
-            "   [d]            Toggle mode (default / deep)",
-            self.text_style(),
-        )));
-        if self.report.is_some() {
-            lines.push(Line::from(Span::styled(
-                "   [r]            Resume last investigation",
-                self.text_style(),
-            )));
-        }
-        lines.push(Line::from(Span::styled(
-            "   [?]            Help & symbol legend",
-            self.text_style(),
-        )));
-        lines.push(Line::from(Span::styled(
-            "   [q]            Quit",
-            self.text_style(),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!(
-                " System: offline pure-Rust | {cores} CPU threads | mode={}",
-                self.mode
-            ),
-            self.dim_style(),
-        )));
-        if !self.recent.is_empty() && area.height >= 22 {
-            lines.push(Line::from(Span::styled(" Recent:", self.accent_style())));
-            for r in self.recent.iter().take(3) {
-                lines.push(Line::from(Span::styled(
-                    format!("   - {}", clip_plain(r, inner_w.saturating_sub(6))),
-                    self.text_style(),
-                )));
+        for (b, role) in styled {
+            let style = match role {
+                BannerLineRole::XMark => {
+                    if self.color_support.enabled() {
+                        Style::default().fg(self.crimson())
+                    } else {
+                        Style::default()
+                    }
+                }
+                BannerLineRole::Wordmark(row) => {
+                    if self.color_support.enabled() {
+                        Style::default().fg(self.wordmark_color(row))
+                    } else {
+                        Style::default()
+                    }
+                }
+                BannerLineRole::Tagline | BannerLineRole::Plain => self.accent_style(),
+                BannerLineRole::Blank => Style::default(),
+            };
+            if role == BannerLineRole::Blank {
+                lines.push(Line::from(""));
+            } else {
+                lines.push(Line::from(Span::styled(format!("{left_pad}{b}"), style)));
             }
         }
-        let body = Paragraph::new(lines).block(
-            Block::default()
-                .title(Span::styled(" Home ", self.accent_style()))
-                .borders(Borders::ALL)
-                .border_style(self.border_style()),
-        );
+        lines.push(Line::from(""));
+
+        let menu = if self.report.is_some() {
+            "[Enter] Browse   [r] Resume   [w] Workspaces   [y] History   [d] Deep"
+        } else {
+            "[Enter] Browse   [w] Workspaces   [y] History   [d] Deep   [?] Help"
+        };
+        let menu_pad = " ".repeat(inner_w.saturating_sub(display_width(menu)) / 2);
+        lines.push(Line::from(Span::styled(
+            format!("{menu_pad}{menu}"),
+            self.text_style(),
+        )));
+
+        if inner_h >= lines.len() + 3 {
+            lines.push(Line::from(""));
+            let recent_items: Vec<String> = if !self.recent.is_empty() {
+                self.recent.iter().take(2).cloned().collect()
+            } else {
+                self.history_entries
+                    .iter()
+                    .take(2)
+                    .map(|e| format!("{} ({})", e.root_name, e.format_label))
+                    .collect()
+            };
+            if !recent_items.is_empty() {
+                let title = "Recent:";
+                let tpad = " ".repeat(inner_w.saturating_sub(display_width(title)) / 2);
+                lines.push(Line::from(Span::styled(
+                    format!("{tpad}{title}"),
+                    self.accent_style(),
+                )));
+                for r in recent_items {
+                    let item = clip_plain(&r, inner_w.saturating_sub(6));
+                    let ipad = " ".repeat(inner_w.saturating_sub(display_width(&item)) / 2);
+                    lines.push(Line::from(Span::styled(
+                        format!("{ipad}{item}"),
+                        self.dim_style(),
+                    )));
+                }
+            }
+        }
+
+        let body = Paragraph::new(lines)
+            .block(self.rounded_block(Span::styled(" VIEWPOINT v1.1 ", self.accent_style())));
         frame.render_widget(body, area);
     }
 
@@ -920,12 +982,7 @@ impl App {
             )),
         ];
         let body = Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .title(Span::styled(" Workspaces ", self.accent_style()))
-                    .borders(Borders::ALL)
-                    .border_style(self.border_style()),
-            )
+            .block(self.rounded_block(Span::styled(" Workspaces ", self.accent_style())))
             .wrap(Wrap { trim: false });
         frame.render_widget(body, area);
     }
@@ -943,12 +1000,7 @@ impl App {
                     self.dim_style(),
                 )),
             ])
-            .block(
-                Block::default()
-                    .title(Span::styled(" History ", self.accent_style()))
-                    .borders(Borders::ALL)
-                    .border_style(self.border_style()),
-            );
+            .block(self.rounded_block(Span::styled(" History ", self.accent_style())));
             frame.render_widget(empty, area);
             return;
         }
@@ -979,18 +1031,13 @@ impl App {
                 ListItem::new(row).style(style)
             })
             .collect();
-        let list = List::new(items).block(
-            Block::default()
-                .title(Span::styled(
-                    format!(
-                        " History ({} entries — Enter to reopen) ",
-                        self.history_entries.len()
-                    ),
-                    self.accent_style(),
-                ))
-                .borders(Borders::ALL)
-                .border_style(self.border_style()),
-        );
+        let list = List::new(items).block(self.rounded_block(Span::styled(
+            format!(
+                " History ({} entries — Enter to reopen) ",
+                self.history_entries.len()
+            ),
+            self.accent_style(),
+        )));
         frame.render_widget(list, area);
     }
 
@@ -1029,12 +1076,8 @@ impl App {
             self.cwd.display(),
             if self.show_hidden { "on" } else { "off" }
         );
-        let list = List::new(items).block(
-            Block::default()
-                .title(Span::styled(title, self.accent_style()))
-                .borders(Borders::ALL)
-                .border_style(self.border_style()),
-        );
+        let list =
+            List::new(items).block(self.rounded_block(Span::styled(title, self.accent_style())));
         frame.render_widget(list, area);
     }
 
@@ -1047,22 +1090,13 @@ impl App {
         let titles: Vec<Line<'_>> = Tab::ALL.iter().map(|t| Line::from(t.title())).collect();
         let tabs = Tabs::new(titles)
             .select(self.tab.index())
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(self.border_style())
-                    .title(Span::styled(" Tabs (1-8 / Tab) ", self.accent_style())),
-            )
+            .block(self.rounded_block(Span::styled(" Tabs (1-8 / Tab) ", self.accent_style())))
             .style(self.text_style())
             .highlight_style(self.highlight_style());
         frame.render_widget(tabs, chunks[0]);
 
         let Some(report) = &self.report else {
-            let empty = Paragraph::new("  No investigation loaded.").block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(self.border_style()),
-            );
+            let empty = Paragraph::new("  No investigation loaded.").block(self.rounded_block(""));
             frame.render_widget(empty, chunks[1]);
             return;
         };
@@ -1075,15 +1109,10 @@ impl App {
             let lines = self.build_global_search_lines(report, width);
             let skip = self.scroll.min(lines.len().saturating_sub(1));
             let visible: Vec<Line<'_>> = lines.into_iter().skip(skip).take(content_h).collect();
-            let body = Paragraph::new(visible).block(
-                Block::default()
-                    .title(Span::styled(
-                        format!(" Search across all artifacts: '{}' ", self.search_query),
-                        self.accent_style(),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(self.border_style()),
-            );
+            let body = Paragraph::new(visible).block(self.rounded_block(Span::styled(
+                format!(" Search across all artifacts: '{}' ", self.search_query),
+                self.accent_style(),
+            )));
             frame.render_widget(body, chunks[1]);
             return;
         }
@@ -1096,18 +1125,13 @@ impl App {
                 .split(chunks[1]);
             let list_h = fchunks[0].height.saturating_sub(2).max(1) as usize;
             let lines = self.build_tab_lines(report, width, list_h);
-            let list_widget = Paragraph::new(lines).block(
-                Block::default()
-                    .title(Span::styled(
-                        format!(
-                            " FINDINGS ({}) — Enter jumps to Hex ",
-                            report.findings.len()
-                        ),
-                        self.accent_style(),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(self.border_style()),
-            );
+            let list_widget = Paragraph::new(lines).block(self.rounded_block(Span::styled(
+                format!(
+                    " FINDINGS ({}) — Enter jumps to Hex ",
+                    report.findings.len()
+                ),
+                self.accent_style(),
+            )));
             frame.render_widget(list_widget, fchunks[0]);
 
             let detail_lines = if let Some(f) = report.findings.get(self.finding_sel) {
@@ -1130,7 +1154,11 @@ impl App {
                         self.text_style(),
                     )),
                     Line::from(Span::styled(
-                        format!(" Next: {}", clip_plain(&next, width.saturating_sub(10))),
+                        if f.severity >= Severity::Medium && !next.is_empty() {
+                            format!(" Next: {}", clip_plain(&next, width.saturating_sub(10)))
+                        } else {
+                            String::new()
+                        },
                         self.accent_style(),
                     )),
                 ]
@@ -1141,12 +1169,7 @@ impl App {
                 ))]
             };
             let detail = Paragraph::new(detail_lines)
-                .block(
-                    Block::default()
-                        .title(Span::styled(" Explanation ", self.accent_style()))
-                        .borders(Borders::ALL)
-                        .border_style(self.border_style()),
-                )
+                .block(self.rounded_block(Span::styled(" Explanation ", self.accent_style())))
                 .wrap(Wrap { trim: false });
             frame.render_widget(detail, fchunks[1]);
             return;
@@ -1160,15 +1183,10 @@ impl App {
             self.scroll.min(lines.len().saturating_sub(1))
         };
         let visible: Vec<Line<'_>> = lines.into_iter().skip(skip).take(content_h).collect();
-        let body = Paragraph::new(visible).block(
-            Block::default()
-                .title(Span::styled(
-                    format!(" {} ", self.tab.title()),
-                    self.accent_style(),
-                ))
-                .borders(Borders::ALL)
-                .border_style(self.border_style()),
-        );
+        let body = Paragraph::new(visible).block(self.rounded_block(Span::styled(
+            format!(" {} ", self.tab.title()),
+            self.accent_style(),
+        )));
         frame.render_widget(body, chunks[1]);
     }
 
@@ -1288,127 +1306,146 @@ impl App {
             Tab::Overview => {
                 let verdict = compute_verdict(report);
                 let flags = collect_flags(report);
-                let next_steps = suggested_next_steps(report, &verdict, &flags);
                 let v_style = match verdict.level {
                     VerdictLevel::Dangerous => self.red_style(),
                     VerdictLevel::Suspicious => self.yellow_style(),
                     VerdictLevel::NoThreatsFound => self.green_style(),
                 };
+                let b_style = self.border_style();
 
-                // 1. Verdict first
+                // 1. Verdict first (rounded border inline box)
+                let box_w = text_w.clamp(24, 68);
+                let inner_w = box_w.saturating_sub(4);
+                let v_title = "─ VERDICT ";
+                let v_dashes = box_w.saturating_sub(2 + display_width(v_title));
+                out.push(Line::from(vec![
+                    Span::styled(" ╭─ ", b_style),
+                    Span::styled("VERDICT", accent),
+                    Span::styled(format!(" {}╮", "─".repeat(v_dashes)), b_style),
+                ]));
+                let v_text = format!("{} {}", verdict.level.symbol(), verdict.level.label());
+                let v_pad = " ".repeat(inner_w.saturating_sub(display_width(&v_text)));
+                out.push(Line::from(vec![
+                    Span::styled(" │ ", b_style),
+                    Span::styled(v_text, v_style),
+                    Span::styled(format!("{v_pad} │"), b_style),
+                ]));
                 out.push(Line::from(Span::styled(
-                    format!(
-                        " {} VERDICT: {}",
-                        verdict.level.symbol(),
-                        verdict.level.label()
-                    ),
-                    v_style,
+                    format!(" ╰{}╯", "─".repeat(box_w.saturating_sub(2))),
+                    b_style,
                 )));
-                for r in &verdict.reasons {
-                    out.push(Line::from(Span::styled(
-                        format!("   - {}", clip_plain(r, text_w)),
-                        self.text_style(),
-                    )));
-                }
-                out.push(Line::from(Span::styled(
-                    format!("   {}", clip_plain(&verdict.disclaimer, text_w)),
-                    self.dim_style(),
-                )));
-                out.push(Line::from(""));
 
-                // 2. What is this?
-                out.push(Line::from(Span::styled(" What is this?", accent)));
-                if let Some(root) = report.artifacts.first() {
-                    out.push(Line::from(Span::styled(
-                        format!(
-                            "   {}",
-                            clip_plain(
-                                &format!(
-                                    "{} — {} ({}, {} B)",
-                                    report.root_name,
-                                    root.identification.primary.label,
-                                    root.identification.primary.mime,
-                                    root.size
-                                ),
-                                text_w
-                            )
-                        ),
-                        self.text_style(),
-                    )));
-                }
-                out.push(Line::from(""));
-
-                // 3. Flags found (highlighted box)
+                // 2. Flags box (rounded, directly under verdict when present)
                 if !flags.is_empty() {
-                    out.push(Line::from(Span::styled(
-                        format!(" +-- Flags Found ({}) --+", flags.len()),
-                        accent,
-                    )));
-                    for fl in &flags {
+                    let f_title = format!("FLAGS FOUND ({})", flags.len());
+                    let f_hdr = format!("─ {f_title} ");
+                    let f_dashes = box_w.saturating_sub(2 + display_width(&f_hdr));
+                    out.push(Line::from(vec![
+                        Span::styled(" ╭─ ", b_style),
+                        Span::styled(f_title, accent),
+                        Span::styled(format!(" {}╮", "─".repeat(f_dashes)), b_style),
+                    ]));
+                    for fl in flags.iter().take(3) {
+                        let txt = format!("[ok] {}", clip_plain(fl, inner_w.saturating_sub(5)));
+                        let pad = " ".repeat(inner_w.saturating_sub(display_width(&txt)));
                         out.push(Line::from(vec![
-                            Span::styled(" | ", accent),
-                            Span::styled(
-                                format!("[ok] {}", clip_plain(fl, text_w.saturating_sub(8))),
-                                self.green_style(),
-                            ),
+                            Span::styled(" │ ", b_style),
+                            Span::styled(txt, self.green_style()),
+                            Span::styled(format!("{pad} │"), b_style),
                         ]));
                     }
-                    out.push(Line::from(Span::styled(" +--------------------+", accent)));
-                    out.push(Line::from(""));
-                }
-
-                // 4. What is inside?
-                out.push(Line::from(Span::styled(" What is inside?", accent)));
-                for s in &report.summary.what_is_inside {
                     out.push(Line::from(Span::styled(
-                        format!("   {}", clip_plain(s, text_w)),
-                        self.text_style(),
+                        format!(" ╰{}╯", "─".repeat(box_w.saturating_sub(2))),
+                        b_style,
                     )));
                 }
-                out.push(Line::from(""));
 
-                // 5. Next steps
-                out.push(Line::from(Span::styled(" Next steps", accent)));
-                for step in &next_steps {
-                    out.push(Line::from(Span::styled(
-                        format!("   - {}", clip_plain(step, text_w)),
-                        self.text_style(),
-                    )));
-                }
-                out.push(Line::from(""));
-
-                // 6. Technical details (hashes lower down)
+                // 3. File & Type (hashes moved to METADATA tab)
                 if let Some(root) = report.artifacts.first() {
-                    out.push(Line::from(Span::styled(
-                        " Technical details (hashes)",
-                        accent,
-                    )));
-                    out.push(Line::from(Span::styled(
-                        format!(
-                            "   Entropy: {:.2} bits/byte ({})",
-                            root.entropy.overall, root.entropy.classification
+                    let fname = shorten_middle(&report.root_name, text_w.saturating_sub(8));
+                    let ftype = format!(
+                        "{}, {}",
+                        root.identification.primary.label,
+                        format_human_size(root.size)
+                    );
+                    out.push(Line::from(vec![
+                        Span::styled("  File  ", self.dim_style()),
+                        Span::styled(fname, self.text_style()),
+                    ]));
+                    out.push(Line::from(vec![
+                        Span::styled("  Type  ", self.dim_style()),
+                        Span::styled(
+                            clip_plain(&ftype, text_w.saturating_sub(8)),
+                            self.text_style(),
                         ),
-                        self.dim_style(),
-                    )));
-                    out.push(Line::from(Span::styled(
-                        format!("   CRC32:   {}", root.hashes.crc32),
-                        self.dim_style(),
-                    )));
-                    out.push(Line::from(Span::styled(
-                        format!("   MD5:     {}", root.hashes.md5),
-                        self.dim_style(),
-                    )));
-                    out.push(Line::from(Span::styled(
-                        format!("   SHA-1:   {}", root.hashes.sha1),
-                        self.dim_style(),
-                    )));
-                    out.push(Line::from(Span::styled(
-                        format!(
-                            "   SHA-256: {}",
-                            clip_plain(&root.hashes.sha256, text_w.saturating_sub(10))
-                        ),
-                        self.dim_style(),
-                    )));
+                    ]));
+                }
+
+                // 4. Inside (concise summary)
+                let children: Vec<&ArtifactRecord> = report.artifacts.iter().skip(1).collect();
+                if !children.is_empty() {
+                    let finding_arts: HashSet<&str> = report
+                        .findings
+                        .iter()
+                        .map(|f| f.artifact_id.0.as_str())
+                        .collect();
+                    let pdf_streams = children
+                        .iter()
+                        .filter(|a| {
+                            !finding_arts.contains(a.id.0.as_str())
+                                && !a.indicators.iter().any(|i| i.kind == "flag_pattern")
+                                && a.transformation_chain
+                                    .last()
+                                    .is_some_and(|s| s.method == "pdf_flate_stream")
+                        })
+                        .count();
+                    out.push(Line::from(""));
+                    out.push(Line::from(Span::styled("  INSIDE", accent)));
+                    if pdf_streams > 0 {
+                        out.push(Line::from(Span::styled(
+                            format!(
+                                "    {pdf_streams} compressed PDF {}",
+                                if pdf_streams == 1 {
+                                    "stream"
+                                } else {
+                                    "streams"
+                                }
+                            ),
+                            self.text_style(),
+                        )));
+                    } else {
+                        for a in children.iter().take(2) {
+                            let short = short_child_name(&report.root_name, &a.name);
+                            out.push(Line::from(Span::styled(
+                                format!(
+                                    "    {} ({})",
+                                    clip_plain(short, text_w.saturating_sub(18)),
+                                    format_human_size(a.size)
+                                ),
+                                self.text_style(),
+                            )));
+                        }
+                    }
+                }
+
+                // 5. Top findings (fits cleanly in 80x24)
+                if !report.findings.is_empty() {
+                    out.push(Line::from(""));
+                    out.push(Line::from(Span::styled("  FINDINGS", accent)));
+                    for f in report.findings.iter().take(3) {
+                        let (plain, _) = explain_finding(f);
+                        let sev_style = match f.severity {
+                            Severity::Critical | Severity::High => self.red_style(),
+                            Severity::Medium => self.yellow_style(),
+                            Severity::Low | Severity::Info => self.dim_style(),
+                        };
+                        let sev_tag = format!("    {} ", severity_symbol(f.severity));
+                        let line_txt = clip_plain(&plain, text_w.saturating_sub(10));
+                        out.push(Line::from(vec![
+                            Span::styled(sev_tag, sev_style),
+                            Span::styled(line_txt, self.text_style()),
+                        ]));
+                    }
                 }
             }
             Tab::Structure => {
@@ -1435,6 +1472,33 @@ impl App {
                 }
             }
             Tab::Metadata => {
+                if let Some(root) = report.artifacts.first() {
+                    out.push(Line::from(Span::styled(" Hashes & Entropy", accent)));
+                    out.push(Line::from(Span::styled(
+                        format!(
+                            "  Entropy: {:.2} bits/byte ({})",
+                            root.entropy.overall, root.entropy.classification
+                        ),
+                        self.dim_style(),
+                    )));
+                    out.push(Line::from(Span::styled(
+                        format!("  CRC32:   {}", root.hashes.crc32),
+                        self.dim_style(),
+                    )));
+                    out.push(Line::from(Span::styled(
+                        format!("  MD5:     {}", root.hashes.md5),
+                        self.dim_style(),
+                    )));
+                    out.push(Line::from(Span::styled(
+                        format!("  SHA-1:   {}", root.hashes.sha1),
+                        self.dim_style(),
+                    )));
+                    out.push(Line::from(Span::styled(
+                        format!("  SHA-256: {}", root.hashes.sha256),
+                        self.dim_style(),
+                    )));
+                    out.push(Line::from(""));
+                }
                 for a in &report.artifacts {
                     if a.metadata.is_empty() {
                         continue;
@@ -1651,10 +1715,7 @@ impl App {
             )),
         ];
         let help = Paragraph::new(lines).block(
-            Block::default()
-                .title(Span::styled(" Help — VIEWPOINT v2 ", self.accent_style()))
-                .borders(Borders::ALL)
-                .border_style(self.border_style()),
+            self.rounded_block(Span::styled(" Help — VIEWPOINT v1.1 ", self.accent_style())),
         );
         frame.render_widget(help, popup);
     }
@@ -1688,12 +1749,8 @@ impl App {
             Line::from(""),
             Line::from(Span::styled("  [Esc] Cancel", self.dim_style())),
         ];
-        let exp = Paragraph::new(lines).block(
-            Block::default()
-                .title(Span::styled(" Export ", self.accent_style()))
-                .borders(Borders::ALL)
-                .border_style(self.border_style()),
-        );
+        let exp = Paragraph::new(lines)
+            .block(self.rounded_block(Span::styled(" Export ", self.accent_style())));
         frame.render_widget(exp, popup);
     }
 }
@@ -1785,15 +1842,23 @@ mod tests {
     }
 
     #[test]
-    fn renders_home_at_60_80_120_200_without_panic() {
-        for &(w, h) in &[(60u16, 24u16), (80, 24), (120, 30), (200, 40)] {
+    fn renders_home_at_40_60_80_120_200_without_panic() {
+        for &(w, h) in &[(40u16, 24u16), (60, 24), (80, 24), (120, 30), (200, 40)] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend).expect("test terminal");
             let mut app = App::new(None, InvestigationMode::Default);
             terminal.draw(|f| app.render(f)).expect("draw");
             let text = buffer_text(&terminal);
             assert!(text.contains("VIEWPOINT"), "missing VIEWPOINT at {w}x{h}");
-            assert!(text.contains("GOD'S EYE"), "missing GOD'S EYE at {w}x{h}");
+            assert!(
+                text.contains("G O D ' S   E Y E") || text.contains("GOD'S EYE"),
+                "missing GOD'S EYE at {w}x{h}:\n{text}"
+            );
+            assert!(
+                text.contains('╭') && text.contains('╯'),
+                "missing rounded borders at {w}x{h}"
+            );
+            assert!(!text.contains("+--"), "found +-- box at {w}x{h}");
         }
     }
 
@@ -1822,6 +1887,10 @@ mod tests {
         let ov = buffer_text(&terminal);
         assert!(ov.contains("NO THREATS FOUND"));
         assert!(ov.contains("CTFlearn{tui_test_ok}"));
+        assert!(ov.contains('╭') && ov.contains('╯'));
+        assert!(!ov.contains("+--"));
+        assert!(!ov.contains("CRC32"));
+        assert!(ov.contains("? help   / search   e export   d deep   h home   q quit"));
 
         // Help overlay (`?`)
         app.handle_key_event(KeyEvent::from(KeyCode::Char('?')));

@@ -113,13 +113,18 @@ pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
         }
 
         // PDF dangerous actions (/Launch, /JavaScript, /JS, /OpenAction, /AA).
+        // Verdict depends on what the action actually does: a view destination or Info-only
+        // observation is never a threat.
         if title_lc.starts_with("pdf ")
+            && !title_lc.contains("view destination")
+            && f.severity > Severity::Info
             && (title_lc.contains("launch")
                 || title_lc.contains("javascript")
                 || title_lc.contains(" /js")
-                || title_lc.contains("openaction")
-                || title_lc.contains(" /aa")
-                || title_lc.contains("automatic action"))
+                || (f.severity >= Severity::High
+                    && (title_lc.contains("openaction")
+                        || title_lc.contains(" /aa")
+                        || title_lc.contains("automatic action"))))
         {
             push_unique(
                 &mut danger_reasons,
@@ -243,10 +248,31 @@ pub fn explain_finding(finding: &Finding) -> (String, String) {
             "This PDF includes an action that can run JavaScript or launch an external program.".to_string(),
             "Do not open it in a PDF viewer with scripts enabled; inspect the PDF objects statically.".to_string(),
         )
+    } else if t.starts_with("pdf ") && t.contains("view destination") {
+        (
+            "Sets the initial page view or zoom when the PDF is opened.".to_string(),
+            String::new(),
+        )
+    } else if t.starts_with("pdf ") && t.contains("external action") {
+        (
+            "This PDF automatically opens an external link or remote document when triggered."
+                .to_string(),
+            "Verify the destination URL or file before opening this PDF.".to_string(),
+        )
+    } else if t.starts_with("pdf ") && t.contains("/uri") {
+        ("Contains external web link(s).".to_string(), String::new())
+    } else if t.starts_with("pdf ")
+        && (t.contains("openaction") || t.contains(" /aa"))
+        && finding.severity <= Severity::Info
+    {
+        (
+            "Defines an informational PDF action dictionary (no active script or launch detected)."
+                .to_string(),
+            String::new(),
+        )
     } else if t.starts_with("pdf ") && (t.contains("openaction") || t.contains(" /aa")) {
         (
-            "This PDF is set up to trigger an automatic action as soon as it is opened."
-                .to_string(),
+            "This PDF is set up to trigger an active action as soon as it is opened.".to_string(),
             "Inspect the referenced PDF object before opening the document.".to_string(),
         )
     } else if t.contains("path traversal") {
@@ -564,5 +590,41 @@ mod tests {
             b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00",
         );
         assert_eq!(compute_verdict(&r).level, VerdictLevel::Dangerous);
+        assert!(
+            r.findings.iter().any(|f| f.severity >= Severity::High),
+            "disguised executable must emit at least a HIGH finding"
+        );
+    }
+
+    #[test]
+    fn pdf_openaction_view_destination_is_not_dangerous_and_not_automatic_action() {
+        let mut r = base_report("certificate.pdf", b"%PDF-1.4\n%%EOF");
+        push_finding(
+            &mut r,
+            "PDF /OpenAction view destination",
+            Severity::Info,
+            "/OpenAction at offset 0x20 resolves to: view destination.",
+            "/OpenAction",
+        );
+        let v = compute_verdict(&r);
+        assert_eq!(v.level, VerdictLevel::NoThreatsFound);
+        let (plain, _next) = explain_finding(&r.findings[0]);
+        assert!(
+            !plain
+                .to_ascii_lowercase()
+                .contains("triggers an automatic action"),
+            "view destination explanation must not claim automatic action: {plain}"
+        );
+        assert!(
+            !plain
+                .to_ascii_lowercase()
+                .contains("trigger an automatic action"),
+            "view destination explanation must not claim automatic action: {plain}"
+        );
+        assert!(
+            plain.to_ascii_lowercase().contains("view")
+                || plain.to_ascii_lowercase().contains("page"),
+            "expected view destination explanation, got: {plain}"
+        );
     }
 }

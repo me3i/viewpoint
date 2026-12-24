@@ -16,4 +16,10 @@
 ## DEC-003: Safe Rust Discipline & Input Hostility
 - Workspace lint sets `unsafe_code = "deny"` in `Cargo.toml` (not `"forbid"`). With `rusqlite` and `ratatui`/`crossterm`, application crates have zero `unsafe` blocks.
 - Every allocation driven by input lengths checks explicit limits first.
-- No `unwrap()`/`expect()` on untrusted or input-derived data.
+- **No `unwrap()`/`expect()` on untrusted or input-derived data.**
+
+## DEC-004: VIEWPOINT v1.1 Interface, Colors, and Unique X Mark
+- **Versioning:** Release numbered `1.1.0` (`tag v1.1`), replacing prior internal `v2` references with 1.x numbering.
+- **Colors:** Crimson borders & X mark (`#C0303A` / 256-color `124`), bright red bold danger text (`#FF4D4D` / `203`) with `[!!]`, blush pink branding/headings/selection (`#F4A7B9` / `217`), pink-to-white wordmark gradient, white body, yellow warnings, green passed, dim gray hashes/hints. Full 256/16 fallback, `NO_COLOR`, and plain piped output.
+- **Banner X Mark:** Per user direction overriding section 3's default 4-row block mark, the banner uses a symmetric 5-row Razor Diamond-Eye X mark (`▀▜█▙       ▟█▛▀` ... `▟▀█▀▙` ... `▄▟█▛       ▜█▙▄`) centered above the exact `VIEWPOINT` block wordmark (width >= 71) and compact wordmark (width 50..=70). CLI file scans print the one-line `[X] VIEWPOINT // GOD'S EYE` header only.
+- **CLI Default Output:** Rounded display-width-aligned boxes, concise under-25-line ordinary file layout, grouped routine children, `Next:` only on Medium+, and technical noise (CRC32/MD5/SHA-1/SHA-512/entropy/counts/PDF stream previews) hidden from default CLI output (available in TUI, reports, and `--deep`).
