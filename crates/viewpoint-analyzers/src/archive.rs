@@ -139,11 +139,7 @@ fn analyze_zip_central_dir(data: &[u8], root_name: &str, out: &mut AnalyzerOutpu
             });
         }
 
-        let ratio = if comp_size > 0 {
-            uncomp_size / comp_size
-        } else {
-            0
-        };
+        let ratio = uncomp_size.checked_div(comp_size).unwrap_or(0);
         if ratio >= MAX_BOMB_RATIO && uncomp_size >= 1024 * 1024 {
             out.findings.push(FindingDraft {
                 title: "Potential ZIP bomb compression ratio".to_string(),

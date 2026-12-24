@@ -2058,6 +2058,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "memchr",
+ "serde_json",
  "viewpoint-core",
  "zip",
 ]
