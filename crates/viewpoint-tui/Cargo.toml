@@ -9,8 +9,9 @@ license.workspace = true
 viewpoint-core.workspace = true
 viewpoint-analyzers.workspace = true
 viewpoint-report.workspace = true
-libc.workspace = true
-terminal_size.workspace = true
+viewpoint-store.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
 
 [lints]
 workspace = true

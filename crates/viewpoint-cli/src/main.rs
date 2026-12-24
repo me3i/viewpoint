@@ -4,6 +4,7 @@ use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use clap::{ArgAction, Parser};
 use viewpoint_analyzers::default_engine;
 use viewpoint_core::{InvestigationMode, InvestigationReport, Limits, Severity};
 use viewpoint_report::{render_json, write_bundle};
@@ -11,12 +12,46 @@ use viewpoint_store::WorkspaceStore;
 
 const MAX_STDIN_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, Parser)]
+#[command(
+    name = "viewpoint",
+    version,
+    about = "VIEWPOINT — GOD'S EYE. Nothing goes unseen.",
+    long_about = "Local, offline, pure-Rust forensic investigation engine.\n\n\
+USAGE:\n\
+  viewpoint                     Open the interactive terminal environment\n\
+  viewpoint <path>              Full automatic discovery of a file or directory\n\
+  viewpoint <a> <b>             Investigate and compare two files\n\
+  viewpoint <path> --deep       Advanced research mode\n\
+  viewpoint <path> --out <dir>  Save HTML, Markdown, JSON reports and extracted files\n\
+  viewpoint <path> --out -      Print JSON report to stdout\n\
+  viewpoint -                   Read artifact from stdin\n\
+  viewpoint doctor              Version, capabilities, and health check\n\n\
+EXIT CODES:\n\
+  0   Completed cleanly\n\
+  1   I/O or runtime error\n\
+  2   Invalid command-line usage\n\
+  130 Interrupted",
+    allow_hyphen_values = false
+)]
+struct Cli {
+    /// Enable deeper carving, bit planes, and brute-force candidates.
+    #[arg(long, action = ArgAction::SetTrue)]
+    deep: bool,
+
+    /// Write report bundle to directory or `-` for JSON on stdout.
+    #[arg(long, value_name = "dir|-")]
+    out: Option<String>,
+
+    /// Path to investigate (or `-` for stdin, `doctor` for health check), and optional second path to compare.
+    #[arg(value_name = "path")]
+    paths: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
     Tui,
     Doctor,
-    Help,
-    Version,
     Investigate {
         target: String,
         mode: InvestigationMode,
@@ -30,57 +65,45 @@ enum Command {
     },
 }
 
-fn parse_args(args: &[String]) -> Result<Command, String> {
-    let mut mode = InvestigationMode::Default;
-    let mut out: Option<String> = None;
-    let mut positional: Vec<String> = Vec::new();
-    let mut i = 0usize;
-
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
-            "--help" | "-h" => return Ok(Command::Help),
-            "--version" | "-V" => return Ok(Command::Version),
-            "--deep" => mode = InvestigationMode::Deep,
-            "--out" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "missing value after --out".to_string())?;
-                out = Some(val.clone());
-            }
-            "-" => positional.push("-".to_string()),
-            flag if flag.starts_with('-') => {
-                return Err(format!(
-                    "unknown flag '{flag}' (allowed: --deep, --out, --help, --version)"
-                ));
-            }
-            _ => positional.push(args[i].clone()),
-        }
-        i += 1;
-    }
-
-    match positional.len() {
+fn cli_to_command(cli: Cli) -> Result<Command, String> {
+    let mode = if cli.deep {
+        InvestigationMode::Deep
+    } else {
+        InvestigationMode::Default
+    };
+    let mut paths = cli.paths;
+    match paths.len() {
         0 => Ok(Command::Tui),
-        1 if positional[0] == "doctor" => Ok(Command::Doctor),
+        1 if paths[0] == "doctor" => Ok(Command::Doctor),
         1 => Ok(Command::Investigate {
-            target: positional.remove(0),
+            target: paths.remove(0),
             mode,
-            out,
+            out: cli.out,
         }),
         2 => Ok(Command::Compare {
-            b: positional.remove(1),
-            a: positional.remove(0),
+            b: paths.remove(1),
+            a: paths.remove(0),
             mode,
-            out,
+            out: cli.out,
         }),
         _ => Err("expected at most 2 positional paths".to_string()),
     }
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let cmd = match parse_args(&args) {
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = err.print();
+            return if err.use_stderr() {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
+
+    let cmd = match cli_to_command(cli) {
         Ok(c) => c,
         Err(msg) => {
             eprintln!("viewpoint: {msg}");
@@ -92,14 +115,6 @@ fn main() -> ExitCode {
     let use_color = io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
 
     let result = match cmd {
-        Command::Help => {
-            print_help();
-            Ok(())
-        }
-        Command::Version => {
-            println!("viewpoint {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
         Command::Doctor => {
             print_doctor();
             Ok(())
@@ -121,35 +136,6 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
-}
-
-fn print_help() {
-    println!(
-        "VIEWPOINT {} — GOD'S EYE. Nothing goes unseen.
-
-USAGE:
-  viewpoint                     Open the interactive terminal environment
-  viewpoint <path>              Full automatic discovery of a file or directory
-  viewpoint <a> <b>             Investigate and compare two files
-  viewpoint <path> --deep       Advanced research mode
-  viewpoint <path> --out <dir>  Save HTML, Markdown, JSON reports and extracted files
-  viewpoint <path> --out -      Print JSON report to stdout
-  viewpoint -                   Read artifact from stdin
-  viewpoint doctor              Version, capabilities, and health check
-
-OPTIONS:
-  --deep          Enable deeper carving, bit planes, and brute-force candidates
-  --out <dir|->   Write report bundle to directory or JSON to stdout
-  -h, --help      Show help
-  -V, --version   Show version
-
-EXIT CODES:
-  0   Completed cleanly
-  1   I/O or runtime error
-  2   Invalid command-line usage
-  130 Interrupted",
-        env!("CARGO_PKG_VERSION")
-    );
 }
 
 fn print_doctor() {
@@ -282,6 +268,12 @@ fn run_directory(
             }
             Err(e) => eprintln!("  [ERROR] {}: {e}", p.display()),
         }
+    }
+    if entries.len() > 64 {
+        eprintln!(
+            "viewpoint note: directory scan capped at 64 of {} files",
+            entries.len()
+        );
     }
     Ok(())
 }
@@ -457,7 +449,11 @@ fn record_history(report: &InvestigationReport) {
     }
     if let Ok(store) = WorkspaceStore::open(&db_path) {
         if let Some(root) = report.artifacts.first()
-            && let Ok(true) = store.check_changed(&report.root_name, &root.hashes.sha256)
+            && let Ok(true) = store.check_changed_by_path(
+                report.root_path.as_deref().unwrap_or(""),
+                &report.root_name,
+                &root.hashes.sha256,
+            )
         {
             eprintln!(
                 "viewpoint note: evidence '{}' hash changed since previous investigation",
@@ -489,4 +485,62 @@ fn print_compact_row(
         artifacts,
         findings
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tui_doctor_investigate_and_compare() {
+        let tui = cli_to_command(Cli::try_parse_from(["viewpoint"]).expect("parse")).expect("cmd");
+        assert_eq!(tui, Command::Tui);
+
+        let doc = cli_to_command(Cli::try_parse_from(["viewpoint", "doctor"]).expect("parse"))
+            .expect("cmd");
+        assert_eq!(doc, Command::Doctor);
+
+        let inv = cli_to_command(
+            Cli::try_parse_from(["viewpoint", "file.bin", "--deep", "--out", "-"]).expect("parse"),
+        )
+        .expect("cmd");
+        assert_eq!(
+            inv,
+            Command::Investigate {
+                target: "file.bin".to_string(),
+                mode: InvestigationMode::Deep,
+                out: Some("-".to_string()),
+            }
+        );
+
+        let stdin =
+            cli_to_command(Cli::try_parse_from(["viewpoint", "-"]).expect("parse")).expect("cmd");
+        assert_eq!(
+            stdin,
+            Command::Investigate {
+                target: "-".to_string(),
+                mode: InvestigationMode::Default,
+                out: None,
+            }
+        );
+
+        let cmp = cli_to_command(Cli::try_parse_from(["viewpoint", "a", "b"]).expect("parse"))
+            .expect("cmd");
+        assert_eq!(
+            cmp,
+            Command::Compare {
+                a: "a".to_string(),
+                b: "b".to_string(),
+                mode: InvestigationMode::Default,
+                out: None,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_flag_and_extra_paths() {
+        assert!(Cli::try_parse_from(["viewpoint", "--bogus"]).is_err());
+        let c = Cli::try_parse_from(["viewpoint", "a", "b", "c"]).expect("clap parses 3");
+        assert!(cli_to_command(c).is_err());
+    }
 }

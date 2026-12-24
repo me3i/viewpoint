@@ -1,25 +1,34 @@
-//! Pure-Rust interactive terminal environment for VIEWPOINT.
-
-mod terminal;
+//! Interactive terminal environment for VIEWPOINT built on `ratatui` + `crossterm`.
 
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use terminal::{Key, TerminalGuard};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Tabs, Wrap};
+use ratatui::{Frame, Terminal};
 use viewpoint_analyzers::default_engine;
 use viewpoint_core::{InvestigationMode, InvestigationReport, Severity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Screen {
+pub enum Screen {
     Home,
     Browser,
     Investigation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
+pub enum Tab {
     Overview,
     Structure,
     Metadata,
@@ -31,7 +40,7 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 8] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Overview,
         Tab::Structure,
         Tab::Metadata,
@@ -42,7 +51,8 @@ impl Tab {
         Tab::Report,
     ];
 
-    fn title(self) -> &'static str {
+    #[must_use]
+    pub fn title(self) -> &'static str {
         match self {
             Tab::Overview => "OVERVIEW",
             Tab::Structure => "STRUCTURE",
@@ -55,14 +65,18 @@ impl Tab {
         }
     }
 
-    fn next(self) -> Self {
-        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
-        Self::ALL[(idx + 1) % Self::ALL.len()]
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|&t| t == self).unwrap_or(0)
     }
 
-    fn prev(self) -> Self {
-        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
-        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    #[must_use]
+    pub fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 }
 
@@ -75,9 +89,9 @@ struct BrowserEntry {
 
 /// Application state for the interactive TUI.
 pub struct App {
-    screen: Screen,
-    tab: Tab,
-    mode: InvestigationMode,
+    pub screen: Screen,
+    pub tab: Tab,
+    pub mode: InvestigationMode,
     color: bool,
     cwd: PathBuf,
     show_hidden: bool,
@@ -88,11 +102,12 @@ pub struct App {
     hex_offset: usize,
     scroll: usize,
     finding_sel: usize,
+    artifact_idx: usize,
     search_active: bool,
     search_query: String,
     status_msg: String,
     recent: Vec<String>,
-    should_quit: bool,
+    pub should_quit: bool,
 }
 
 impl App {
@@ -114,6 +129,7 @@ impl App {
             hex_offset: 0,
             scroll: 0,
             finding_sel: 0,
+            artifact_idx: 0,
             search_active: false,
             search_query: String::new(),
             status_msg: "Ready. Press [b] Browse, [d] toggle deep, [q] quit.".to_string(),
@@ -125,6 +141,30 @@ impl App {
             app.investigate(&p);
         }
         app
+    }
+
+    /// Load an already-computed report directly into the Investigation screen.
+    pub fn load_report(&mut self, report: InvestigationReport) {
+        self.status_msg = format!(
+            "Loaded {} ({} artifacts, {} findings, {} ms, mode={})",
+            report.root_name,
+            report.artifacts.len(),
+            report.findings.len(),
+            report.duration_ms,
+            report.mode
+        );
+        let label = format!("{} ({})", report.root_name, report.mode);
+        if !self.recent.contains(&label) {
+            self.recent.insert(0, label);
+            self.recent.truncate(8);
+        }
+        self.report = Some(report);
+        self.screen = Screen::Investigation;
+        self.tab = Tab::Overview;
+        self.scroll = 0;
+        self.finding_sel = 0;
+        self.artifact_idx = 0;
+        self.hex_offset = 0;
     }
 
     fn reload_dir(&mut self) {
@@ -173,52 +213,37 @@ impl App {
     fn investigate(&mut self, path: &Path) {
         let engine = default_engine();
         match engine.investigate_path(path, self.mode, None, None) {
-            Ok(report) => {
-                self.status_msg = format!(
-                    "Loaded {} ({} artifacts, {} findings, {} ms, mode={})",
-                    report.root_name,
-                    report.artifacts.len(),
-                    report.findings.len(),
-                    report.duration_ms,
-                    report.mode
-                );
-                let label = format!("{} ({})", report.root_name, report.mode);
-                if !self.recent.contains(&label) {
-                    self.recent.insert(0, label);
-                    self.recent.truncate(8);
-                }
-                self.report = Some(report);
-                self.screen = Screen::Investigation;
-                self.tab = Tab::Overview;
-                self.scroll = 0;
-                self.finding_sel = 0;
-                self.hex_offset = 0;
-            }
+            Ok(report) => self.load_report(report),
             Err(err) => {
                 self.status_msg = format!("Error: {err}");
             }
         }
     }
 
-    fn handle_key(&mut self, key: Key) {
+    /// Handle a `crossterm` key event.
+    pub fn handle_key_event(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
         if self.search_active {
-            match key {
-                Key::Esc | Key::Enter => self.search_active = false,
-                Key::Backspace => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.search_active = false,
+                KeyCode::Backspace => {
                     self.search_query.pop();
                 }
-                Key::Char(c) => self.search_query.push(c),
-                Key::CtrlC => self.should_quit = true,
+                KeyCode::Char(c) => self.search_query.push(c),
                 _ => {}
             }
             return;
         }
 
-        match key {
-            Key::CtrlC | Key::Char('q') => {
-                self.should_quit = true;
-            }
-            Key::Char('d') => {
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('d') => {
                 self.mode = match self.mode {
                     InvestigationMode::Default => InvestigationMode::Deep,
                     InvestigationMode::Deep => InvestigationMode::Default,
@@ -234,54 +259,50 @@ impl App {
                     self.investigate(&path);
                 }
             }
-            Key::Char('h') if self.screen != Screen::Home => {
-                self.screen = Screen::Home;
-            }
-            Key::Char('b') | Key::Char('i') => {
-                self.screen = Screen::Browser;
-            }
-            Key::Char('/') if self.screen == Screen::Investigation => {
+            KeyCode::Char('h') if self.screen != Screen::Home => self.screen = Screen::Home,
+            KeyCode::Char('b') | KeyCode::Char('i') => self.screen = Screen::Browser,
+            KeyCode::Char('/') if self.screen == Screen::Investigation => {
                 self.search_active = true;
                 self.search_query.clear();
             }
             _ => match self.screen {
-                Screen::Home => self.handle_home_key(key),
-                Screen::Browser => self.handle_browser_key(key),
-                Screen::Investigation => self.handle_inv_key(key),
+                Screen::Home => self.handle_home_key(key.code),
+                Screen::Browser => self.handle_browser_key(key.code),
+                Screen::Investigation => self.handle_inv_key(key.code),
             },
         }
     }
 
-    fn handle_home_key(&mut self, key: Key) {
-        match key {
-            Key::Enter => self.screen = Screen::Browser,
-            Key::Char('r') if self.report.is_some() => self.screen = Screen::Investigation,
+    fn handle_home_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Enter => self.screen = Screen::Browser,
+            KeyCode::Char('r') if self.report.is_some() => self.screen = Screen::Investigation,
             _ => {}
         }
     }
 
-    fn handle_browser_key(&mut self, key: Key) {
-        match key {
-            Key::Up | Key::Char('k') => {
+    fn handle_browser_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => {
                 self.browser_sel = self.browser_sel.saturating_sub(1);
             }
-            Key::Down | Key::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 if self.browser_sel + 1 < self.entries.len() {
                     self.browser_sel += 1;
                 }
             }
-            Key::PageUp => {
+            KeyCode::PageUp => {
                 self.browser_sel = self.browser_sel.saturating_sub(10);
             }
-            Key::PageDown => {
+            KeyCode::PageDown => {
                 self.browser_sel =
                     (self.browser_sel + 10).min(self.entries.len().saturating_sub(1));
             }
-            Key::Char('.') => {
+            KeyCode::Char('.') => {
                 self.show_hidden = !self.show_hidden;
                 self.reload_dir();
             }
-            Key::Enter => {
+            KeyCode::Enter => {
                 if let Some(entry) = self.entries.get(self.browser_sel) {
                     let path = entry.path.clone();
                     if entry.is_dir {
@@ -292,22 +313,22 @@ impl App {
                     }
                 }
             }
-            Key::Esc => self.screen = Screen::Home,
+            KeyCode::Esc => self.screen = Screen::Home,
             _ => {}
         }
     }
 
-    fn handle_inv_key(&mut self, key: Key) {
-        match key {
-            Key::Tab | Key::Right | Key::Char('l') => {
+    fn handle_inv_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
                 self.tab = self.tab.next();
                 self.scroll = 0;
             }
-            Key::BackTab | Key::Left => {
+            KeyCode::BackTab | KeyCode::Left => {
                 self.tab = self.tab.prev();
                 self.scroll = 0;
             }
-            Key::Up | Key::Char('k') => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 if self.tab == Tab::Findings {
                     self.finding_sel = self.finding_sel.saturating_sub(1);
                 } else if self.tab == Tab::Hex {
@@ -316,7 +337,7 @@ impl App {
                     self.scroll = self.scroll.saturating_sub(1);
                 }
             }
-            Key::Down | Key::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 if self.tab == Tab::Findings {
                     let max = self
                         .report
@@ -329,85 +350,126 @@ impl App {
                     self.scroll = self.scroll.saturating_add(1);
                 }
             }
-            Key::PageUp => {
+            KeyCode::PageUp => {
                 if self.tab == Tab::Hex {
                     self.hex_offset = self.hex_offset.saturating_sub(256);
                 } else {
                     self.scroll = self.scroll.saturating_sub(12);
                 }
             }
-            Key::PageDown => {
+            KeyCode::PageDown => {
                 if self.tab == Tab::Hex {
                     self.hex_offset = self.hex_offset.saturating_add(256);
                 } else {
                     self.scroll = self.scroll.saturating_add(12);
                 }
             }
-            Key::Home => {
+            KeyCode::Home => {
                 self.scroll = 0;
                 self.hex_offset = 0;
             }
-            Key::Enter if self.tab == Tab::Findings => {
-                if let Some(f) = self
-                    .report
-                    .as_ref()
-                    .and_then(|r| r.findings.get(self.finding_sel))
-                    && let Some(off) = f.offset
+            KeyCode::Char('[') if self.tab == Tab::Hex => {
+                self.artifact_idx = self.artifact_idx.saturating_sub(1);
+                self.hex_offset = 0;
+            }
+            KeyCode::Char(']') if self.tab == Tab::Hex => {
+                if let Some(report) = &self.report
+                    && self.artifact_idx + 1 < report.artifacts.len()
                 {
-                    self.hex_offset = (off as usize) & !0x0f;
-                    self.tab = Tab::Hex;
-                    self.status_msg = format!("Jumped to offset 0x{off:x} from {}", f.id);
+                    self.artifact_idx += 1;
+                    self.hex_offset = 0;
                 }
             }
-            Key::Esc => self.screen = Screen::Browser,
-            Key::Char('1') => self.tab = Tab::Overview,
-            Key::Char('2') => self.tab = Tab::Structure,
-            Key::Char('3') => self.tab = Tab::Metadata,
-            Key::Char('4') => self.tab = Tab::Contents,
-            Key::Char('5') => self.tab = Tab::Decode,
-            Key::Char('6') => self.tab = Tab::Findings,
-            Key::Char('7') => self.tab = Tab::Hex,
-            Key::Char('8') => self.tab = Tab::Report,
+            KeyCode::Enter if self.tab == Tab::Findings => {
+                if let Some(report) = &self.report
+                    && let Some(f) = report.findings.get(self.finding_sel)
+                    && let Some(off) = f.offset
+                {
+                    if let Some(idx) = report.artifacts.iter().position(|a| a.id == f.artifact_id) {
+                        self.artifact_idx = idx;
+                    }
+                    self.hex_offset = (off as usize) & !0x0f;
+                    self.tab = Tab::Hex;
+                    self.status_msg =
+                        format!("Jumped to {} offset 0x{off:x} from {}", f.artifact_id, f.id);
+                }
+            }
+            KeyCode::Esc => self.screen = Screen::Browser,
+            KeyCode::Char('1') => self.tab = Tab::Overview,
+            KeyCode::Char('2') => self.tab = Tab::Structure,
+            KeyCode::Char('3') => self.tab = Tab::Metadata,
+            KeyCode::Char('4') => self.tab = Tab::Contents,
+            KeyCode::Char('5') => self.tab = Tab::Decode,
+            KeyCode::Char('6') => self.tab = Tab::Findings,
+            KeyCode::Char('7') => self.tab = Tab::Hex,
+            KeyCode::Char('8') => self.tab = Tab::Report,
             _ => {}
         }
     }
 
-    /// Render a single frame clipped cleanly to `(width, height)`.
-    #[must_use]
-    pub fn render_frame(&mut self, width: usize, height: usize) -> String {
-        let mut lines: Vec<String> = Vec::with_capacity(height);
-        let accent = if self.color { "\x1b[1;36m" } else { "" };
-        let dim = if self.color { "\x1b[2m" } else { "" };
-        let reset = if self.color { "\x1b[0m" } else { "" };
-        let rev = if self.color { "\x1b[7m" } else { "" };
+    fn accent_style(&self) -> Style {
+        if self.color {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
+        }
+    }
 
-        // Header bar
-        lines.push(format!(
-            "{accent} VIEWPOINT{reset} {dim}// GOD'S EYE{reset}   mode:{accent}{}{reset}   {}",
-            self.mode,
-            match self.screen {
-                Screen::Home => "HOME",
-                Screen::Browser => "BROWSER",
-                Screen::Investigation => "INVESTIGATION",
-            }
-        ));
-        lines.push(format!("{dim}{}{reset}", "─".repeat(width.min(200))));
+    fn dim_style(&self) -> Style {
+        if self.color {
+            Style::default().fg(Color::DarkGray)
+        } else {
+            Style::default()
+        }
+    }
 
-        let body_height = height.saturating_sub(4);
+    fn highlight_style(&self) -> Style {
+        if self.color {
+            Style::default()
+                .bg(Color::Cyan)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::REVERSED)
+        }
+    }
+
+    /// Render the current screen into a `ratatui::Frame`.
+    pub fn render(&mut self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(1),
+                Constraint::Length(3),
+            ])
+            .split(area);
+
+        let screen_label = match self.screen {
+            Screen::Home => "HOME",
+            Screen::Browser => "BROWSER",
+            Screen::Investigation => "INVESTIGATION",
+        };
+        let header = Paragraph::new(Line::from(vec![
+            Span::styled(" VIEWPOINT ", self.accent_style()),
+            Span::styled("// GOD'S EYE   ", self.dim_style()),
+            Span::raw("mode: "),
+            Span::styled(self.mode.to_string(), self.accent_style()),
+            Span::raw(format!("   [{screen_label}]")),
+        ]))
+        .block(Block::default().borders(Borders::ALL));
+        frame.render_widget(header, chunks[0]);
+
         match self.screen {
-            Screen::Home => self.render_home(&mut lines, body_height, accent, dim, reset),
-            Screen::Browser => self.render_browser(&mut lines, body_height, rev, dim, reset),
-            Screen::Investigation => {
-                self.render_investigation(&mut lines, width, body_height, accent, rev, dim, reset)
-            }
+            Screen::Home => self.render_home(frame, chunks[1]),
+            Screen::Browser => self.render_browser(frame, chunks[1]),
+            Screen::Investigation => self.render_investigation(frame, chunks[1]),
         }
 
-        while lines.len() < height.saturating_sub(2) {
-            lines.push(String::new());
-        }
-
-        lines.push(format!("{dim}{}{reset}", "─".repeat(width.min(200))));
-        let footer = if self.search_active {
+        let footer_text = if self.search_active {
             format!("Search: {}_", self.search_query)
         } else {
             format!(
@@ -415,139 +477,121 @@ impl App {
                 self.status_msg
             )
         };
-        lines.push(clip_plain(&footer, width));
-
-        let mut out = String::new();
-        for (i, line) in lines.iter().take(height).enumerate() {
-            if i > 0 {
-                out.push_str("\r\n");
-            }
-            out.push_str(line);
-            out.push_str("\x1b[K");
-        }
-        out
+        let footer = Paragraph::new(footer_text)
+            .block(Block::default().borders(Borders::ALL))
+            .wrap(Wrap { trim: true });
+        frame.render_widget(footer, chunks[2]);
     }
 
-    fn render_home(
-        &self,
-        lines: &mut Vec<String>,
-        body_h: usize,
-        accent: &str,
-        dim: &str,
-        reset: &str,
-    ) {
-        lines.push(String::new());
-        lines.push(format!(
-            "{accent}  ╔══════════════════════════════════════════════════════╗{reset}"
-        ));
-        lines.push(format!(
-            "{accent}  ║   VIEWPOINT  —  GOD'S EYE. Nothing goes unseen.      ║{reset}"
-        ));
-        lines.push(format!(
-            "{accent}  ╚══════════════════════════════════════════════════════╝{reset}"
-        ));
-        lines.push(String::new());
-        lines.push("  Quick Actions:".to_string());
-        lines.push("    [b] / [Enter]  INSPECT — Browse files & investigate".to_string());
-        lines.push("    [d]            Toggle analysis mode (default / deep)".to_string());
-        if self.report.is_some() {
-            lines.push("    [r]            Resume last investigation".to_string());
-        }
-        lines.push("    [q]            Quit".to_string());
-        lines.push(String::new());
+    fn render_home(&self, frame: &mut Frame<'_>, area: Rect) {
         let cores = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1);
-        lines.push(format!(
-            "  {dim}System: offline pure-Rust engine · {cores} CPU threads · mode={}{reset}",
-            self.mode
-        ));
+        let mut lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  VIEWPOINT  —  GOD'S EYE. Nothing goes unseen.",
+                self.accent_style(),
+            )),
+            Line::from(""),
+            Line::from("  Quick Actions:"),
+            Line::from("    [b] / [Enter]  INSPECT — Browse files & investigate"),
+            Line::from("    [d]            Toggle analysis mode (default / deep)"),
+        ];
+        if self.report.is_some() {
+            lines.push(Line::from("    [r]            Resume last investigation"));
+        }
+        lines.push(Line::from("    [q]            Quit"));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  System: offline pure-Rust engine · {cores} CPU threads · mode={}",
+                self.mode
+            ),
+            self.dim_style(),
+        )));
         if !self.recent.is_empty() {
-            lines.push(String::new());
-            lines.push("  Recent Investigations:".to_string());
-            for r in self.recent.iter().take(body_h.saturating_sub(14).max(1)) {
-                lines.push(format!("    • {r}"));
+            lines.push(Line::from(""));
+            lines.push(Line::from("  Recent Investigations:"));
+            for r in &self.recent {
+                lines.push(Line::from(format!("    • {r}")));
             }
         }
+        let body = Paragraph::new(lines)
+            .block(Block::default().title(" Home ").borders(Borders::ALL))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(body, area);
     }
 
-    fn render_browser(
-        &mut self,
-        lines: &mut Vec<String>,
-        body_h: usize,
-        rev: &str,
-        dim: &str,
-        reset: &str,
-    ) {
-        lines.push(format!(
-            "  Dir: {}  {dim}([.] hidden={}){reset}",
-            self.cwd.display(),
-            if self.show_hidden { "on" } else { "off" }
-        ));
-        let list_h = body_h.saturating_sub(1).max(1);
+    fn render_browser(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let inner_h = area.height.saturating_sub(2) as usize;
+        let list_h = inner_h.max(1);
         if self.browser_sel < self.browser_scroll {
             self.browser_scroll = self.browser_sel;
         } else if self.browser_sel >= self.browser_scroll + list_h {
             self.browser_scroll = self.browser_sel + 1 - list_h;
         }
-        for (idx, e) in self
+        let items: Vec<ListItem<'_>> = self
             .entries
             .iter()
             .enumerate()
             .skip(self.browser_scroll)
             .take(list_h)
-        {
-            let marker = if e.is_dir { "[DIR]" } else { "     " };
-            let size_s = if e.is_dir {
-                "-".to_string()
-            } else {
-                format!("{} B", e.size)
-            };
-            let row = format!("  {marker} {:<44} {:>12}", e.name, size_s);
-            if idx == self.browser_sel {
-                lines.push(format!("{rev}{row}{reset}"));
-            } else {
-                lines.push(row);
-            }
-        }
+            .map(|(idx, e)| {
+                let marker = if e.is_dir { "[DIR]" } else { "     " };
+                let size_s = if e.is_dir {
+                    "-".to_string()
+                } else {
+                    format!("{} B", e.size)
+                };
+                let row = format!(" {marker} {:<44} {:>12}", e.name, size_s);
+                let style = if idx == self.browser_sel {
+                    self.highlight_style()
+                } else {
+                    Style::default()
+                };
+                ListItem::new(row).style(style)
+            })
+            .collect();
+        let title = format!(
+            " Browser: {} ([.] hidden={}) ",
+            self.cwd.display(),
+            if self.show_hidden { "on" } else { "off" }
+        );
+        let list = List::new(items).block(Block::default().title(title).borders(Borders::ALL));
+        frame.render_widget(list, area);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_investigation(
-        &self,
-        lines: &mut Vec<String>,
-        width: usize,
-        body_h: usize,
-        accent: &str,
-        rev: &str,
-        dim: &str,
-        reset: &str,
-    ) {
-        // Tab bar
-        let mut bar = String::from(" ");
-        for t in Tab::ALL {
-            if t == self.tab {
-                bar.push_str(&format!("{rev} {} {reset} ", t.title()));
-            } else {
-                bar.push_str(&format!("{dim} {} {reset} ", t.title()));
-            }
-        }
-        lines.push(bar);
+    fn render_investigation(&self, frame: &mut Frame<'_>, area: Rect) {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(1)])
+            .split(area);
+
+        let titles: Vec<Line<'_>> = Tab::ALL.iter().map(|t| Line::from(t.title())).collect();
+        let tabs = Tabs::new(titles)
+            .select(self.tab.index())
+            .block(Block::default().borders(Borders::ALL).title(" Tabs "))
+            .highlight_style(self.highlight_style());
+        frame.render_widget(tabs, chunks[0]);
 
         let Some(report) = &self.report else {
-            lines.push("  No investigation loaded.".to_string());
+            let empty = Paragraph::new("  No investigation loaded.")
+                .block(Block::default().borders(Borders::ALL));
+            frame.render_widget(empty, chunks[1]);
             return;
         };
 
-        let content_h = body_h.saturating_sub(1).max(1);
-        let content_lines = self.build_tab_lines(report, width, content_h, accent, rev, reset);
+        let content_h = chunks[1].height.saturating_sub(2) as usize;
+        let width = chunks[1].width.saturating_sub(2) as usize;
+        let lines = self.build_tab_lines(report, width, content_h.max(1));
         let query = self.search_query.to_ascii_lowercase();
-        let filtered: Vec<&String> = if query.is_empty() {
-            content_lines.iter().collect()
+        let filtered: Vec<Line<'_>> = if query.is_empty() {
+            lines
         } else {
-            content_lines
-                .iter()
-                .filter(|l| l.to_ascii_lowercase().contains(&query))
+            lines
+                .into_iter()
+                .filter(|l| l.to_string().to_ascii_lowercase().contains(&query))
                 .collect()
         };
         let skip = if self.tab == Tab::Hex || self.tab == Tab::Findings {
@@ -555,9 +599,17 @@ impl App {
         } else {
             self.scroll.min(filtered.len().saturating_sub(1))
         };
-        for l in filtered.into_iter().skip(skip).take(content_h) {
-            lines.push(l.clone());
-        }
+        let visible: Vec<Line<'_>> = filtered
+            .into_iter()
+            .skip(skip)
+            .take(content_h.max(1))
+            .collect();
+        let body = Paragraph::new(visible).block(
+            Block::default()
+                .title(format!(" {} ", self.tab.title()))
+                .borders(Borders::ALL),
+        );
+        frame.render_widget(body, chunks[1]);
     }
 
     fn build_tab_lines(
@@ -565,50 +617,60 @@ impl App {
         report: &InvestigationReport,
         width: usize,
         content_h: usize,
-        accent: &str,
-        rev: &str,
-        reset: &str,
-    ) -> Vec<String> {
+    ) -> Vec<Line<'_>> {
         let mut out = Vec::new();
+        let accent = self.accent_style();
         match self.tab {
             Tab::Overview => {
-                out.push(format!("{accent} What is this?{reset}"));
-                out.push(format!("  {}", report.summary.what_is_this));
-                out.push(String::new());
-                out.push(format!("{accent} What is inside?{reset}"));
+                out.push(Line::from(Span::styled(" What is this?", accent)));
+                out.push(Line::from(format!("  {}", report.summary.what_is_this)));
+                out.push(Line::from(""));
+                out.push(Line::from(Span::styled(" What is inside?", accent)));
                 for s in &report.summary.what_is_inside {
-                    out.push(format!("  • {}", clip_plain(s, width.saturating_sub(4))));
+                    out.push(Line::from(format!(
+                        "  • {}",
+                        clip_plain(s, width.saturating_sub(4))
+                    )));
                 }
-                out.push(String::new());
-                out.push(format!("{accent} What is suspicious?{reset}"));
+                out.push(Line::from(""));
+                out.push(Line::from(Span::styled(" What is suspicious?", accent)));
                 for s in &report.summary.what_is_suspicious {
-                    out.push(format!("  • {}", clip_plain(s, width.saturating_sub(4))));
+                    out.push(Line::from(format!(
+                        "  • {}",
+                        clip_plain(s, width.saturating_sub(4))
+                    )));
                 }
-                out.push(String::new());
-                out.push(format!("{accent} Unresolved / limits:{reset}"));
+                out.push(Line::from(""));
+                out.push(Line::from(Span::styled(" Unresolved / limits:", accent)));
                 for s in &report.summary.what_could_not_be_opened {
-                    out.push(format!("  • {}", clip_plain(s, width.saturating_sub(4))));
+                    out.push(Line::from(format!(
+                        "  • {}",
+                        clip_plain(s, width.saturating_sub(4))
+                    )));
                 }
                 if let Some(root) = report.artifacts.first() {
-                    out.push(String::new());
-                    out.push(format!("{accent} Root Hashes:{reset}"));
-                    out.push(format!("  CRC32:  {}", root.hashes.crc32));
-                    out.push(format!("  MD5:    {}", root.hashes.md5));
-                    out.push(format!("  SHA1:   {}", root.hashes.sha1));
-                    out.push(format!("  SHA256: {}", root.hashes.sha256));
+                    out.push(Line::from(""));
+                    out.push(Line::from(Span::styled(" Root Hashes:", accent)));
+                    out.push(Line::from(format!("  CRC32:  {}", root.hashes.crc32)));
+                    out.push(Line::from(format!("  MD5:    {}", root.hashes.md5)));
+                    out.push(Line::from(format!("  SHA1:   {}", root.hashes.sha1)));
+                    out.push(Line::from(format!("  SHA256: {}", root.hashes.sha256)));
                 }
             }
             Tab::Structure => {
                 for a in &report.artifacts {
-                    out.push(format!("{accent} {} ({}){reset}", a.id, a.name));
+                    out.push(Line::from(Span::styled(
+                        format!(" {} ({})", a.id, a.name),
+                        accent,
+                    )));
                     if a.structure.is_empty() {
-                        out.push("  (no structured nodes parsed)".to_string());
+                        out.push(Line::from("  (no structured nodes parsed)"));
                     }
                     for n in &a.structure {
-                        out.push(format!(
+                        out.push(Line::from(format!(
                             "  0x{:06x} (+{:>6})  {:<12} {}",
                             n.offset, n.size, n.name, n.detail
-                        ));
+                        )));
                     }
                 }
             }
@@ -617,20 +679,26 @@ impl App {
                     if a.metadata.is_empty() {
                         continue;
                     }
-                    out.push(format!("{accent} {} ({}){reset}", a.id, a.name));
+                    out.push(Line::from(Span::styled(
+                        format!(" {} ({})", a.id, a.name),
+                        accent,
+                    )));
                     for m in &a.metadata {
-                        out.push(format!("  [{}] {} = {}", m.group, m.key, m.value));
+                        out.push(Line::from(format!(
+                            "  [{}] {} = {}",
+                            m.group, m.key, m.value
+                        )));
                     }
                 }
                 if out.is_empty() {
-                    out.push("  No structured metadata extracted.".to_string());
+                    out.push(Line::from("  No structured metadata extracted."));
                 }
             }
             Tab::Contents => {
-                out.push(format!(
-                    "{accent} Artifact Tree ({} total){reset}",
-                    report.artifacts.len()
-                ));
+                out.push(Line::from(Span::styled(
+                    format!(" Artifact Tree ({} total)", report.artifacts.len()),
+                    accent,
+                )));
                 for a in &report.artifacts {
                     let pad = "  ".repeat(a.depth);
                     let via = a
@@ -638,10 +706,10 @@ impl App {
                         .last()
                         .map(|s| format!(" [{}]", s.method))
                         .unwrap_or_default();
-                    out.push(format!(
+                    out.push(Line::from(format!(
                         "  {pad}{} {} — {} ({} B){via}",
                         a.id, a.name, a.identification.primary.label, a.size
-                    ));
+                    )));
                 }
             }
             Tab::Decode => {
@@ -656,16 +724,16 @@ impl App {
                         .iter()
                         .map(|s| s.method.as_str())
                         .collect();
-                    out.push(format!(
+                    out.push(Line::from(format!(
                         "  {} {}: {} ({} B)",
                         a.id,
                         a.name,
                         chain.join(" -> "),
                         a.size
-                    ));
+                    )));
                 }
                 if !found {
-                    out.push("  No decoded/extracted chains.".to_string());
+                    out.push(Line::from("  No decoded/extracted chains."));
                 }
             }
             Tab::Findings => {
@@ -696,51 +764,68 @@ impl App {
                         clip_plain(&f.title, width.saturating_sub(32))
                     );
                     if idx == self.finding_sel {
-                        out.push(format!("{rev}{row}{reset}"));
+                        out.push(Line::from(Span::styled(row, self.highlight_style())));
                     } else {
-                        out.push(row);
+                        out.push(Line::from(row));
                     }
                 }
                 if out.is_empty() {
-                    out.push("  No findings recorded.".to_string());
+                    out.push(Line::from("  No findings recorded."));
                 }
             }
             Tab::Hex => {
-                if let Some(root) = report.artifacts.first()
-                    && let Some(bytes) = &root.retained_bytes
-                {
-                    let start = self.hex_offset.min(bytes.len().saturating_sub(1));
-                    for row in 0..content_h {
-                        let off = start + row * 16;
-                        if off >= bytes.len() {
-                            break;
-                        }
-                        let end = (off + 16).min(bytes.len());
-                        let slice = &bytes[off..end];
-                        let mut hex = String::with_capacity(48);
-                        let mut asc = String::with_capacity(16);
-                        for i in 0..16 {
-                            if let Some(&b) = slice.get(i) {
-                                hex.push_str(&format!("{b:02x} "));
-                                asc.push(if (0x20..=0x7e).contains(&b) {
-                                    b as char
-                                } else {
-                                    '.'
-                                });
-                            } else {
-                                hex.push_str("   ");
+                let target = report
+                    .artifacts
+                    .get(self.artifact_idx)
+                    .or_else(|| report.artifacts.first());
+                if let Some(art) = target {
+                    out.push(Line::from(Span::styled(
+                        format!(
+                            " Artifact {} ({}, {} B) — [[]/[]] switch artifact",
+                            art.id, art.name, art.size
+                        ),
+                        accent,
+                    )));
+                    if let Some(bytes) = &art.retained_bytes {
+                        let start = self.hex_offset.min(bytes.len().saturating_sub(1));
+                        let rows = content_h.saturating_sub(1).max(1);
+                        for row in 0..rows {
+                            let off = start + row * 16;
+                            if off >= bytes.len() {
+                                break;
                             }
+                            let end = (off + 16).min(bytes.len());
+                            let slice = &bytes[off..end];
+                            let mut hex = String::with_capacity(48);
+                            let mut asc = String::with_capacity(16);
+                            for i in 0..16 {
+                                if let Some(&b) = slice.get(i) {
+                                    hex.push_str(&format!("{b:02x} "));
+                                    asc.push(if (0x20..=0x7e).contains(&b) {
+                                        b as char
+                                    } else {
+                                        '.'
+                                    });
+                                } else {
+                                    hex.push_str("   ");
+                                }
+                            }
+                            out.push(Line::from(format!(" {off:08x}  {hex} |{asc}|")));
                         }
-                        out.push(format!(" {off:08x}  {hex} |{asc}|"));
+                    } else {
+                        out.push(Line::from(
+                            "  Raw bytes not retained in memory for this artifact.",
+                        ));
                     }
-                } else {
-                    out.push("  Raw bytes not retained in memory for this artifact.".to_string());
                 }
             }
             Tab::Report => {
                 let md = viewpoint_report::render_markdown(report);
                 for line in md.lines() {
-                    out.push(format!("  {}", clip_plain(line, width.saturating_sub(4))));
+                    out.push(Line::from(format!(
+                        "  {}",
+                        clip_plain(line, width.saturating_sub(4))
+                    )));
                 }
             }
         }
@@ -758,22 +843,38 @@ fn clip_plain(s: &str, max: usize) -> String {
     }
 }
 
-/// Launch the interactive TUI loop. Returns cleanly if stdout is not a TTY.
+struct TerminalCleanup;
+
+impl Drop for TerminalCleanup {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    }
+}
+
+/// Launch the interactive TUI loop. Returns cleanly with an error if not on a TTY.
 pub fn run_tui(initial_path: Option<PathBuf>, mode: InvestigationMode) -> io::Result<()> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         return Err(io::Error::other(
             "interactive TUI requires a terminal (TTY); pass a path to run non-interactively",
         ));
     }
-    let guard = TerminalGuard::enter()?;
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let _cleanup = TerminalCleanup;
+
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
     let mut app = App::new(initial_path, mode);
     while !app.should_quit {
-        let (w, h) = guard.size();
-        let frame = app.render_frame(w, h);
-        guard.render(&frame)?;
-        match guard.read_key()? {
-            Key::None => {}
-            k => app.handle_key(k),
+        terminal.draw(|f| app.render(f))?;
+        if event::poll(Duration::from_millis(100))?
+            && let Event::Key(key) = event::read()?
+        {
+            app.handle_key_event(key);
         }
     }
     Ok(())
@@ -782,23 +883,39 @@ pub fn run_tui(initial_path: Option<PathBuf>, mode: InvestigationMode) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
 
     #[test]
     fn renders_home_at_80x24_without_panic() {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
         let mut app = App::new(None, InvestigationMode::Default);
-        let frame = app.render_frame(80, 24);
-        assert!(frame.contains("VIEWPOINT"));
-        assert!(frame.contains("GOD'S EYE"));
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let text = buffer_text(&terminal);
+        assert!(text.contains("VIEWPOINT"));
+        assert!(text.contains("GOD'S EYE"));
     }
 
     #[test]
     fn handles_navigation_and_quit_keys() {
         let mut app = App::new(None, InvestigationMode::Default);
-        app.handle_key(Key::Char('b'));
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('b')));
         assert_eq!(app.screen, Screen::Browser);
-        app.handle_key(Key::Char('d'));
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('d')));
         assert_eq!(app.mode, InvestigationMode::Deep);
-        app.handle_key(Key::Char('q'));
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('q')));
         assert!(app.should_quit);
     }
 }

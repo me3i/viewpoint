@@ -26,8 +26,17 @@ crc32fast = "1.5"
 base64 = "0.21"
 regex = "1.13"
 memchr = "2.8"
-libc = "0.2"
-terminal_size = "0.4"
+sha2 = "0.11"
+md-5 = "0.11"
+sha1 = "0.11"
+sha3 = "0.12"
+blake2 = "0.11"
+blake3 = "1.8"
+hmac = "0.13"
+ratatui = "0.30"
+crossterm = "0.29"
+clap = { version = "4.6", features = ["derive"] }
+rusqlite = "0.44"
 viewpoint-core = { path = "crates/viewpoint-core" }
 viewpoint-analyzers = { path = "crates/viewpoint-analyzers" }
 viewpoint-report = { path = "crates/viewpoint-report" }
