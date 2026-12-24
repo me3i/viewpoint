@@ -191,6 +191,95 @@ fn analyze_elf(data: &[u8], out: &mut AnalyzerOutput) {
                 children: Vec::new(),
             });
         }
+    } else if class == 1 && data.len() >= 52 {
+        let entry = read_u32(24).unwrap_or(0);
+        let shoff = read_u32(32).unwrap_or(0) as usize;
+        let shentsize = read_u16(46).unwrap_or(0) as usize;
+        let shnum = read_u16(48).unwrap_or(0) as usize;
+        let shstrndx = read_u16(50).unwrap_or(0) as usize;
+
+        out.metadata.push(MetadataEntry {
+            group: "elf".to_string(),
+            key: "entry_point".to_string(),
+            value: format!("0x{entry:x}"),
+            offset: Some(24),
+        });
+
+        let shstr_off = if shstrndx < shnum && shentsize >= 40 {
+            let e = shoff.saturating_add(shstrndx.saturating_mul(shentsize));
+            read_u32(e + 16).map(|v| v as usize)
+        } else {
+            None
+        };
+
+        for i in 0..shnum.min(128) {
+            if shentsize < 40 {
+                break;
+            }
+            let e = shoff.saturating_add(i.saturating_mul(shentsize));
+            if e + 40 > data.len() {
+                break;
+            }
+            let name_off = read_u32(e).unwrap_or(0) as usize;
+            let flags = read_u32(e + 8).unwrap_or(0);
+            let s_off = read_u32(e + 16).unwrap_or(0) as usize;
+            let s_size = read_u32(e + 20).unwrap_or(0) as usize;
+            let s_name = shstr_off
+                .and_then(|so| data.get(so.saturating_add(name_off)..))
+                .map(read_cstr)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("section_{i}"));
+
+            let is_w = (flags & 0x1) != 0;
+            let is_x = (flags & 0x4) != 0;
+            let ent = if s_size > 0 && s_off.saturating_add(s_size) <= data.len() {
+                shannon_entropy(&data[s_off..s_off + s_size.min(65536)])
+            } else {
+                0.0
+            };
+
+            if is_w && is_x {
+                out.findings.push(FindingDraft {
+                    title: format!("ELF writable+executable section '{s_name}'"),
+                    category: "binary_security".to_string(),
+                    severity: Severity::High,
+                    confidence: Confidence::Confirmed,
+                    status: EvidenceStatus::Confirmed,
+                    description: "Section has both SHF_WRITE and SHF_EXECINSTR flags.".to_string(),
+                    evidence: format!("flags=0x{flags:x}, offset=0x{s_off:x}"),
+                    offset: Some(s_off as u64),
+                    extraction_hint: None,
+                });
+            }
+            if ent >= 7.4 && s_size >= 512 {
+                out.findings.push(FindingDraft {
+                    title: format!("High-entropy ELF section '{s_name}'"),
+                    category: "binary_packing".to_string(),
+                    severity: Severity::Medium,
+                    confidence: Confidence::High,
+                    status: EvidenceStatus::Heuristic,
+                    description: format!(
+                        "Section entropy is {ent:.3} bits/byte (possible packed/encrypted code or data)."
+                    ),
+                    evidence: format!("size={s_size}, entropy={ent:.3}"),
+                    offset: Some(s_off as u64),
+                    extraction_hint: None,
+                });
+            }
+
+            out.structure.push(StructureNode {
+                name: s_name,
+                offset: s_off as u64,
+                size: s_size as u64,
+                detail: format!(
+                    "flags={}{} ent={ent:.2}",
+                    if is_w { "W" } else { "-" },
+                    if is_x { "X" } else { "-" }
+                ),
+                status: Some("valid".to_string()),
+                children: Vec::new(),
+            });
+        }
     }
 }
 
@@ -359,5 +448,60 @@ mod tests {
         let out = BinaryAnalyzer.analyze(&ctx);
         assert!(out.metadata.iter().any(|m| m.value.contains("x86-64")));
         assert!(out.metadata.iter().any(|m| m.value == "0x401000"));
+    }
+
+    #[test]
+    fn parses_elf32_section_headers_and_rwx_flag() {
+        // ELF32 header (52B) + shstrtab (16B at 0x40) + 2 section headers (80B at 0x60)
+        let mut elf = vec![0u8; 0xB0];
+        elf[0..4].copy_from_slice(b"\x7FELF");
+        elf[4] = 1; // 32-bit
+        elf[5] = 1; // LE
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // EXEC
+        elf[18..20].copy_from_slice(&0x03u16.to_le_bytes()); // x86
+        elf[24..28].copy_from_slice(&0x0804_8000u32.to_le_bytes()); // entry
+        elf[32..36].copy_from_slice(&0x60u32.to_le_bytes()); // e_shoff
+        elf[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
+        elf[48..50].copy_from_slice(&2u16.to_le_bytes()); // e_shnum
+        elf[50..52].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+
+        // shstrtab at 0x40: "\0.rwx\0.shstrtab\0"
+        elf[0x40..0x50].copy_from_slice(b"\0.rwx\0.shstrtab\0");
+
+        // Section 0: .rwx (offset 0x40, size 4, flags W|X = 0x5)
+        let s0 = 0x60;
+        elf[s0..s0 + 4].copy_from_slice(&1u32.to_le_bytes()); // sh_name
+        elf[s0 + 8..s0 + 12].copy_from_slice(&0x5u32.to_le_bytes()); // SHF_WRITE | SHF_EXECINSTR
+        elf[s0 + 16..s0 + 20].copy_from_slice(&0x40u32.to_le_bytes()); // sh_offset
+        elf[s0 + 20..s0 + 24].copy_from_slice(&4u32.to_le_bytes()); // sh_size
+
+        // Section 1: .shstrtab (offset 0x40, size 16)
+        let s1 = 0x88;
+        elf[s1..s1 + 4].copy_from_slice(&6u32.to_le_bytes()); // sh_name
+        elf[s1 + 16..s1 + 20].copy_from_slice(&0x40u32.to_le_bytes()); // sh_offset
+        elf[s1 + 20..s1 + 24].copy_from_slice(&16u32.to_le_bytes()); // sh_size
+
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&elf, "a32.elf");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "a32.elf",
+            data: &elf,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = BinaryAnalyzer.analyze(&ctx);
+        assert!(out.metadata.iter().any(|m| m.value == "ELF32"));
+        assert!(out.metadata.iter().any(|m| m.value == "0x8048000"));
+        assert!(out.structure.iter().any(|s| s.name == ".rwx"));
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.title.contains("writable+executable") && f.title.contains(".rwx"))
+        );
     }
 }
