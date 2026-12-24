@@ -687,3 +687,200 @@ fn end_to_end_png_with_appended_gzip_flag() {
             .collect::<Vec<_>>()
     );
 }
+
+fn build_multi_entry_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for &(name, body) in entries {
+            w.start_file(name, opts).expect("start file");
+            w.write_all(body).expect("write body");
+        }
+        w.finish().expect("finish zip");
+    }
+    cursor.into_inner()
+}
+
+#[test]
+fn clean_multi_entry_zip_containers_have_no_high_findings() {
+    type ZipEntry<'a> = (&'a str, &'a [u8]);
+    let engine = default_engine();
+    let samples: &[(&str, &[ZipEntry<'_>])] = &[
+        (
+            "report.docx",
+            &[
+                ("[Content_Types].xml", b"<Types/>"),
+                ("_rels/.rels", b"<Relationships/>"),
+                ("word/document.xml", b"<w:document>hello</w:document>"),
+            ],
+        ),
+        (
+            "sheet.xlsx",
+            &[
+                ("[Content_Types].xml", b"<Types/>"),
+                ("_rels/.rels", b"<Relationships/>"),
+                ("xl/workbook.xml", b"<workbook/>"),
+            ],
+        ),
+        (
+            "deck.pptx",
+            &[
+                ("[Content_Types].xml", b"<Types/>"),
+                ("_rels/.rels", b"<Relationships/>"),
+                ("ppt/presentation.xml", b"<presentation/>"),
+            ],
+        ),
+        (
+            "book.epub",
+            &[
+                ("mimetype", b"application/epub+zip"),
+                ("META-INF/container.xml", b"<container/>"),
+                ("OEBPS/content.opf", b"<package/>"),
+            ],
+        ),
+        (
+            "app.jar",
+            &[
+                ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n"),
+                (
+                    "com/example/Main.class",
+                    b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+                ),
+                ("config.txt", b"mode=release\n"),
+            ],
+        ),
+        (
+            "archive.zip",
+            &[
+                ("one.txt", b"first entry"),
+                ("two.txt", b"second entry"),
+                ("three.txt", b"third entry"),
+            ],
+        ),
+    ];
+
+    for &(filename, entries) in samples {
+        let data = build_multi_entry_zip(entries);
+        let report =
+            engine.investigate_bytes(filename, None, data, InvestigationMode::Default, None, None);
+        let high_findings: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.severity >= viewpoint_core::Severity::High)
+            .collect();
+        assert!(
+            high_findings.is_empty(),
+            "{filename} should have 0 high findings, got: {:?}",
+            high_findings
+                .iter()
+                .map(|f| (&f.title, f.offset))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !report
+                .unresolved
+                .iter()
+                .any(|u| u.reason.contains("Central Directory missing")),
+            "{filename} reported false Central Directory missing: {:?}",
+            report.unresolved
+        );
+    }
+}
+
+#[test]
+fn png_with_appended_multi_entry_zip_skips_internal_entry_headers() {
+    let png = build_minimal_png();
+    let trail_off = png.len() as u64;
+    let multi_zip = build_multi_entry_zip(&[
+        ("a.txt", b"first"),
+        ("b.txt", b"second"),
+        ("c.txt", b"third"),
+    ]);
+    let mut blob = png;
+    blob.extend_from_slice(&multi_zip);
+
+    let engine = default_engine();
+    let report = engine.investigate_bytes(
+        "clean_poly.png",
+        None,
+        blob,
+        InvestigationMode::Default,
+        None,
+        None,
+    );
+
+    let embedded_zips: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.title.contains("Embedded ZIP archive"))
+        .collect();
+    assert_eq!(
+        embedded_zips.len(),
+        1,
+        "expected only 1 ZIP finding at offset {trail_off}, got: {:?}",
+        embedded_zips
+            .iter()
+            .map(|f| (&f.title, f.offset))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(embedded_zips[0].offset, Some(trail_off));
+    assert!(
+        !report
+            .unresolved
+            .iter()
+            .any(|u| u.reason.contains("Central Directory missing")),
+        "unexpected Central Directory missing error: {:?}",
+        report.unresolved
+    );
+}
+
+#[test]
+fn detects_separate_zip_appended_after_multi_entry_docx() {
+    let docx = build_multi_entry_zip(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", b"<Relationships/>"),
+        ("word/document.xml", b"<w:document>ok</w:document>"),
+    ]);
+    let second_off = docx.len() as u64;
+    let hidden_zip = build_multi_entry_zip(&[
+        ("hidden1.txt", b"secret one"),
+        ("hidden2.txt", b"secret two"),
+    ]);
+    let mut blob = docx;
+    blob.extend_from_slice(&hidden_zip);
+
+    let engine = default_engine();
+    let report = engine.investigate_bytes(
+        "poly.docx",
+        None,
+        blob,
+        InvestigationMode::Default,
+        None,
+        None,
+    );
+
+    let embedded_zips: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.title.contains("Embedded ZIP archive"))
+        .collect();
+    assert_eq!(
+        embedded_zips.len(),
+        1,
+        "expected exactly 1 appended ZIP finding at offset {second_off}, got: {:?}",
+        embedded_zips
+            .iter()
+            .map(|f| (&f.title, f.offset))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(embedded_zips[0].offset, Some(second_off));
+    assert!(
+        report
+            .artifacts
+            .iter()
+            .any(|a| a.name.contains("hidden1.txt")),
+        "expected appended ZIP entries to be extracted"
+    );
+}

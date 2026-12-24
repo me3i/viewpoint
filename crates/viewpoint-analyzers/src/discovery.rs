@@ -90,13 +90,78 @@ impl Analyzer for DiscoveryAnalyzer {
         };
         let max_carve_len = 8 * 1024 * 1024usize;
         let mut carved = 0usize;
+        let mut covered_zip_ranges: Vec<(usize, usize)> = Vec::new();
+
+        // If the artifact itself is a ZIP-based container (ZIP, DOCX, XLSX, PPTX, EPUB, JAR),
+        // record its own byte span so its entry local headers are never carved as embedded ZIPs.
+        if data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") {
+            let root_end = find_valid_zip_end(data, 0, data.len())
+                .unwrap_or_else(|| find_carve_end(data, 0, "zip", max_carve_len));
+            if root_end > 22 {
+                covered_zip_ranges.push((0, root_end));
+            }
+        }
+
+        // Pre-compute spans of ZIP archives appended inside the file (e.g. PNG + multi-entry ZIP)
+        // so subsequent entry headers inside the same ZIP aren't carved separately, while a second
+        // genuinely separate ZIP appended after it is still detected.
+        for off in memmem::find_iter(data, b"PK\x03\x04") {
+            if off == 0 {
+                continue;
+            }
+            if covered_zip_ranges.iter().any(|&(s, e)| off >= s && off < e) {
+                continue;
+            }
+            if !validate_hit(data, off, "zip") {
+                continue;
+            }
+            if let Some(end) = find_valid_zip_end(data, off, max_carve_len) {
+                let slice = &data[off..end];
+                if carved < max_carves && end > off + 4 {
+                    let name = format!("{}.carved_zip_{off}.zip", ctx.name);
+                    out.findings.push(FindingDraft {
+                        title: format!("Embedded ZIP archive at offset 0x{off:x}"),
+                        category: "embedded".to_string(),
+                        severity: Severity::High,
+                        confidence: Confidence::High,
+                        status: EvidenceStatus::Extracted,
+                        description: format!(
+                            "Discovered embedded ZIP signature at offset {off} ({} bytes carved).",
+                            slice.len()
+                        ),
+                        evidence: format!("magic=zip, offset=0x{off:x}"),
+                        offset: Some(off as u64),
+                        extraction_hint: Some(name.clone()),
+                    });
+                    out.extracted.push(ExtractedArtifact {
+                        name,
+                        data: slice.to_vec(),
+                        step: TransformationStep {
+                            method: "carve_zip".to_string(),
+                            detail: format!("Carved embedded zip at offset 0x{off:x}"),
+                            offset: Some(off as u64),
+                            length: Some(slice.len() as u64),
+                        },
+                        is_decode_step: false,
+                    });
+                    carved += 1;
+                }
+                covered_zip_ranges.push((off, end));
+            }
+        }
 
         for spec in SIGNATURES {
+            if spec.id == "zip" {
+                continue;
+            }
             if carved >= max_carves {
                 break;
             }
             for off in memmem::find_iter(data, spec.magic) {
                 if off == 0 {
+                    continue;
+                }
+                if covered_zip_ranges.iter().any(|&(s, e)| off >= s && off < e) {
                     continue;
                 }
                 if carved >= max_carves {
@@ -181,6 +246,48 @@ fn validate_hit(data: &[u8], off: usize, id: &str) -> bool {
         "xz" => rem.len() >= 24 && rem[6] == 0x00 && (rem[7] & 0xF0) == 0x00,
         _ => rem.len() >= 16,
     }
+}
+
+/// Locate the end offset of a structurally valid ZIP archive starting at `start`.
+/// Walks EOCDs (`PK\x05\x06`) forward so back-to-back concatenated ZIPs stop at the first archive.
+fn find_valid_zip_end(data: &[u8], start: usize, max_len: usize) -> Option<usize> {
+    let max_end = data.len().min(start.saturating_add(max_len));
+    let slice = &data[start..max_end];
+    for rel in memmem::find_iter(slice, b"PK\x05\x06") {
+        if rel + 22 > slice.len() {
+            continue;
+        }
+        let cd_size = u32::from_le_bytes([
+            slice[rel + 12],
+            slice[rel + 13],
+            slice[rel + 14],
+            slice[rel + 15],
+        ]) as usize;
+        let cd_off = u32::from_le_bytes([
+            slice[rel + 16],
+            slice[rel + 17],
+            slice[rel + 18],
+            slice[rel + 19],
+        ]) as usize;
+        let comment_len = u16::from_le_bytes([slice[rel + 20], slice[rel + 21]]) as usize;
+        let Some(end_rel) = rel.checked_add(22).and_then(|v| v.checked_add(comment_len)) else {
+            continue;
+        };
+        if end_rel > slice.len() {
+            continue;
+        }
+        // Normal ZIP: cd_off is relative to `start`.
+        let rel_ok = cd_off.checked_add(cd_size) == Some(rel)
+            && (cd_size == 0 || slice.get(cd_off..cd_off + 4) == Some(b"PK\x01\x02"));
+        // Polyglot ZIP: cd_off may be relative to file offset 0.
+        let abs_ok = start > 0
+            && cd_off.checked_add(cd_size) == start.checked_add(rel)
+            && (cd_size == 0 || data.get(cd_off..cd_off + 4) == Some(b"PK\x01\x02"));
+        if rel_ok || abs_ok {
+            return Some(start + end_rel);
+        }
+    }
+    None
 }
 
 fn find_carve_end(data: &[u8], off: usize, id: &str, max_len: usize) -> usize {
