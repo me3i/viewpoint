@@ -142,6 +142,7 @@ impl Engine {
 
         let mut queue: VecDeque<QueuedItem> = VecDeque::new();
         let mut seen_hashes: HashSet<String> = HashSet::new();
+        let mut queued_hashes: HashSet<String> = HashSet::new();
         let mut artifacts: Vec<ArtifactRecord> = Vec::new();
         let mut findings: Vec<Finding> = Vec::new();
         let mut unresolved: Vec<UnresolvedItem> = Vec::new();
@@ -192,7 +193,12 @@ impl Engine {
                 continue;
             }
 
-            let identification = identify(&item.data, &item.name);
+            let mut identification = identify(&item.data, &item.name);
+            // Derived artifacts use generated names (e.g. `foo.png.trailing_at_123`, `stdin.base64`),
+            // so extension mismatch is only meaningful on the root artifact.
+            if item.depth > 0 {
+                identification.extension_mismatch = None;
+            }
             let entropy = entropy_profile(&item.data);
             let strings = extract_strings(&item.data, 4, limits.max_strings_per_artifact);
             let text_preview = if crate::identify::is_mostly_printable_utf8(
@@ -273,7 +279,10 @@ impl Engine {
                 });
                 next_finding_num += 1;
             }
-            if entropy.overall >= 7.5 && item.data.len() >= 256 {
+            if entropy.overall >= 7.5
+                && item.data.len() >= 256
+                && !is_normally_compressed_format(&identification.primary.id)
+            {
                 findings.push(Finding {
                     id: format!("F{:04}", next_finding_num),
                     artifact_id: item.id.clone(),
@@ -447,9 +456,9 @@ impl Engine {
                         continue;
                     }
 
-                    // Avoid queueing exact duplicates already seen (cycle prevention).
+                    // Avoid queueing exact duplicates already seen or queued (cycle/dedup prevention).
                     let child_sha = crate::hash::sha256_hex(&child.data);
-                    if seen_hashes.contains(&child_sha) {
+                    if seen_hashes.contains(&child_sha) || !queued_hashes.insert(child_sha) {
                         continue;
                     }
 
@@ -552,16 +561,88 @@ fn push_unique(vec: &mut Vec<String>, item: String) {
     }
 }
 
+fn is_normally_compressed_format(id: &str) -> bool {
+    matches!(
+        id,
+        "png"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "avif"
+            | "heic"
+            | "zip"
+            | "gzip"
+            | "bzip2"
+            | "xz"
+            | "zstd"
+            | "7z"
+            | "rar"
+            | "cab"
+            | "mp4"
+            | "mkv"
+            | "avi"
+            | "mov"
+            | "webm"
+            | "mp3"
+            | "m4a"
+            | "ogg"
+            | "flac"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "epub"
+            | "jar"
+    )
+}
+
 fn deduplicate_and_rank_findings(findings: &mut Vec<Finding>) {
-    let mut seen: HashSet<(String, String, Option<u64>, String)> = HashSet::new();
-    findings.retain(|f| {
-        seen.insert((
+    // Merge findings targeting the same artifact, offset, and non-empty evidence
+    // (as well as exact (artifact, title, offset, evidence) duplicates).
+    let mut merged: Vec<Finding> = Vec::with_capacity(findings.len());
+    let mut by_data: BTreeMap<(String, u64, String), usize> = BTreeMap::new();
+    let mut exact_seen: HashSet<(String, String, Option<u64>, String)> = HashSet::new();
+
+    for f in findings.drain(..) {
+        if !exact_seen.insert((
             f.artifact_id.0.clone(),
             f.title.clone(),
             f.offset,
             f.evidence.clone(),
-        ))
-    });
+        )) {
+            continue;
+        }
+        if let Some(off) = f.offset
+            && !f.evidence.is_empty()
+        {
+            let key = (f.artifact_id.0.clone(), off, f.evidence.clone());
+            if let Some(&idx) = by_data.get(&key) {
+                let existing = &mut merged[idx];
+                if f.severity > existing.severity {
+                    existing.severity = f.severity;
+                }
+                if f.confidence > existing.confidence {
+                    existing.confidence = f.confidence;
+                }
+                if existing.extraction_ref.is_none() {
+                    existing.extraction_ref = f.extraction_ref;
+                }
+                if !existing.analyzer.split('+').any(|a| a == f.analyzer) {
+                    existing.analyzer.push('+');
+                    existing.analyzer.push_str(&f.analyzer);
+                }
+                if existing.title != f.title && !existing.description.contains(&f.title) {
+                    existing.description.push_str(" Also noted: ");
+                    existing.description.push_str(&f.title);
+                    existing.description.push('.');
+                }
+                continue;
+            }
+            by_data.insert(key, merged.len());
+        }
+        merged.push(f);
+    }
+    *findings = merged;
 
     findings.sort_by(|a, b| {
         let a_fact = matches!(
@@ -606,16 +687,13 @@ fn build_summary(
 
     let mut what_is_inside = Vec::new();
     if artifacts.len() > 1 {
-        for a in &artifacts[1..artifacts.len().min(21)] {
-            let chain = a
-                .transformation_chain
-                .last()
-                .map(|s| s.method.as_str())
-                .unwrap_or("extracted");
-            what_is_inside.push(format!(
-                "{} {} ({}, {} bytes via {})",
-                a.id, a.name, a.identification.primary.label, a.size, chain
-            ));
+        let mut children_by_parent: BTreeMap<&str, Vec<&ArtifactRecord>> = BTreeMap::new();
+        for a in &artifacts[1..] {
+            let parent = a.parent_id.as_ref().map_or("", |p| p.0.as_str());
+            children_by_parent.entry(parent).or_default().push(a);
+        }
+        if let Some(root) = artifacts.first() {
+            append_tree_lines(&root.id.0, "", &children_by_parent, &mut what_is_inside, 20);
         }
         if artifacts.len() > 21 {
             what_is_inside.push(format!(
@@ -660,5 +738,178 @@ fn build_summary(
         what_is_inside,
         what_is_suspicious,
         what_could_not_be_opened,
+    }
+}
+
+fn append_tree_lines(
+    parent_id: &str,
+    prefix: &str,
+    children: &BTreeMap<&str, Vec<&ArtifactRecord>>,
+    out: &mut Vec<String>,
+    limit: usize,
+) {
+    let Some(kids) = children.get(parent_id) else {
+        return;
+    };
+    for (idx, a) in kids.iter().enumerate() {
+        if out.len() >= limit {
+            return;
+        }
+        let is_last = idx + 1 == kids.len();
+        let branch = if is_last { "└── " } else { "├── " };
+        let chain = a
+            .transformation_chain
+            .last()
+            .map(|s| s.method.as_str())
+            .unwrap_or("extracted");
+        out.push(format!(
+            "{prefix}{branch}{} {} ({}, {} bytes via {})",
+            a.id, a.name, a.identification.primary.label, a.size, chain
+        ));
+        let next_prefix = if is_last {
+            format!("{prefix}    ")
+        } else {
+            format!("{prefix}│   ")
+        };
+        append_tree_lines(&a.id.0, &next_prefix, children, out, limit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ExtractedArtifact, FindingDraft, TransformationStep};
+
+    struct DuplicateChildAnalyzer {
+        id: &'static str,
+        payload: Vec<u8>,
+        child_name: &'static str,
+    }
+
+    impl Analyzer for DuplicateChildAnalyzer {
+        fn name(&self) -> &'static str {
+            self.id
+        }
+
+        fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
+            ctx.depth == 0
+        }
+
+        fn analyze(&self, _ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
+            let mut out = AnalyzerOutput::default();
+            out.extracted.push(ExtractedArtifact {
+                name: self.child_name.to_string(),
+                data: self.payload.clone(),
+                step: TransformationStep {
+                    method: self.id.to_string(),
+                    detail: "test extract".to_string(),
+                    offset: Some(10),
+                    length: Some(self.payload.len() as u64),
+                },
+                is_decode_step: false,
+            });
+            out.findings.push(FindingDraft {
+                title: format!("Finding from {}", self.id),
+                category: "test".to_string(),
+                severity: if self.id == "b_dup" {
+                    Severity::High
+                } else {
+                    Severity::Low
+                },
+                confidence: Confidence::High,
+                status: EvidenceStatus::Confirmed,
+                description: "Same offset & evidence".to_string(),
+                evidence: "SHARED_BYTES".to_string(),
+                offset: Some(10),
+                extraction_hint: None,
+            });
+            out
+        }
+    }
+
+    #[test]
+    fn dedups_queued_children_merges_findings_and_builds_tree() {
+        // Derived child starts with PNG magic but has `.txt` extension -> no mismatch!
+        let child_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        let mut reg = AnalyzerRegistry::new();
+        reg.register(DuplicateChildAnalyzer {
+            id: "a_dup",
+            payload: child_png.clone(),
+            child_name: "derived.txt",
+        });
+        reg.register(DuplicateChildAnalyzer {
+            id: "b_dup",
+            payload: child_png,
+            child_name: "derived_copy.txt",
+        });
+        let engine = Engine::new(reg);
+        let report = engine.investigate_bytes(
+            "root.bin",
+            None,
+            b"root payload".to_vec(),
+            InvestigationMode::Default,
+            None,
+            None,
+        );
+
+        // Two analyzers emitted identical child bytes -> only 1 child queued/analyzed!
+        assert_eq!(report.artifacts.len(), 2);
+        // No extension mismatch on derived artifact with generated `.txt` name!
+        assert!(
+            report.artifacts[1]
+                .identification
+                .extension_mismatch
+                .is_none()
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.title == "File extension mismatch")
+        );
+        // Findings for the same offset + evidence were merged into one High finding!
+        let shared: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| f.evidence == "SHARED_BYTES")
+            .collect();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].severity, Severity::High);
+        assert!(shared[0].analyzer.contains("a_dup") && shared[0].analyzer.contains("b_dup"));
+        // Summary uses parent/child tree connector.
+        assert!(
+            report
+                .summary
+                .what_is_inside
+                .iter()
+                .any(|l| l.starts_with("└── A0002"))
+        );
+    }
+
+    #[test]
+    fn suppresses_high_entropy_finding_for_compressed_png() {
+        // Pseudo-random bytes >= 256 prefixed with PNG magic -> identified as PNG, high entropy.
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        let mut state: u32 = 0x1234_5678;
+        for _ in 0..1024 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            png.push((state >> 16) as u8);
+        }
+        let engine = Engine::new(AnalyzerRegistry::new());
+        let report = engine.investigate_bytes(
+            "photo.png",
+            None,
+            png,
+            InvestigationMode::Default,
+            None,
+            None,
+        );
+        assert!(report.artifacts[0].entropy.overall >= 7.5);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.title == "High overall entropy")
+        );
     }
 }
