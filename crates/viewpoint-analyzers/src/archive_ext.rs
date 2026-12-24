@@ -1,15 +1,23 @@
 use std::io::{self, BufReader, Cursor, Read, Write};
 
 use viewpoint_core::{
-    AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact, FindingDraft, MetadataEntry,
-    Severity, StructureNode, TransformationStep, UnresolvedDraft,
+    AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact, FindingDraft, InvestigationMode,
+    MetadataEntry, Severity, StructureNode, TransformationStep, UnresolvedDraft,
 };
 
 const MAX_ZSTD_BLOCKS: usize = 4096;
-const MAX_ZSTD_DECOMPRESS: usize = 8 * 1024 * 1024;
 const MAX_ZSTD_WINDOW: u64 = 16 * 1024 * 1024;
-const MAX_DECOMPRESS_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TOTAL_EXTRACT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DECOMPRESS_DEFAULT: usize = 8 * 1024 * 1024;
+const MAX_DECOMPRESS_DEEP: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_EXTRACT_DEFAULT: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_EXTRACT_DEEP: usize = 128 * 1024 * 1024;
+
+fn decompress_limits(mode: InvestigationMode) -> (usize, usize) {
+    match mode {
+        InvestigationMode::Default => (MAX_DECOMPRESS_DEFAULT, MAX_TOTAL_EXTRACT_DEFAULT),
+        InvestigationMode::Deep => (MAX_DECOMPRESS_DEEP, MAX_TOTAL_EXTRACT_DEEP),
+    }
+}
 const MAX_ARCHIVE_ENTRIES: usize = 256;
 const MAX_BOMB_RATIO: u64 = 100;
 const MAX_BOMB_MIN_OUTPUT: usize = 1024 * 1024;
@@ -107,8 +115,16 @@ impl Write for BoundedWriter {
 fn record_bounded_error(format: &str, err: BoundedError, out: &mut AnalyzerOutput) {
     match err {
         BoundedError::SizeLimit(limit) => {
+            let hint = if limit <= MAX_DECOMPRESS_DEFAULT {
+                " (rerun with --deep to raise to 32 MiB)"
+            } else {
+                ""
+            };
             out.unresolved.push(UnresolvedDraft {
-                reason: format!("{format} decompression exceeded {limit}-byte safety limit."),
+                reason: format!(
+                    "{format} decompression exceeded {} MiB ({limit}-byte) safety limit{hint}.",
+                    limit / (1024 * 1024)
+                ),
                 offset: Some(0),
                 limit_hit: true,
             });
@@ -220,18 +236,29 @@ pub fn is_7z(data: &[u8]) -> bool {
 
 /// Dispatch to the matching BZIP2, XZ, Zstandard, 7z, RAR, or CAB analyzer.
 pub fn analyze_extended_archive(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+    analyze_extended_archive_with_mode(data, root_name, InvestigationMode::Default, out);
+}
+
+/// Dispatch to the matching extended archive analyzer with mode-appropriate size limits.
+pub fn analyze_extended_archive_with_mode(
+    data: &[u8],
+    root_name: &str,
+    mode: InvestigationMode,
+    out: &mut AnalyzerOutput,
+) {
+    let (max_decomp, max_total) = decompress_limits(mode);
     if is_bzip2(data) {
-        analyze_bzip2(data, root_name, out);
+        analyze_bzip2(data, root_name, max_decomp, out);
     } else if is_xz(data) {
-        analyze_xz(data, root_name, out);
+        analyze_xz(data, root_name, max_decomp, out);
     } else if is_zstd(data) {
-        analyze_zstd(data, root_name, out);
+        analyze_zstd(data, root_name, max_decomp, out);
     } else if is_7z(data) {
-        analyze_7z(data, root_name, out);
+        analyze_7z(data, root_name, max_decomp, max_total, out);
     } else if is_rar(data) {
         analyze_rar(data, out);
     } else if is_cab(data) {
-        analyze_cab(data, root_name, out);
+        analyze_cab(data, root_name, max_decomp, max_total, out);
     }
 }
 
@@ -264,7 +291,13 @@ fn analyze_rar(data: &[u8], out: &mut AnalyzerOutput) {
     });
 }
 
-fn analyze_cab(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+fn analyze_cab(
+    data: &[u8],
+    root_name: &str,
+    max_decomp: usize,
+    max_total: usize,
+    out: &mut AnalyzerOutput,
+) {
     let cb_cabinet = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
     let ver_minor = data[24];
     let ver_major = data[25];
@@ -350,17 +383,15 @@ fn analyze_cab(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
             });
             continue;
         }
-        if total_extracted >= MAX_TOTAL_EXTRACT_BYTES {
+        if total_extracted >= max_total {
             out.unresolved.push(UnresolvedDraft {
-                reason: format!(
-                    "CAB total extraction limit reached ({MAX_TOTAL_EXTRACT_BYTES} bytes)."
-                ),
+                reason: format!("CAB total extraction limit reached ({max_total} bytes)."),
                 offset: None,
                 limit_hit: true,
             });
             break;
         }
-        let max_this = MAX_DECOMPRESS_BYTES.min(MAX_TOTAL_EXTRACT_BYTES - total_extracted);
+        let max_this = max_decomp.min(max_total - total_extracted);
         if declared_size > max_this as u64 {
             out.unresolved.push(UnresolvedDraft {
                 reason: format!(
@@ -400,7 +431,7 @@ fn analyze_cab(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
 }
 
 /// Parse BZIP2 stream header, block magic, and optional stream trailer CRC32.
-fn analyze_bzip2(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+fn analyze_bzip2(data: &[u8], root_name: &str, max_decomp: usize, out: &mut AnalyzerOutput) {
     let level = data[3] - b'0';
     let block_size_kib = u32::from(level) * 100;
     out.metadata.push(MetadataEntry {
@@ -497,7 +528,7 @@ fn analyze_bzip2(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
     }
 
     let reader = bzip2_rs::DecoderReader::new(Cursor::new(data));
-    match read_bounded(reader, data.len(), MAX_DECOMPRESS_BYTES) {
+    match read_bounded(reader, data.len(), max_decomp) {
         Ok(bytes) => {
             let child_name = strip_compressed_ext(root_name, &[".bz2", ".bzip2"], "bzip2_decoded");
             out.metadata.push(MetadataEntry {
@@ -523,7 +554,7 @@ fn analyze_bzip2(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
 }
 
 /// Parse XZ stream header, stream footer, index metadata, and verify header/footer CRC32s.
-fn analyze_xz(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+fn analyze_xz(data: &[u8], root_name: &str, max_decomp: usize, out: &mut AnalyzerOutput) {
     if data.len() < 12 {
         out.structure.push(StructureNode {
             name: "xz_header".to_string(),
@@ -722,7 +753,7 @@ fn analyze_xz(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
         });
     }
 
-    let mut writer = BoundedWriter::new(data.len(), MAX_DECOMPRESS_BYTES);
+    let mut writer = BoundedWriter::new(data.len(), max_decomp);
     let mut reader = BufReader::new(Cursor::new(data));
     match lzma_rs::xz_decompress(&mut reader, &mut writer) {
         Ok(()) => {
@@ -758,7 +789,7 @@ fn analyze_xz(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
                     out,
                 );
             } else if writer.hit_size_limit {
-                record_bounded_error("XZ", BoundedError::SizeLimit(MAX_DECOMPRESS_BYTES), out);
+                record_bounded_error("XZ", BoundedError::SizeLimit(max_decomp), out);
             } else {
                 record_bounded_error("XZ", BoundedError::Io(e.to_string()), out);
             }
@@ -780,7 +811,7 @@ fn read_xz_vli(data: &[u8], mut pos: usize) -> Option<(u64, usize)> {
 }
 
 /// Parse Zstandard frames and blocks. Fully decompresses frames made solely of Raw/RLE blocks.
-fn analyze_zstd(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+fn analyze_zstd(data: &[u8], root_name: &str, max_decomp: usize, out: &mut AnalyzerOutput) {
     let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     if (0x184D_2A50..=0x184D_2A5F).contains(&magic) {
         let skip_size = if data.len() >= 8 {
@@ -987,13 +1018,13 @@ fn analyze_zstd(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
 
         if !has_compressed_block && !exceed_limit {
             if btype == 0 {
-                if decompressed.len().saturating_add(bsize) <= MAX_ZSTD_DECOMPRESS {
+                if decompressed.len().saturating_add(bsize) <= max_decomp {
                     decompressed.extend_from_slice(&data[pos..pos + bsize]);
                 } else {
                     exceed_limit = true;
                 }
             } else if btype == 1 {
-                if decompressed.len().saturating_add(bsize) <= MAX_ZSTD_DECOMPRESS {
+                if decompressed.len().saturating_add(bsize) <= max_decomp {
                     decompressed.resize(decompressed.len() + bsize, data[pos]);
                 } else {
                     exceed_limit = true;
@@ -1055,7 +1086,7 @@ fn analyze_zstd(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
             Cursor::new(data),
             MAX_ZSTD_WINDOW,
         ) {
-            Ok(decoder) => match read_bounded(decoder, data.len(), MAX_ZSTD_DECOMPRESS) {
+            Ok(decoder) => match read_bounded(decoder, data.len(), max_decomp) {
                 Ok(bytes) => {
                     let child_name =
                         strip_compressed_ext(root_name, &[".zst", ".zstd"], "zstd_decoded");
@@ -1083,9 +1114,7 @@ fn analyze_zstd(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
         }
     } else if exceed_limit {
         out.unresolved.push(UnresolvedDraft {
-            reason: format!(
-                "Zstandard raw/RLE expansion exceeded {MAX_ZSTD_DECOMPRESS}-byte safety limit."
-            ),
+            reason: format!("Zstandard raw/RLE expansion exceeded {max_decomp}-byte safety limit."),
             offset: Some(0),
             limit_hit: true,
         });
@@ -1093,7 +1122,13 @@ fn analyze_zstd(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
 }
 
 /// Parse 7z start header, verify CRCs, inspect uncompressed Next Header & filenames if available.
-fn analyze_7z(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+fn analyze_7z(
+    data: &[u8],
+    root_name: &str,
+    max_decomp: usize,
+    max_total: usize,
+    out: &mut AnalyzerOutput,
+) {
     if data.len() < 32 {
         out.structure.push(StructureNode {
             name: "7z_start_header".to_string(),
@@ -1290,18 +1325,15 @@ fn analyze_7z(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
                     });
                     return Ok(true);
                 }
-                if total_extracted >= MAX_TOTAL_EXTRACT_BYTES {
+                if total_extracted >= max_total {
                     out.unresolved.push(UnresolvedDraft {
-                        reason: format!(
-                            "7z total extraction limit reached ({MAX_TOTAL_EXTRACT_BYTES} bytes)."
-                        ),
+                        reason: format!("7z total extraction limit reached ({max_total} bytes)."),
                         offset: None,
                         limit_hit: true,
                     });
                     return Ok(false);
                 }
-                let max_this =
-                    MAX_DECOMPRESS_BYTES.min(MAX_TOTAL_EXTRACT_BYTES - total_extracted);
+                let max_this = max_decomp.min(max_total - total_extracted);
                 match read_bounded(r, data.len(), max_this) {
                     Ok(bytes) => {
                         total_extracted = total_extracted.saturating_add(bytes.len());
@@ -1437,7 +1469,7 @@ mod tests {
         data.extend_from_slice(&[0x17, 0x72, 0x45, 0x38, 0x50, 0x90]);
         data.extend_from_slice(&0xDEADBEEFu32.to_be_bytes());
         let mut out = AnalyzerOutput::default();
-        analyze_bzip2(&data, "test.bz2", &mut out);
+        analyze_bzip2(&data, "test.bz2", MAX_DECOMPRESS_DEFAULT, &mut out);
         assert!(out.metadata.iter().any(|m| m.value.contains("900 KiB")));
         assert!(out.metadata.iter().any(|m| m.value == "0xdeadbeef"));
         assert!(!out.findings.iter().any(|f| f.severity >= Severity::High));
@@ -1466,7 +1498,7 @@ mod tests {
         xz.extend_from_slice(b"YZ");
 
         let mut out = AnalyzerOutput::default();
-        analyze_xz(&xz, "test.xz", &mut out);
+        analyze_xz(&xz, "test.xz", MAX_DECOMPRESS_DEFAULT, &mut out);
         assert!(
             out.metadata
                 .iter()
@@ -1498,7 +1530,7 @@ mod tests {
         zstd.extend_from_slice(payload);
 
         let mut out = AnalyzerOutput::default();
-        analyze_zstd(&zstd, "test.zst", &mut out);
+        analyze_zstd(&zstd, "test.zst", MAX_DECOMPRESS_DEFAULT, &mut out);
         assert!(out.extracted.iter().any(|e| e.data == payload));
         assert!(!out.findings.iter().any(|f| f.severity >= Severity::High));
     }
@@ -1531,7 +1563,13 @@ mod tests {
         arc.extend_from_slice(&next_hdr);
 
         let mut out = AnalyzerOutput::default();
-        analyze_7z(&arc, "test.7z", &mut out);
+        analyze_7z(
+            &arc,
+            "test.7z",
+            MAX_DECOMPRESS_DEFAULT,
+            MAX_TOTAL_EXTRACT_DEFAULT,
+            &mut out,
+        );
         assert!(
             out.metadata
                 .iter()
@@ -1578,7 +1616,13 @@ mod tests {
         cab[28..30].copy_from_slice(&5u16.to_le_bytes()); // files
         assert!(is_cab(&cab));
         let mut out_cab = AnalyzerOutput::default();
-        analyze_cab(&cab, "test.cab", &mut out_cab);
+        analyze_cab(
+            &cab,
+            "test.cab",
+            MAX_DECOMPRESS_DEFAULT,
+            MAX_TOTAL_EXTRACT_DEFAULT,
+            &mut out_cab,
+        );
         assert!(
             out_cab
                 .metadata

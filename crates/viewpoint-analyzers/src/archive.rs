@@ -2,16 +2,30 @@ use std::io::{Cursor, Read};
 
 use viewpoint_core::{
     Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
-    FindingDraft, MetadataEntry, Severity, StructureNode, TransformationStep, UnresolvedDraft,
+    FindingDraft, InvestigationMode, MetadataEntry, Severity, StructureNode, TransformationStep,
+    UnresolvedDraft,
 };
 
 use crate::archive_ext;
 use crate::decode::bounded_deflate;
 
 const MAX_ARCHIVE_ENTRIES: usize = 256;
-const MAX_ENTRY_EXTRACT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TOTAL_EXTRACT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ENTRY_EXTRACT_DEFAULT: usize = 8 * 1024 * 1024;
+const MAX_ENTRY_EXTRACT_DEEP: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_EXTRACT_DEFAULT: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_EXTRACT_DEEP: usize = 128 * 1024 * 1024;
 const MAX_BOMB_RATIO: u64 = 100;
+
+fn extract_limits(mode: InvestigationMode) -> (usize, usize, &'static str) {
+    match mode {
+        InvestigationMode::Default => (
+            MAX_ENTRY_EXTRACT_DEFAULT,
+            MAX_TOTAL_EXTRACT_DEFAULT,
+            " (rerun with --deep to raise to 32 MiB)",
+        ),
+        InvestigationMode::Deep => (MAX_ENTRY_EXTRACT_DEEP, MAX_TOTAL_EXTRACT_DEEP, ""),
+    }
+}
 
 /// Archive inspector & safe bounded extractor for ZIP, TAR, GZIP, BZIP2, XZ, Zstd, and 7z.
 pub struct ArchiveAnalyzer;
@@ -33,22 +47,22 @@ impl Analyzer for ArchiveAnalyzer {
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
         let mut out = AnalyzerOutput::default();
         if ctx.data.starts_with(b"PK\x03\x04") || ctx.data.starts_with(b"PK\x05\x06") {
-            analyze_zip(ctx.data, ctx.name, &mut out);
+            analyze_zip(ctx.data, ctx.name, ctx.mode, &mut out);
         } else if ctx.data.len() >= 265 && &ctx.data[257..262] == b"ustar" {
-            analyze_tar(ctx.data, ctx.name, &mut out);
+            analyze_tar(ctx.data, ctx.name, ctx.mode, &mut out);
         } else if ctx.data.starts_with(&[0x1F, 0x8B, 0x08]) {
             analyze_gzip_header(ctx.data, &mut out);
         } else if archive_ext::is_extended_archive(ctx.data) {
-            archive_ext::analyze_extended_archive(ctx.data, ctx.name, &mut out);
+            archive_ext::analyze_extended_archive_with_mode(ctx.data, ctx.name, ctx.mode, &mut out);
         }
         out
     }
 }
 
-fn analyze_zip(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+fn analyze_zip(data: &[u8], root_name: &str, mode: InvestigationMode, out: &mut AnalyzerOutput) {
     // Prefer the `zip` crate so the Central Directory, data descriptors (flags & 0x08),
     // and ZIP64 headers are handled properly.
-    if analyze_zip_central_dir(data, root_name, out) {
+    if analyze_zip_central_dir(data, root_name, mode, out) {
         return;
     }
     // Fallback to bounded local-header scanning for carved/truncated ZIPs without a valid EOCD.
@@ -58,10 +72,16 @@ fn analyze_zip(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
         offset: Some(0),
         limit_hit: false,
     });
-    analyze_zip_local_headers(data, root_name, out);
+    analyze_zip_local_headers(data, root_name, mode, out);
 }
 
-fn analyze_zip_central_dir(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) -> bool {
+fn analyze_zip_central_dir(
+    data: &[u8],
+    root_name: &str,
+    mode: InvestigationMode,
+    out: &mut AnalyzerOutput,
+) -> bool {
+    let (max_entry, max_total, deep_hint) = extract_limits(mode);
     let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) else {
         return false;
     };
@@ -174,39 +194,53 @@ fn analyze_zip_central_dir(data: &[u8], root_name: &str, out: &mut AnalyzerOutpu
 
         drop(file);
 
-        if !encrypted
-            && !is_dir
-            && comp_size > 0
-            && ratio < MAX_BOMB_RATIO
-            && uncomp_size <= MAX_ENTRY_EXTRACT_BYTES as u64
-            && total_extracted < MAX_TOTAL_EXTRACT_BYTES
-            && let Ok(entry) = archive.by_index(i)
-        {
-            let mut buf = Vec::new();
-            let cap = (MAX_ENTRY_EXTRACT_BYTES as u64).saturating_add(1);
-            if entry.take(cap).read_to_end(&mut buf).is_ok() {
-                if buf.len() > MAX_ENTRY_EXTRACT_BYTES {
-                    out.unresolved.push(UnresolvedDraft {
-                        reason: format!(
-                            "ZIP entry '{entry_name}' exceeded {MAX_ENTRY_EXTRACT_BYTES} byte extraction limit"
-                        ),
-                        offset: Some(header_off),
-                        limit_hit: true,
-                    });
-                } else {
-                    total_extracted = total_extracted.saturating_add(buf.len());
-                    let safe_name = sanitize_entry(&entry_name);
-                    out.extracted.push(ExtractedArtifact {
-                        name: format!("{root_name}.{safe_name}"),
-                        data: buf,
-                        step: TransformationStep {
-                            method: format!("zip_extract_{method}"),
-                            detail: format!("ZIP entry '{entry_name}' (central directory)"),
+        if !encrypted && !is_dir && comp_size > 0 && ratio < MAX_BOMB_RATIO {
+            if uncomp_size > max_entry as u64 {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!(
+                        "ZIP entry '{entry_name}' ({uncomp_size} bytes) exceeded {} MiB extraction limit{deep_hint}",
+                        max_entry / (1024 * 1024)
+                    ),
+                    offset: Some(header_off),
+                    limit_hit: true,
+                });
+            } else if total_extracted >= max_total {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!(
+                        "ZIP total extraction limit ({} MiB) reached before '{entry_name}'{deep_hint}",
+                        max_total / (1024 * 1024)
+                    ),
+                    offset: Some(header_off),
+                    limit_hit: true,
+                });
+            } else if let Ok(entry) = archive.by_index(i) {
+                let mut buf = Vec::new();
+                let cap = (max_entry as u64).saturating_add(1);
+                if entry.take(cap).read_to_end(&mut buf).is_ok() {
+                    if buf.len() > max_entry {
+                        out.unresolved.push(UnresolvedDraft {
+                            reason: format!(
+                                "ZIP entry '{entry_name}' exceeded {} MiB extraction limit{deep_hint}",
+                                max_entry / (1024 * 1024)
+                            ),
                             offset: Some(header_off),
-                            length: Some(comp_size),
-                        },
-                        is_decode_step: false,
-                    });
+                            limit_hit: true,
+                        });
+                    } else {
+                        total_extracted = total_extracted.saturating_add(buf.len());
+                        let safe_name = sanitize_entry(&entry_name);
+                        out.extracted.push(ExtractedArtifact {
+                            name: format!("{root_name}.{safe_name}"),
+                            data: buf,
+                            step: TransformationStep {
+                                method: format!("zip_extract_{method}"),
+                                detail: format!("ZIP entry '{entry_name}' (central directory)"),
+                                offset: Some(header_off),
+                                length: Some(comp_size),
+                            },
+                            is_decode_step: false,
+                        });
+                    }
                 }
             }
         }
@@ -227,7 +261,13 @@ fn analyze_zip_central_dir(data: &[u8], root_name: &str, out: &mut AnalyzerOutpu
     true
 }
 
-fn analyze_zip_local_headers(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+fn analyze_zip_local_headers(
+    data: &[u8],
+    root_name: &str,
+    mode: InvestigationMode,
+    out: &mut AnalyzerOutput,
+) {
+    let (max_entry, max_total, deep_hint) = extract_limits(mode);
     let mut off = 0usize;
     let mut entries = 0usize;
     let mut total_extracted = 0usize;
@@ -364,33 +404,47 @@ fn analyze_zip_local_headers(data: &[u8], root_name: &str, out: &mut AnalyzerOut
         });
 
         let is_dir = entry_name.ends_with('/');
-        if !encrypted
-            && !is_dir
-            && comp_size > 0
-            && ratio < MAX_BOMB_RATIO
-            && uncomp_size <= MAX_ENTRY_EXTRACT_BYTES as u64
-            && total_extracted < 32 * 1024 * 1024
-        {
-            let extracted_opt = match method {
-                0 => Some(payload.to_vec()),
-                8 => bounded_deflate(payload, MAX_ENTRY_EXTRACT_BYTES),
-                _ => None,
-            };
-            if let Some(bytes) = extracted_opt {
-                total_extracted = total_extracted.saturating_add(bytes.len());
-                let safe_name = sanitize_entry(&entry_name);
-                let child_name = format!("{root_name}.{safe_name}");
-                out.extracted.push(ExtractedArtifact {
-                    name: child_name,
-                    data: bytes,
-                    step: TransformationStep {
-                        method: format!("zip_extract_m{method}"),
-                        detail: format!("ZIP entry '{entry_name}'"),
-                        offset: Some(off as u64),
-                        length: Some(comp_size as u64),
-                    },
-                    is_decode_step: false,
+        if !encrypted && !is_dir && comp_size > 0 && ratio < MAX_BOMB_RATIO {
+            if uncomp_size > max_entry as u64 {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!(
+                        "ZIP entry '{entry_name}' ({uncomp_size} bytes) exceeded {} MiB extraction limit{deep_hint}",
+                        max_entry / (1024 * 1024)
+                    ),
+                    offset: Some(off as u64),
+                    limit_hit: true,
                 });
+            } else if total_extracted >= max_total {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!(
+                        "ZIP total extraction limit ({} MiB) reached before '{entry_name}'{deep_hint}",
+                        max_total / (1024 * 1024)
+                    ),
+                    offset: Some(off as u64),
+                    limit_hit: true,
+                });
+            } else {
+                let extracted_opt = match method {
+                    0 => Some(payload.to_vec()),
+                    8 => bounded_deflate(payload, max_entry),
+                    _ => None,
+                };
+                if let Some(bytes) = extracted_opt {
+                    total_extracted = total_extracted.saturating_add(bytes.len());
+                    let safe_name = sanitize_entry(&entry_name);
+                    let child_name = format!("{root_name}.{safe_name}");
+                    out.extracted.push(ExtractedArtifact {
+                        name: child_name,
+                        data: bytes,
+                        step: TransformationStep {
+                            method: format!("zip_extract_m{method}"),
+                            detail: format!("ZIP entry '{entry_name}'"),
+                            offset: Some(off as u64),
+                            length: Some(comp_size as u64),
+                        },
+                        is_decode_step: false,
+                    });
+                }
             }
         }
 
@@ -406,7 +460,8 @@ fn analyze_zip_local_headers(data: &[u8], root_name: &str, out: &mut AnalyzerOut
     });
 }
 
-fn analyze_tar(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+fn analyze_tar(data: &[u8], root_name: &str, mode: InvestigationMode, out: &mut AnalyzerOutput) {
+    let (max_entry, _max_total, deep_hint) = extract_limits(mode);
     let mut off = 0usize;
     let mut entries = 0usize;
 
@@ -472,18 +527,29 @@ fn analyze_tar(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
             children: Vec::new(),
         });
 
-        if (typeflag == b'0' || typeflag == 0) && size > 0 && size <= MAX_ENTRY_EXTRACT_BYTES {
-            out.extracted.push(ExtractedArtifact {
-                name: format!("{root_name}.{}", sanitize_entry(&name)),
-                data: data[data_start..data_end].to_vec(),
-                step: TransformationStep {
-                    method: "tar_extract".to_string(),
-                    detail: format!("TAR entry '{name}'"),
+        if (typeflag == b'0' || typeflag == 0) && size > 0 {
+            if size > max_entry {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!(
+                        "TAR entry '{name}' ({size} bytes) exceeded {} MiB extraction limit{deep_hint}",
+                        max_entry / (1024 * 1024)
+                    ),
                     offset: Some(data_start as u64),
-                    length: Some(size as u64),
-                },
-                is_decode_step: false,
-            });
+                    limit_hit: true,
+                });
+            } else {
+                out.extracted.push(ExtractedArtifact {
+                    name: format!("{root_name}.{}", sanitize_entry(&name)),
+                    data: data[data_start..data_end].to_vec(),
+                    step: TransformationStep {
+                        method: "tar_extract".to_string(),
+                        detail: format!("TAR entry '{name}'"),
+                        offset: Some(data_start as u64),
+                        length: Some(size as u64),
+                    },
+                    is_decode_step: false,
+                });
+            }
         }
 
         let padded = size.div_ceil(512).saturating_mul(512);

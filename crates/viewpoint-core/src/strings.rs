@@ -45,6 +45,18 @@ pub struct StringExtraction {
 /// Extract printable ASCII and UTF-16LE/BE strings (length >= `min_len`) and indicators.
 #[must_use]
 pub fn extract_strings(data: &[u8], min_len: usize, max_hits: usize) -> StringExtraction {
+    extract_strings_with_limit(data, min_len, max_hits, 8 * 1024 * 1024).0
+}
+
+/// Extract ASCII and UTF-16 strings with an explicit byte limit for UTF-16 scanning.
+/// Returns `(extraction, utf16_skipped)` so callers can report when the UTF-16 cap was hit.
+#[must_use]
+pub fn extract_strings_with_limit(
+    data: &[u8],
+    min_len: usize,
+    max_hits: usize,
+    max_utf16_bytes: usize,
+) -> (StringExtraction, bool) {
     let min_len = min_len.max(4);
     let mut hits = Vec::new();
     let mut total_count = 0usize;
@@ -86,8 +98,9 @@ pub fn extract_strings(data: &[u8], min_len: usize, max_hits: usize) -> StringEx
         }
     }
 
-    // UTF-16LE scan (only for reasonably sized artifacts to stay fast)
-    if data.len() <= 8 * 1024 * 1024 {
+    // UTF-16LE/BE scan (bounded by caller's limit to stay fast; report if skipped)
+    let utf16_skipped = data.len() > max_utf16_bytes;
+    if !utf16_skipped {
         scan_utf16(
             data,
             true,
@@ -108,11 +121,14 @@ pub fn extract_strings(data: &[u8], min_len: usize, max_hits: usize) -> StringEx
 
     let indicators = extract_indicators(&hits, 200);
 
-    StringExtraction {
-        total_count,
-        hits,
-        indicators,
-    }
+    (
+        StringExtraction {
+            total_count,
+            hits,
+            indicators,
+        },
+        utf16_skipped,
+    )
 }
 
 fn scan_utf16(

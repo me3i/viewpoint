@@ -17,8 +17,10 @@
 - **Engine correlation & noise fixes:** Deduplicates queued children before pushing; suppresses extension mismatch on derived artifacts; suppresses high-entropy findings on normally compressed formats; merges findings sharing `(artifact_id, offset, evidence)`; renders parent/child tree summary (`├──` / `└──`). Tested.
 - **CLI summary & safety:** Added escaped decoded text preview (neutralizing ANSI ESC / control chars), flag pattern highlighting (color-aware), `compare --out <dir>`, and `SIGINT` handler (exit code `130`). Tested.
 - **Remaining unit tests:** Added tests for `engine.rs`, `viewpoint-report` (`render_json`/`render_markdown`/`render_html`/`write_bundle`), `strings.rs` (UTF-16BE + odd-aligned UTF-16LE), `png.rs` (`zTXt`, `pHYs`, `tIME`, bad CRC), and `jpeg.rs` (SOS byte-stuffing/RST).
+- **8 MiB limit silent skips & hardcoded `--deep` caps:** Hostile review found that `strings.rs` (UTF-16), `engine.rs` (hex retention), `decode.rs` (zlib/gzip/text), `discovery.rs` (carving), `archive.rs` (ZIP CD, ZIP local fallback, TAR), `archive_ext.rs` (BZIP2/XZ/Zstd/7z/CAB), `image_ext.rs` (GIF/BMP/WebP trailing), and `document.rs` (JSON) had hardcoded 8 MiB (4 MiB text) caps that `--deep` did not raise and several skipped/truncated silently. All now raise to 32 MiB (16 MiB text) with `--deep` and emit explicit `limit_hit: true` unresolved items with a `--deep` hint when hit in default mode. Verified by `limit_8mib` and `fuzz_hostile` regression tests.
 
 ## Remaining Limitations
 - `ratatui`/`crossterm` sends DSR `\x1b[6n` on startup, which expects a terminal emulator responding with `\x1b[row;colR`.
 - Bounded decompressors in `decode.rs` reject outputs exceeding `max_out` rather than emitting truncated partial streams.
 - **RAR** archive extraction remains unsupported because RAR is proprietary and no safe pure-Rust unrar crate is used; RAR4/5 signatures are identified and reported as `unresolved`.
+- **Format gaps vs `SPEC.md`:** Dedicated analyzers for **RAW** images, **RTF**, **Markdown**, **YAML**, **CSV**, and **JAR** manifests are not yet implemented.

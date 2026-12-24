@@ -15,7 +15,7 @@ use crate::model::{
     Identification, InvestigationMode, InvestigationReport, Limits, ProgressEvent, Severity,
     SummaryAnswer, TransformationStep, UnresolvedItem,
 };
-use crate::strings::extract_strings;
+use crate::strings::extract_strings_with_limit;
 
 /// Read-only view of an artifact handed to every `Analyzer`.
 pub struct AnalyzerContext<'a> {
@@ -200,13 +200,67 @@ impl Engine {
                 identification.extension_mismatch = None;
             }
             let entropy = entropy_profile(&item.data);
-            let strings = extract_strings(&item.data, 4, limits.max_strings_per_artifact);
+            let max_utf16_bytes = match mode {
+                InvestigationMode::Default => 8 * 1024 * 1024,
+                InvestigationMode::Deep => 32 * 1024 * 1024,
+            };
+            let max_retained_bytes = match mode {
+                InvestigationMode::Default => 8 * 1024 * 1024,
+                InvestigationMode::Deep => 32 * 1024 * 1024,
+            };
+            let (strings, utf16_skipped) = extract_strings_with_limit(
+                &item.data,
+                4,
+                limits.max_strings_per_artifact,
+                max_utf16_bytes,
+            );
+            if utf16_skipped {
+                let hint = if mode == InvestigationMode::Default {
+                    " (rerun with --deep to raise to 32 MiB)"
+                } else {
+                    ""
+                };
+                let msg = format!(
+                    "UTF-16 string scan limit ({} MiB) exceeded{hint}",
+                    max_utf16_bytes / (1024 * 1024)
+                );
+                push_unique(&mut limits_hit, msg.clone());
+                unresolved.push(UnresolvedItem {
+                    artifact_id: item.id.clone(),
+                    analyzer: "strings".to_string(),
+                    reason: format!("{msg} on '{}'", item.name),
+                    offset: None,
+                    limit_hit: true,
+                });
+            }
             let text_preview = if crate::identify::is_mostly_printable_utf8(
                 &item.data[..item.data.len().min(4096)],
             ) {
                 let end = item.data.len().min(2048);
                 Some(String::from_utf8_lossy(&item.data[..end]).into_owned())
             } else {
+                None
+            };
+            let retained_bytes = if item.data.len() <= max_retained_bytes {
+                Some(item.data.clone())
+            } else {
+                let hint = if mode == InvestigationMode::Default {
+                    " (rerun with --deep to raise to 32 MiB)"
+                } else {
+                    ""
+                };
+                let msg = format!(
+                    "Hex-view byte retention limit ({} MiB) exceeded{hint}",
+                    max_retained_bytes / (1024 * 1024)
+                );
+                push_unique(&mut limits_hit, msg.clone());
+                unresolved.push(UnresolvedItem {
+                    artifact_id: item.id.clone(),
+                    analyzer: "engine".to_string(),
+                    reason: format!("{msg} on '{}'", item.name),
+                    offset: None,
+                    limit_hit: true,
+                });
                 None
             };
 
@@ -227,11 +281,7 @@ impl Engine {
                 sample_strings: strings.hits,
                 indicators: strings.indicators,
                 text_preview,
-                retained_bytes: if item.data.len() <= 8 * 1024 * 1024 {
-                    Some(item.data.clone())
-                } else {
-                    None
-                },
+                retained_bytes,
             };
 
             // Built-in core observations

@@ -11,12 +11,24 @@
 use viewpoint_core::{
     Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
     FindingDraft, InvestigationMode, MetadataEntry, Severity, StructureNode, TransformationStep,
+    UnresolvedDraft,
 };
 
 const MAX_CHUNKS: usize = 256;
 const MAX_LSB_SCAN_BYTES: usize = 512 * 1024;
 const MAX_LSB_PAYLOAD_BYTES: usize = 4096;
-const MAX_TRAILING_EXTRACT: usize = 8 * 1024 * 1024;
+const MAX_TRAILING_DEFAULT: usize = 8 * 1024 * 1024;
+const MAX_TRAILING_DEEP: usize = 32 * 1024 * 1024;
+
+fn max_trailing_extract(mode: InvestigationMode) -> (usize, &'static str) {
+    match mode {
+        InvestigationMode::Default => (
+            MAX_TRAILING_DEFAULT,
+            " (rerun with --deep to raise to 32 MiB)",
+        ),
+        InvestigationMode::Deep => (MAX_TRAILING_DEEP, ""),
+    }
+}
 
 /// Analyzer for GIF, BMP, TIFF, and WebP images plus common steganography extraction.
 pub struct ExtendedImageAnalyzer;
@@ -34,10 +46,10 @@ impl Analyzer for ExtendedImageAnalyzer {
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
         let mut out = AnalyzerOutput::default();
         match ctx.identification.primary.id.as_str() {
-            "gif" => analyze_gif(ctx.data, ctx.name, &mut out),
+            "gif" => analyze_gif(ctx.data, ctx.name, ctx.mode, &mut out),
             "bmp" => analyze_bmp(ctx.data, ctx.name, ctx.mode, &mut out),
             "tiff" => analyze_tiff(ctx.data, ctx.name, &mut out),
-            "webp" => analyze_webp(ctx.data, ctx.name, &mut out),
+            "webp" => analyze_webp(ctx.data, ctx.name, ctx.mode, &mut out),
             "ico" => analyze_ico(ctx.data, &mut out),
             "psd" => analyze_psd(ctx.data, &mut out),
             _ => {}
@@ -138,7 +150,7 @@ fn analyze_psd(data: &[u8], out: &mut AnalyzerOutput) {
     });
 }
 
-fn analyze_gif(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+fn analyze_gif(data: &[u8], root_name: &str, mode: InvestigationMode, out: &mut AnalyzerOutput) {
     if data.len() < 13 || (!data.starts_with(b"GIF87a") && !data.starts_with(b"GIF89a")) {
         return;
     }
@@ -303,7 +315,19 @@ fn analyze_gif(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
     });
 
     if saw_trailer && off < data.len() {
-        let trail = &data[off..data.len().min(off + MAX_TRAILING_EXTRACT)];
+        let (max_trail, deep_hint) = max_trailing_extract(mode);
+        if data.len() - off > max_trail {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!(
+                    "GIF trailing data ({} bytes) truncated at {} MiB limit{deep_hint}",
+                    data.len() - off,
+                    max_trail / (1024 * 1024)
+                ),
+                offset: Some(off as u64),
+                limit_hit: true,
+            });
+        }
+        let trail = &data[off..data.len().min(off + max_trail)];
         if !trail.is_empty() {
             let child_name = format!("{root_name}.trailing_at_{off}");
             out.findings.push(FindingDraft {
@@ -384,7 +408,19 @@ fn analyze_bmp(data: &[u8], root_name: &str, mode: InvestigationMode, out: &mut 
 
     // Trailing data past declared file size
     if declared_size >= 54 && data.len() > declared_size + 2 {
-        let trail = &data[declared_size..data.len().min(declared_size + MAX_TRAILING_EXTRACT)];
+        let (max_trail, deep_hint) = max_trailing_extract(mode);
+        if data.len() - declared_size > max_trail {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!(
+                    "BMP trailing data ({} bytes) truncated at {} MiB limit{deep_hint}",
+                    data.len() - declared_size,
+                    max_trail / (1024 * 1024)
+                ),
+                offset: Some(declared_size as u64),
+                limit_hit: true,
+            });
+        }
+        let trail = &data[declared_size..data.len().min(declared_size + max_trail)];
         let child_name = format!("{root_name}.trailing_at_{declared_size}");
         out.findings.push(FindingDraft {
             title: "Trailing data appended past BMP declared size".to_string(),
@@ -652,7 +688,7 @@ fn analyze_tiff(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
     }
 }
 
-fn analyze_webp(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
+fn analyze_webp(data: &[u8], root_name: &str, mode: InvestigationMode, out: &mut AnalyzerOutput) {
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
         return;
     }
@@ -737,7 +773,19 @@ fn analyze_webp(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
     }
 
     if data.len() > riff_end + 2 {
-        let trail = &data[riff_end..data.len().min(riff_end + MAX_TRAILING_EXTRACT)];
+        let (max_trail, deep_hint) = max_trailing_extract(mode);
+        if data.len() - riff_end > max_trail {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!(
+                    "WebP trailing data ({} bytes) truncated at {} MiB limit{deep_hint}",
+                    data.len() - riff_end,
+                    max_trail / (1024 * 1024)
+                ),
+                offset: Some(riff_end as u64),
+                limit_hit: true,
+            });
+        }
+        let trail = &data[riff_end..data.len().min(riff_end + max_trail)];
         let child_name = format!("{root_name}.trailing_at_{riff_end}");
         out.findings.push(FindingDraft {
             title: "Trailing data appended past WebP RIFF size".to_string(),

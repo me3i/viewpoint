@@ -12,7 +12,8 @@ use viewpoint_core::{
 
 const MAX_ZIP_PARTS: usize = 512;
 const MAX_XML_PART_BYTES: usize = 4 * 1024 * 1024;
-const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_JSON_DEFAULT: usize = 8 * 1024 * 1024;
+const MAX_JSON_DEEP: usize = 32 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_DOC_TEXT_BYTES: usize = 4 * 1024;
 
@@ -47,7 +48,7 @@ impl Analyzer for DocumentAnalyzer {
                     }
                 }
             }
-            "json" => analyze_json(ctx.data, &mut out),
+            "json" => analyze_json(ctx.data, ctx.mode, &mut out),
             "xml" => analyze_xml(ctx.data, &mut out),
             "html" => analyze_html(ctx.data, &mut out),
             _ => {}
@@ -447,10 +448,19 @@ fn analyze_epub(data: &[u8], out: &mut AnalyzerOutput) {
     }
 }
 
-fn analyze_json(data: &[u8], out: &mut AnalyzerOutput) {
-    if data.len() > MAX_JSON_BYTES {
+fn analyze_json(data: &[u8], mode: viewpoint_core::InvestigationMode, out: &mut AnalyzerOutput) {
+    let (max_json, deep_hint) = match mode {
+        viewpoint_core::InvestigationMode::Default => {
+            (MAX_JSON_DEFAULT, " (rerun with --deep to raise to 32 MiB)")
+        }
+        viewpoint_core::InvestigationMode::Deep => (MAX_JSON_DEEP, ""),
+    };
+    if data.len() > max_json {
         out.unresolved.push(UnresolvedDraft {
-            reason: format!("JSON exceeds {MAX_JSON_BYTES} byte parse limit"),
+            reason: format!(
+                "JSON exceeds {} MiB ({max_json} byte) parse limit{deep_hint}",
+                max_json / (1024 * 1024)
+            ),
             offset: Some(0),
             limit_hit: true,
         });

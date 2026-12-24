@@ -10,7 +10,10 @@ use viewpoint_core::{
     identify::is_mostly_printable_utf8,
 };
 
-const MAX_DECOMPRESS_OUT: usize = 8 * 1024 * 1024;
+const MAX_DECOMPRESS_OUT_DEFAULT: usize = 8 * 1024 * 1024;
+const MAX_DECOMPRESS_OUT_DEEP: usize = 32 * 1024 * 1024;
+const MAX_TEXT_DECODE_DEFAULT: usize = 4 * 1024 * 1024;
+const MAX_TEXT_DECODE_DEEP: usize = 16 * 1024 * 1024;
 const MAX_CANDIDATES_DEFAULT: usize = 8;
 const MAX_CANDIDATES_DEEP: usize = 24;
 
@@ -28,15 +31,28 @@ impl Analyzer for DecodeAnalyzer {
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
         let mut out = AnalyzerOutput::default();
-        let max_candidates = match ctx.mode {
-            InvestigationMode::Default => MAX_CANDIDATES_DEFAULT,
-            InvestigationMode::Deep => MAX_CANDIDATES_DEEP,
+        let (max_candidates, max_decompress_out, max_text_cap) = match ctx.mode {
+            InvestigationMode::Default => (
+                MAX_CANDIDATES_DEFAULT,
+                MAX_DECOMPRESS_OUT_DEFAULT,
+                MAX_TEXT_DECODE_DEFAULT,
+            ),
+            InvestigationMode::Deep => (
+                MAX_CANDIDATES_DEEP,
+                MAX_DECOMPRESS_OUT_DEEP,
+                MAX_TEXT_DECODE_DEEP,
+            ),
+        };
+        let deep_hint = if ctx.mode == InvestigationMode::Default {
+            " (rerun with --deep to raise to 32 MiB)"
+        } else {
+            ""
         };
         let mut emitted = 0usize;
 
         // 1. Decompression for raw gzip/zlib streams (whole artifact)
         if ctx.data.starts_with(&[0x1F, 0x8B, 0x08])
-            && let Some(decompressed) = bounded_gzip(ctx.data, MAX_DECOMPRESS_OUT)
+            && let Some(decompressed) = bounded_gzip(ctx.data, max_decompress_out)
             && !decompressed.is_empty()
             && emitted < max_candidates
         {
@@ -70,15 +86,17 @@ impl Analyzer for DecodeAnalyzer {
             });
         } else if ctx.data.starts_with(&[0x1F, 0x8B, 0x08]) {
             out.unresolved.push(UnresolvedDraft {
-                reason: "GZIP stream failed validation or exceeded decompression safety cap"
-                    .to_string(),
+                reason: format!(
+                    "GZIP stream failed validation or exceeded {} MiB decompression limit{deep_hint}",
+                    max_decompress_out / (1024 * 1024)
+                ),
                 offset: Some(0),
                 limit_hit: true,
             });
         }
 
         if looks_like_zlib(ctx.data)
-            && let Some(decompressed) = bounded_zlib(ctx.data, MAX_DECOMPRESS_OUT)
+            && let Some(decompressed) = bounded_zlib(ctx.data, max_decompress_out)
             && !decompressed.is_empty()
             && emitted < max_candidates
         {
@@ -110,11 +128,20 @@ impl Analyzer for DecodeAnalyzer {
                 },
                 is_decode_step: true,
             });
+        } else if looks_like_zlib(ctx.data) {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!(
+                    "Zlib stream failed validation or exceeded {} MiB decompression limit{deep_hint}",
+                    max_decompress_out / (1024 * 1024)
+                ),
+                offset: Some(0),
+                limit_hit: true,
+            });
         }
 
-        // Only run text decoders on printable UTF-8 text (bounded cleanly to 4 MiB).
+        // Only run text decoders on printable UTF-8 text (4 MiB default / 16 MiB --deep).
         // If input exceeds the cap, report partial inspection rather than silently truncating.
-        let max_text_len = (ctx.limits.max_artifact_bytes as usize).min(4 * 1024 * 1024);
+        let max_text_len = (ctx.limits.max_artifact_bytes as usize).min(max_text_cap);
         let truncated = ctx.data.len() > max_text_len;
         let text_len = ctx.data.len().min(max_text_len);
         let sample = &ctx.data[..text_len];

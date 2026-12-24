@@ -84,11 +84,15 @@ impl Analyzer for DiscoveryAnalyzer {
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
         let mut out = AnalyzerOutput::default();
         let data = ctx.data;
-        let max_carves = match ctx.mode {
-            InvestigationMode::Default => 6usize,
-            InvestigationMode::Deep => 24usize,
+        let (max_carves, max_carve_len) = match ctx.mode {
+            InvestigationMode::Default => (6usize, 8 * 1024 * 1024usize),
+            InvestigationMode::Deep => (24usize, 32 * 1024 * 1024usize),
         };
-        let max_carve_len = 8 * 1024 * 1024usize;
+        let deep_hint = if ctx.mode == InvestigationMode::Default {
+            " (rerun with --deep to raise to 32 MiB)"
+        } else {
+            ""
+        };
         let mut carved = 0usize;
         let mut covered_zip_ranges: Vec<(usize, usize)> = Vec::new();
 
@@ -173,6 +177,17 @@ impl Analyzer for DiscoveryAnalyzer {
                 let end = find_carve_end(data, off, spec.id, max_carve_len);
                 if end <= off + spec.magic.len() {
                     continue;
+                }
+                if end == off.saturating_add(max_carve_len) && end < data.len() {
+                    out.unresolved.push(viewpoint_core::UnresolvedDraft {
+                        reason: format!(
+                            "Carved {} at offset 0x{off:x} truncated at {} MiB limit{deep_hint}",
+                            spec.id.to_uppercase(),
+                            max_carve_len / (1024 * 1024)
+                        ),
+                        offset: Some(off as u64),
+                        limit_hit: true,
+                    });
                 }
                 let slice = &data[off..end];
                 let name = format!("{}.carved_{}_{}.{}", ctx.name, spec.id, off, spec.ext);
