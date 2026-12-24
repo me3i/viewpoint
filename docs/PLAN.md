@@ -1,22 +1,22 @@
 # VIEWPOINT Plan
 
 ## Architecture
-Six-crate Rust workspace (edition 2024, MSRV 1.85+, tested on 1.100.1), built offline with zero external CLI tool dependencies:
+Six-crate Rust workspace (edition 2024, MSRV 1.85+, tested on 1.100.1):
 
-1. `crates/viewpoint-core` — Core domain types, `Analyzer` trait & registry, resource limits, pure-Rust hashes (CRC32, MD5, SHA-1, SHA-256, SHA-512), Shannon entropy & map, string/indicator extraction, universal file identification, recursive investigation engine loop.
+1. `crates/viewpoint-core` — Core domain types, `Analyzer` trait & registry, resource limits, hashes (CRC32, MD5, SHA-1, SHA-256, SHA-512; upgrading to `sha2`/`md-5`/`sha1` + adding SHA-3/BLAKE2/BLAKE3/HMAC), Shannon entropy & map, string/indicator extraction, universal file identification, recursive investigation engine loop.
 2. `crates/viewpoint-analyzers` — Modular analyzers:
    - Stage 1: `decode`, `png`, `jpeg`, `discovery`
-   - Stage 2: `archive` (ZIP/TAR/GZIP), `binary` (ELF/PE), `pdf`, `crypto` (XOR, hash id, frequency), `compare`
-   - Stage 3: `document` (HTML/XML/JSON/YAML/CSV/EPUB/Office/RTF), `script`, `network` (PCAP/PCAPNG), `media` (WAV/FLAC/MP3/OGG/MP4), `sqlite`
+   - Stage 2: `archive` (ZIP/TAR/GZIP), `binary` (ELF/PE), `pdf`, `crypto` (XOR, hash id, frequency)
+   - Stage 3 (initial subset): `script`, `network` (classic PCAP), `sqlite` (header metadata)
+   - Not yet created: `compare` (currently inline in `viewpoint-cli`), `document`, `media`.
 3. `crates/viewpoint-report` — HTML (self-contained, escaped, no remote assets), Markdown, JSON reports, and safe artifact extraction writer.
-4. `crates/viewpoint-store` — SQLite workspace/history database via thin safe `libsqlite3` FFI wrapper (Stage 2).
-5. `crates/viewpoint-tui` — Pure-Rust interactive terminal UI (raw mode via `libc` termios + ANSI double-buffered renderer, RAII cleanup, 80x24+ layouts, `NO_COLOR`).
-6. `crates/viewpoint-cli` — `viewpoint` binary implementing the exact CLI contract in `SPEC.md`.
+4. `crates/viewpoint-store` — SQLite workspace/history database (replacing raw `libsqlite3` FFI with `rusqlite`).
+5. `crates/viewpoint-tui` — Interactive terminal UI (replacing hand-written termios/ANSI renderer with `ratatui` + `crossterm`).
+6. `crates/viewpoint-cli` — `viewpoint` binary (replacing hand-written arg parser with `clap`).
 
 ## Stages
-- **Stage 1 (Core & Must-Finish):** Engine loop, identification, hashes, strings, entropy, decoding, discovery, recursive extraction, PNG & JPEG, findings, reports (`--out`), `--deep`, CLI `<path>`, and TUI (home, browser, overview, findings, hex).
-- **Stage 2:** SQLite workspaces & history, ELF & PE, ZIP/TAR/GZIP, PDF, XOR & hash identification, all TUI tabs, compare (`<a> <b>`), `doctor`.
-- **Stage 3:** Remaining format analyzers (scripts, network, media, docs, SQLite), benchmarks, adversarial fuzz-style tests, polish.
+- **Audit & Hardening (current):** Honest capability docs, mature crates (`sha2`, `ratatui`+`crossterm`, `clap`, `rusqlite`), live PTY TUI verification, missing tests, Stage 1–2 gaps (repeating-key XOR, SHA-3, BLAKE2/3, HMAC, workspace & history TUI screens).
+- **Stage 3:** Remaining format analyzers (media containers, Office/EPUB, PCAPNG, Mach-O/WASM, full TCP reassembly), benchmarks, polish.
 
 ## Safety & Limits
 - Default mode: max depth 6, max artifacts 128, max single artifact 64 MiB, max total extracted 128 MiB, max decode chain 5, bounded time budget derived from cores/memory.
