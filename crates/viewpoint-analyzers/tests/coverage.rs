@@ -884,3 +884,51 @@ fn detects_separate_zip_appended_after_multi_entry_docx() {
         "expected appended ZIP entries to be extracted"
     );
 }
+
+#[test]
+fn clean_high_entropy_certificate_pdf_has_no_warnings_or_high_entropy_finding() {
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(
+        b"%PDF-1.4\n1 0 obj\n<< /BaseFont /AAAAAA+DejaVuSans /OpenAction [3 0 R /Fit] >>\nendobj\n",
+    );
+    // Pseudo-random binary stream payload (>= 1 KiB -> overall entropy > 7.5).
+    let mut bin = Vec::with_capacity(1200);
+    let mut state: u32 = 0xDEAD_BEEF;
+    for _ in 0..1200 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        bin.push((state >> 16) as u8);
+    }
+    pdf.extend_from_slice(format!("2 0 obj\n<< /Length {} >>\nstream\n", bin.len()).as_bytes());
+    pdf.extend_from_slice(&bin);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n3 0 obj\n<< /Type /Page >>\nendobj\n%%EOF");
+
+    let engine = default_engine();
+    let report = engine.investigate_bytes(
+        "certificate.pdf",
+        None,
+        pdf,
+        InvestigationMode::Default,
+        None,
+        None,
+    );
+    assert!(report.artifacts[0].entropy.overall >= 7.5);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.title == "High overall entropy"),
+        "PDF should never emit High overall entropy finding"
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.severity < viewpoint_core::Severity::Medium),
+        "clean certificate PDF should have no medium/high findings, got: {:?}",
+        report
+            .findings
+            .iter()
+            .map(|f| (&f.title, f.severity))
+            .collect::<Vec<_>>()
+    );
+}

@@ -112,8 +112,11 @@ impl Analyzer for DecodeAnalyzer {
             });
         }
 
-        // Only run text decoders on printable UTF-8 text (whole buffer or capped slice).
-        let text_len = ctx.data.len().min(128 * 1024);
+        // Only run text decoders on printable UTF-8 text (bounded cleanly to 4 MiB).
+        // If input exceeds the cap, report partial inspection rather than silently truncating.
+        let max_text_len = (ctx.limits.max_artifact_bytes as usize).min(4 * 1024 * 1024);
+        let truncated = ctx.data.len() > max_text_len;
+        let text_len = ctx.data.len().min(max_text_len);
         let sample = &ctx.data[..text_len];
         if !is_mostly_printable_utf8(sample) {
             return out;
@@ -121,6 +124,16 @@ impl Analyzer for DecodeAnalyzer {
         let Ok(text) = std::str::from_utf8(sample) else {
             return out;
         };
+        if truncated {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!(
+                    "Text decoding inspected partial prefix ({text_len} of {} bytes)",
+                    ctx.data.len()
+                ),
+                offset: Some(text_len as u64),
+                limit_hit: true,
+            });
+        }
         let trimmed = text.trim();
         if trimmed.len() < 4 {
             return out;

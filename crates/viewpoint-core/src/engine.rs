@@ -593,6 +593,7 @@ fn is_normally_compressed_format(id: &str) -> bool {
             | "odt"
             | "epub"
             | "jar"
+            | "pdf"
     )
 }
 
