@@ -31,7 +31,7 @@ USAGE:\n\
   viewpoint                     Open the interactive terminal environment\n\
   viewpoint <path>              Full automatic discovery of a file or directory\n\
   viewpoint <a> <b>             Investigate and compare two files\n\
-  viewpoint <path> --deep       Advanced research mode\n\
+  viewpoint <path> --deep       Alias for default maximum analysis capacity\n\
   viewpoint <path> --out <dir>  Save HTML, Markdown, JSON reports and extracted files\n\
   viewpoint <path> --out -      Print JSON report to stdout\n\
   viewpoint -                   Read artifact from stdin\n\
@@ -44,7 +44,7 @@ EXIT CODES:\n\
     allow_hyphen_values = false
 )]
 struct Cli {
-    /// Enable deeper carving, bit planes, and brute-force candidates.
+    /// Accepted as an alias; maximum analysis capacity is always active.
     #[arg(long, action = ArgAction::SetTrue)]
     deep: bool,
 
@@ -87,12 +87,17 @@ fn cli_to_command(cli: Cli) -> Result<Command, String> {
             mode,
             out: cli.out,
         }),
-        2 => Ok(Command::Compare {
-            b: paths.remove(1),
-            a: paths.remove(0),
-            mode,
-            out: cli.out,
-        }),
+        2 => {
+            if paths[0] == "-" || paths[1] == "-" {
+                return Err("stdin (`-`) cannot be used in compare mode".to_string());
+            }
+            Ok(Command::Compare {
+                b: paths.remove(1),
+                a: paths.remove(0),
+                mode,
+                out: cli.out,
+            })
+        }
         _ => Err("expected at most 2 positional paths".to_string()),
     }
 }
@@ -312,11 +317,14 @@ fn run_directory(
         let mut reports = Vec::new();
         for p in entries.iter().take(64) {
             if cancel.load(Ordering::Relaxed) {
-                break;
+                return Ok(());
             }
             if let Ok(r) = engine.investigate_path(p, mode, Some(cancel), None) {
                 reports.push(r);
             }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
         }
         println!("{}", serde_json::to_string_pretty(&reports)?);
         return Ok(());
@@ -325,26 +333,40 @@ fn run_directory(
     let theme = ThemeAnsi::for_support(color_support);
     let mut header = String::new();
     print_header(&mut header, width, theme);
+    let safe_dir = escape_terminal_text(&dir.display().to_string(), 256);
     let _ = writeln!(
         header,
         "{}Directory scan:{} {} ({} files)",
         theme.accent_bold,
         theme.reset,
-        dir.display(),
+        safe_dir,
         entries.len(),
     );
     print!("{header}");
 
-    for p in entries.iter().take(64) {
+    for (idx, p) in entries.iter().take(64).enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         match engine.investigate_path(p, mode, Some(cancel), None) {
             Ok(report) => {
                 if let Some(out_dir) = out {
-                    let sub = PathBuf::from(out_dir)
-                        .join(p.file_name().and_then(|n| n.to_str()).unwrap_or("artifact"));
-                    let _ = write_bundle(&report, &sub)?;
+                    let sub_name = match p.file_name().and_then(|n| n.to_str()) {
+                        Some(name) if !name.is_empty() => name.to_string(),
+                        _ => {
+                            let sha_prefix: String = report
+                                .artifacts
+                                .first()
+                                .map(|r| r.hashes.sha256.chars().take(8).collect())
+                                .unwrap_or_default();
+                            format!("artifact-{idx:02}-{sha_prefix}")
+                        }
+                    };
+                    let sub = PathBuf::from(out_dir).join(sub_name);
+                    if let Err(err) = write_bundle(&report, &sub) {
+                        let safe_name = escape_terminal_text(&p.display().to_string(), 256);
+                        eprintln!("  [!!] Failed to write bundle for {safe_name}: {err}");
+                    }
                 }
                 let root = report.artifacts.first();
                 let fmt = root
@@ -357,10 +379,14 @@ fn run_directory(
                     verdict.level,
                     report.artifacts.len(),
                     report.findings.len(),
+                    width,
                     theme,
                 );
             }
-            Err(e) => eprintln!("  [!!] {}: {e}", p.display()),
+            Err(e) => {
+                let safe_name = escape_terminal_text(&p.display().to_string(), 256);
+                eprintln!("  [!!] {safe_name}: {e}");
+            }
         }
     }
     if entries.len() > 64 {
@@ -383,6 +409,9 @@ fn run_compare(
 ) -> anyhow::Result<()> {
     let engine = default_engine();
     let ra = engine.investigate_path(Path::new(a), mode, Some(cancel), None)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let rb = engine.investigate_path(Path::new(b), mode, Some(cancel), None)?;
 
     let root_a = ra.artifacts.first();
@@ -412,9 +441,9 @@ fn run_compare(
             serde_json::to_string_pretty(&payload)?,
         )?;
         let md = format!(
-            "# VIEWPOINT Compare\n\n- **A:** `{}`\n- **B:** `{}`\n- **Identical SHA-256:** `{same_sha256}`\n- **Artifacts:** {} vs {}\n- **Findings:** {} vs {}\n",
-            ra.root_name,
-            rb.root_name,
+            "# VIEWPOINT Compare\n\n- **A:** {}\n- **B:** {}\n- **Identical SHA-256:** `{same_sha256}`\n- **Artifacts:** {} vs {}\n- **Findings:** {} vs {}\n",
+            md_inline_code(&ra.root_name),
+            md_inline_code(&rb.root_name),
             ra.artifacts.len(),
             rb.artifacts.len(),
             ra.findings.len(),
@@ -428,18 +457,18 @@ fn run_compare(
     let mut buf = String::new();
     print_header(&mut buf, width, theme);
     let _ = writeln!(buf, "{}Compare{}", theme.accent_bold, theme.reset);
-    let _ = writeln!(
-        buf,
-        "  A: {} ({})",
-        ra.root_name,
-        root_a.map_or("?", |r| r.identification.primary.label.as_str())
+    let safe_a = escape_terminal_text(&ra.root_name, 256);
+    let safe_b = escape_terminal_text(&rb.root_name, 256);
+    let label_a = escape_terminal_text(
+        root_a.map_or("?", |r| r.identification.primary.label.as_str()),
+        128,
     );
-    let _ = writeln!(
-        buf,
-        "  B: {} ({})",
-        rb.root_name,
-        root_b.map_or("?", |r| r.identification.primary.label.as_str())
+    let label_b = escape_terminal_text(
+        root_b.map_or("?", |r| r.identification.primary.label.as_str()),
+        128,
     );
+    let _ = writeln!(buf, "  A: {safe_a} ({label_a})");
+    let _ = writeln!(buf, "  B: {safe_b} ({label_b})");
     let (sym, col) = if same_sha256 {
         ("[ok]", theme.green)
     } else {
@@ -457,8 +486,15 @@ fn run_compare(
             "  Entropy: {:.3}  vs  {:.3}",
             x.entropy.overall, y.entropy.overall
         );
-        let _ = writeln!(buf, "  SHA-256 A: {}", x.hashes.sha256);
-        let _ = writeln!(buf, "  SHA-256 B: {}", y.hashes.sha256);
+        let sha_a_line = format!("SHA-256 A: {}", x.hashes.sha256);
+        let sha_b_line = format!("SHA-256 B: {}", y.hashes.sha256);
+        let wrap_w = width.saturating_sub(2).max(12);
+        for line in wrap_text(&sha_a_line, wrap_w) {
+            let _ = writeln!(buf, "  {line}");
+        }
+        for line in wrap_text(&sha_b_line, wrap_w) {
+            let _ = writeln!(buf, "  {line}");
+        }
     }
     let _ = writeln!(
         buf,
@@ -499,8 +535,8 @@ fn format_report(
     color_support: ColorSupport,
 ) -> String {
     let theme = ThemeAnsi::for_support(color_support);
-    let effective_w = width.max(28);
-    let text_w = effective_w.saturating_sub(2);
+    let effective_w = width.max(20);
+    let text_w = effective_w.saturating_sub(2).max(1);
 
     let verdict = compute_verdict(report);
     let flags = collect_flags(report);
@@ -521,7 +557,8 @@ fn format_report(
     }
     if verdict.level != VerdictLevel::NoThreatsFound {
         for reason in verdict.reasons.iter().take(4) {
-            for wrapped in wrap_text(&format!("- {reason}"), effective_w.saturating_sub(2)) {
+            let safe_reason = escape_terminal_text(reason, 256);
+            for wrapped in wrap_text(&format!("- {safe_reason}"), effective_w.saturating_sub(2)) {
                 let _ = writeln!(out, "  {}{wrapped}{}", theme.white, theme.reset);
             }
         }
@@ -538,7 +575,7 @@ fn format_report(
             theme.reset
         );
         for fl in &flags {
-            let safe = escape_terminal_text(fl, effective_w.saturating_sub(10));
+            let safe = escape_terminal_text(fl, 256);
             for wrapped in wrap_text(&format!("[ok] {safe}"), effective_w.saturating_sub(4)) {
                 let _ = writeln!(out, "    {}{wrapped}{}", theme.green, theme.reset);
             }
@@ -547,16 +584,19 @@ fn format_report(
 
     // 3. FILE / TYPE / SHORT SHA-256
     let _ = writeln!(out);
+    let safe_root_name = escape_terminal_text(&report.root_name, 512);
     if let Some(root) = report.artifacts.first() {
-        let val_w = effective_w.saturating_sub(10).max(12);
-        let short_name = shorten_middle(&report.root_name, val_w);
-        let type_str = format!(
-            "{}, {}",
-            root.identification.primary.label,
-            format_human_size(root.size)
-        );
-        let prefix: String = root.hashes.sha256.chars().take(16).collect();
-        let short_sha = format!("{prefix}...");
+        let val_w = effective_w.saturating_sub(10).max(8);
+        let short_name = shorten_middle(&safe_root_name, val_w);
+        let safe_label = escape_terminal_text(&root.identification.primary.label, 128);
+        let type_str = format!("{safe_label}, {}", format_human_size(root.size));
+        let sha_prefix_len = val_w.saturating_sub(3).min(16);
+        let prefix: String = root.hashes.sha256.chars().take(sha_prefix_len).collect();
+        let short_sha = if sha_prefix_len >= 4 {
+            format!("{prefix}...")
+        } else {
+            root.hashes.sha256.chars().take(val_w).collect()
+        };
         let _ = writeln!(
             out,
             "  {}File{}    {}{short_name}{}",
@@ -582,7 +622,7 @@ fn format_report(
             "  {}File{}    {}",
             theme.dim,
             theme.reset,
-            shorten_middle(&report.root_name, text_w.saturating_sub(8))
+            shorten_middle(&safe_root_name, text_w.saturating_sub(8).max(8))
         );
     }
 
@@ -618,11 +658,12 @@ fn format_report(
                 Severity::Info => ("INFO", theme.dim),
             };
             let (plain, next) = explain_finding(f);
+            let safe_plain = escape_terminal_text(&plain, 512);
             let off = f.offset.map(|o| format!(" @0x{o:x}")).unwrap_or_default();
             let prefix = format!("{sym} {sev_label}  ");
             let prefix_w = display_width(&prefix);
-            let sentence = format!("{plain}{off}");
-            let wrap_w = effective_w.saturating_sub(4 + prefix_w).max(16);
+            let sentence = format!("{safe_plain}{off}");
+            let wrap_w = effective_w.saturating_sub(4 + prefix_w).max(6);
             for (i, wrapped) in wrap_text(&sentence, wrap_w).into_iter().enumerate() {
                 if i == 0 {
                     let _ = writeln!(
@@ -636,9 +677,10 @@ fn format_report(
                 }
             }
             if f.severity >= Severity::Medium && !next.is_empty() {
+                let safe_next = escape_terminal_text(&next, 512);
                 let pad = " ".repeat(prefix_w);
-                let next_w = effective_w.saturating_sub(4 + prefix_w).max(16);
-                for wrapped in wrap_text(&format!("Next: {next}"), next_w) {
+                let next_w = effective_w.saturating_sub(4 + prefix_w).max(6);
+                for wrapped in wrap_text(&format!("Next: {safe_next}"), next_w) {
                     let _ = writeln!(out, "    {pad}{}{wrapped}{}", theme.accent, theme.reset);
                 }
             }
@@ -663,7 +705,8 @@ fn format_report(
             theme.accent_bold, theme.reset
         );
         for line in &report.summary.what_could_not_be_opened {
-            for wrapped in wrap_text(&format!("- {line}"), effective_w.saturating_sub(4)) {
+            let safe_line = escape_terminal_text(line, 512);
+            for wrapped in wrap_text(&format!("- {safe_line}"), effective_w.saturating_sub(4)) {
                 let _ = writeln!(out, "    {}{wrapped}{}", theme.yellow, theme.reset);
             }
         }
@@ -728,26 +771,20 @@ fn summarize_inside(report: &InvestigationReport) -> Vec<(String, bool)> {
             .map(|s| s.method.as_str())
             .unwrap_or("");
         if has_hit {
-            let short = short_child_name(&report.root_name, &art.name);
-            let label = format!(
-                "{short} ({}, {})",
-                art.identification.primary.label,
-                format_human_size(art.size)
-            );
+            let short = escape_terminal_text(short_child_name(&report.root_name, &art.name), 256);
+            let safe_label = escape_terminal_text(&art.identification.primary.label, 128);
+            let label = format!("{short} ({safe_label}, {})", format_human_size(art.size));
             notable.push((label, true));
         } else if method == "pdf_flate_stream" {
             pdf_streams += 1;
         } else if office_pkg && method == "zip_entry" {
             doc_parts += 1;
         } else {
-            let short = short_child_name(&report.root_name, &art.name);
+            let short = escape_terminal_text(short_child_name(&report.root_name, &art.name), 256);
             if notable.len() < 4 && routine_other == 0 {
+                let safe_label = escape_terminal_text(&art.identification.primary.label, 128);
                 notable.push((
-                    format!(
-                        "{short} ({}, {})",
-                        art.identification.primary.label,
-                        format_human_size(art.size)
-                    ),
+                    format!("{short} ({safe_label}, {})", format_human_size(art.size)),
                     false,
                 ));
             } else {
@@ -785,43 +822,71 @@ fn summarize_inside(report: &InvestigationReport) -> Vec<(String, bool)> {
     out
 }
 
+fn chunk_by_display_width(s: &str, max_width: usize) -> Vec<String> {
+    let w = max_width.max(1);
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    let mut buf = [0u8; 4];
+    for ch in s.chars() {
+        let ch_w = display_width(ch.encode_utf8(&mut buf));
+        if cur_w > 0 && cur_w + ch_w > w {
+            chunks.push(cur);
+            cur = String::new();
+            cur_w = 0;
+        }
+        cur.push(ch);
+        cur_w += ch_w;
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
+}
+
 fn wrap_text(s: &str, max_width: usize) -> Vec<String> {
-    let w = max_width.max(12);
+    let w = max_width.max(1);
     let mut lines = Vec::new();
     for para in s.split('\n') {
-        if para.chars().count() <= w {
+        if display_width(para) <= w {
             lines.push(para.to_string());
             continue;
         }
         let mut current = String::new();
         for word in para.split_whitespace() {
-            let cur_len = current.chars().count();
-            let word_len = word.chars().count();
-            if cur_len == 0 {
-                if word_len <= w {
+            let cur_w = display_width(&current);
+            let word_w = display_width(word);
+            if cur_w == 0 {
+                if word_w <= w {
                     current.push_str(word);
                 } else {
-                    let chars: Vec<char> = word.chars().collect();
-                    for chunk in chars.chunks(w) {
-                        lines.push(chunk.iter().collect());
+                    let mut iter = chunk_by_display_width(word, w).into_iter().peekable();
+                    while let Some(chunk) = iter.next() {
+                        if iter.peek().is_some() {
+                            lines.push(chunk);
+                        } else {
+                            current = chunk;
+                        }
                     }
                 }
-            } else if cur_len + 1 + word_len <= w {
+            } else if cur_w + 1 + word_w <= w {
                 current.push(' ');
                 current.push_str(word);
             } else {
                 lines.push(current);
-                if word_len <= w {
+                if word_w <= w {
                     current = word.to_string();
                 } else {
-                    let chars: Vec<char> = word.chars().collect();
-                    let mut iter = chars.chunks(w).peekable();
+                    let mut iter = chunk_by_display_width(word, w).into_iter().peekable();
                     current = String::new();
                     while let Some(chunk) = iter.next() {
                         if iter.peek().is_some() {
-                            lines.push(chunk.iter().collect());
+                            lines.push(chunk);
                         } else {
-                            current = chunk.iter().collect();
+                            current = chunk;
                         }
                     }
                 }
@@ -837,17 +902,50 @@ fn wrap_text(s: &str, max_width: usize) -> Vec<String> {
     lines
 }
 
-fn default_history_path() -> Option<PathBuf> {
-    if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
+fn history_path_from_env(
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg.filter(|v| !v.is_empty()) {
         Some(PathBuf::from(xdg).join("viewpoint").join("history.db"))
     } else {
-        env::var_os("HOME").map(|h| {
+        home.filter(|v| !v.is_empty()).map(|h| {
             PathBuf::from(h)
                 .join(".local")
                 .join("share")
                 .join("viewpoint")
                 .join("history.db")
         })
+    }
+}
+
+fn default_history_path() -> Option<PathBuf> {
+    history_path_from_env(
+        env::var_os("XDG_DATA_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+    )
+}
+
+fn md_inline_code(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in cleaned.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    if cleaned.starts_with('`') || cleaned.ends_with('`') {
+        format!("{fence} {cleaned} {fence}")
+    } else {
+        format!("{fence}{cleaned}{fence}")
     }
 }
 
@@ -870,7 +968,7 @@ fn record_history(report: &InvestigationReport) {
         {
             eprintln!(
                 "viewpoint note: evidence '{}' hash changed since previous investigation",
-                report.root_name
+                escape_terminal_text(&report.root_name, 256)
             );
         }
         let _ = store.record(report);
@@ -898,28 +996,75 @@ fn escape_terminal_text(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn format_compact_row(
+    name: &str,
+    fmt: &str,
+    verdict: VerdictLevel,
+    artifacts: usize,
+    findings: usize,
+    width: usize,
+    theme: ThemeAnsi,
+) -> String {
+    let v_col = match verdict {
+        VerdictLevel::Dangerous => theme.red,
+        VerdictLevel::Suspicious => theme.yellow,
+        VerdictLevel::NoThreatsFound => theme.green,
+    };
+    let safe_name = escape_terminal_text(name, 256);
+    let safe_fmt = escape_terminal_text(fmt, 128);
+    let sym = verdict.symbol();
+    if width < 52 {
+        let name_w = width.saturating_sub(14).max(8);
+        let short_name = shorten_middle(&safe_name, name_w);
+        format!(
+            "  {v_col}{sym:<4}{reset} {short_name} (f={findings})",
+            reset = theme.reset
+        )
+    } else if width < 72 {
+        let v_label = verdict.label();
+        let overhead = 2 + 4 + 1 + 1 + 5 + 1 + v_label.len();
+        let name_w = width.saturating_sub(overhead).max(8);
+        let short_name = shorten_middle(&safe_name, name_w);
+        format!(
+            "  {v_col}{sym:<4}{reset} {short_name:<name_w$} f={findings:<3} {v_col}{v_label}{reset}",
+            reset = theme.reset
+        )
+    } else if width < 96 {
+        let v_label = verdict.label();
+        let overhead = 2 + 4 + 1 + 1 + 14 + 1 + 5 + 1 + v_label.len();
+        let name_w = width.saturating_sub(overhead).max(8);
+        let short_name = shorten_middle(&safe_name, name_w);
+        let short_fmt = shorten_middle(&safe_fmt, 14);
+        format!(
+            "  {v_col}{sym:<4}{reset} {short_name:<name_w$} {short_fmt:<14} f={findings:<3} {v_col}{v_label}{reset}",
+            reset = theme.reset
+        )
+    } else {
+        let name_w = 30usize;
+        let fmt_w = 20usize;
+        let short_name = shorten_middle(&safe_name, name_w);
+        let short_fmt = shorten_middle(&safe_fmt, fmt_w);
+        format!(
+            "  {v_col}{sym:<4}{reset} {short_name:<name_w$} {short_fmt:<fmt_w$} artifacts={artifacts:<3} findings={findings:<3} {v_col}{}{reset}",
+            verdict.label(),
+            reset = theme.reset
+        )
+    }
+}
+
 fn print_compact_row(
     path: &Path,
     fmt: &str,
     verdict: VerdictLevel,
     artifacts: usize,
     findings: usize,
+    width: usize,
     theme: ThemeAnsi,
 ) {
-    let v_col = match verdict {
-        VerdictLevel::Dangerous => theme.red,
-        VerdictLevel::Suspicious => theme.yellow,
-        VerdictLevel::NoThreatsFound => theme.green,
-    };
+    let raw_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
     println!(
-        "  {v_col}{:<4}{reset} {:<30} {:<20} artifacts={:<3} findings={:<3} {v_col}{}{reset}",
-        verdict.symbol(),
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
-        fmt,
-        artifacts,
-        findings,
-        verdict.label(),
-        reset = theme.reset
+        "{}",
+        format_compact_row(raw_name, fmt, verdict, artifacts, findings, width, theme)
     );
 }
 
@@ -1080,5 +1225,111 @@ mod tests {
         let out_exec = format_report(&r_exec, 80, ColorSupport::None);
         assert!(out_exec.contains("DANGEROUS"), "{out_exec}");
         assert!(out_exec.contains("HIGH"), "{out_exec}");
+    }
+
+    #[test]
+    fn rejects_stdin_in_compare_mode() {
+        let c1 = Cli::try_parse_from(["viewpoint", "-", "b.bin"]).expect("parse");
+        assert!(cli_to_command(c1).is_err());
+        let c2 = Cli::try_parse_from(["viewpoint", "a.bin", "-"]).expect("parse");
+        assert!(cli_to_command(c2).is_err());
+    }
+
+    #[test]
+    fn escapes_hostile_filenames_in_report_and_compact_row() {
+        let engine = default_engine();
+        let hostile_name = "bad\x1b[31mfile\nname.txt";
+        let report = engine.investigate_bytes(
+            hostile_name,
+            None,
+            b"plain text\n".to_vec(),
+            InvestigationMode::Deep,
+            None,
+            None,
+        );
+        let rendered = format_report(&report, 80, ColorSupport::None);
+        assert!(!rendered.contains('\x1b'));
+        assert!(rendered.contains("\\x1b[31m"));
+
+        let row = format_compact_row(
+            hostile_name,
+            "Plain\x1b[32mText",
+            VerdictLevel::NoThreatsFound,
+            1,
+            0,
+            100,
+            ThemeAnsi::for_support(ColorSupport::None),
+        );
+        assert!(!row.contains('\x1b'));
+        assert!(row.contains("\\x1b[31m"));
+        assert!(row.contains("\\x1b[32m"));
+    }
+
+    #[test]
+    fn compact_row_fits_40_60_80_120() {
+        let theme = ThemeAnsi::for_support(ColorSupport::None);
+        for &w in &[40usize, 60, 80, 120] {
+            let row = format_compact_row(
+                "very_long_sample_artifact_name.bin",
+                "Portable Executable",
+                VerdictLevel::NoThreatsFound,
+                12,
+                3,
+                w,
+                theme,
+            );
+            assert!(
+                display_width(&row) <= w,
+                "compact row exceeded width {w}: ({}) {row:?}",
+                display_width(&row)
+            );
+        }
+    }
+
+    #[test]
+    fn history_path_ignores_empty_xdg_data_home() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            history_path_from_env(Some(OsStr::new("")), Some(OsStr::new("/home/alice"))),
+            Some(PathBuf::from(
+                "/home/alice/.local/share/viewpoint/history.db"
+            ))
+        );
+        assert_eq!(
+            history_path_from_env(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/alice"))),
+            Some(PathBuf::from("/xdg/viewpoint/history.db"))
+        );
+        assert_eq!(
+            history_path_from_env(Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
+        );
+    }
+
+    #[test]
+    fn narrow_report_20_to_27_does_not_overflow_and_flags_wrap_fully() {
+        let engine = default_engine();
+        let report = engine.investigate_bytes(
+            "notes.txt",
+            None,
+            b"CTFlearn{this_is_a_very_long_flag_value_1234567890}\n".to_vec(),
+            InvestigationMode::Deep,
+            None,
+            None,
+        );
+        for w in 20..=27 {
+            let rendered = format_report(&report, w, ColorSupport::None);
+            for line in rendered.lines() {
+                assert!(
+                    display_width(line) <= w,
+                    "narrow line exceeded width {w}: ({}) {line:?}",
+                    display_width(line)
+                );
+            }
+        }
+        let w40 = format_report(&report, 40, ColorSupport::None);
+        assert!(
+            w40.contains("1234567890}"),
+            "flag should wrap completely at width 40:\n{w40}"
+        );
     }
 }

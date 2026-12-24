@@ -69,7 +69,9 @@ impl WorkspaceStore {
                 investigation_id INTEGER NOT NULL,
                 body TEXT NOT NULL,
                 created_at TEXT NOT NULL
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS idx_investigations_root_path ON investigations (root_path);
+            CREATE INDEX IF NOT EXISTS idx_investigations_root_sha256 ON investigations (root_sha256);",
         )?;
         Ok(())
     }
@@ -132,36 +134,38 @@ impl WorkspaceStore {
     }
 
     /// Detect if a previously investigated file changed its SHA-256 hash.
-    /// Prefers matching by full `root_path` when non-empty; falls back to `root_name`.
+    /// Returns `Ok(false)` when `root_path` is empty (e.g., stdin scans) so unrelated inputs do not collide.
     pub fn check_changed_by_path(
         &self,
         root_path: &str,
-        root_name: &str,
+        _root_name: &str,
         current_sha256: &str,
     ) -> Result<bool, StoreError> {
-        let prev: Option<String> = if !root_path.is_empty() {
-            self.conn
-                .query_row(
-                    "SELECT root_sha256 FROM investigations WHERE root_path = ?1 ORDER BY id DESC LIMIT 1",
-                    params![root_path],
-                    |row| row.get(0),
-                )
-                .optional()?
-        } else {
-            self.conn
-                .query_row(
-                    "SELECT root_sha256 FROM investigations WHERE root_name = ?1 ORDER BY id DESC LIMIT 1",
-                    params![root_name],
-                    |row| row.get(0),
-                )
-                .optional()?
-        };
+        if root_path.is_empty() {
+            return Ok(false);
+        }
+        let prev: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT root_sha256 FROM investigations WHERE root_path = ?1 ORDER BY id DESC LIMIT 1",
+                params![root_path],
+                |row| row.get(0),
+            )
+            .optional()?;
         Ok(prev.is_some_and(|p| p != current_sha256))
     }
 
     /// Detect if a previously investigated file name changed its SHA-256 hash.
     pub fn check_changed(&self, root_name: &str, current_sha256: &str) -> Result<bool, StoreError> {
-        self.check_changed_by_path("", root_name, current_sha256)
+        let prev: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT root_sha256 FROM investigations WHERE root_name = ?1 ORDER BY id DESC LIMIT 1",
+                params![root_name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(prev.is_some_and(|p| p != current_sha256))
     }
 
     /// Add an investigator note attached to a stored investigation.
@@ -235,5 +239,35 @@ mod tests {
         assert_eq!(notes[0].1, "checked header");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn check_changed_by_path_returns_false_for_empty_path_and_creates_indexes() {
+        let store = WorkspaceStore::open_in_memory().expect("open mem sqlite");
+        let engine = Engine::new(AnalyzerRegistry::new());
+        let r1 = engine.investigate_bytes(
+            "stdin",
+            None,
+            b"first stdin".to_vec(),
+            InvestigationMode::Default,
+            None,
+            None,
+        );
+        store.record(&r1).expect("record stdin");
+        assert!(
+            !store
+                .check_changed_by_path("", "stdin", "deadbeef")
+                .expect("empty path must not collide")
+        );
+
+        let idx_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_investigations_root_path', 'idx_investigations_root_sha256')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count indexes");
+        assert_eq!(idx_count, 2);
     }
 }

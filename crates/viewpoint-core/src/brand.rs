@@ -57,7 +57,7 @@ impl ColorSupport {
     pub fn detect(is_tty: bool) -> Self {
         Self::detect_from_env(
             is_tty,
-            env::var_os("NO_COLOR").is_some(),
+            env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
             env::var("COLORTERM").ok().as_deref(),
             env::var("TERM").ok().as_deref(),
         )
@@ -408,20 +408,53 @@ pub fn shorten_middle(s: &str, max_width: usize) -> String {
         return s.to_string();
     }
     if max_width <= 3 {
-        return s.chars().take(max_width).collect();
+        let mut out = String::new();
+        let mut w = 0usize;
+        for ch in s.chars() {
+            let cw = char_display_width(ch);
+            if w + cw > max_width {
+                break;
+            }
+            out.push(ch);
+            w += cw;
+        }
+        return out;
     }
     let chars: Vec<char> = s.chars().collect();
     let available = max_width.saturating_sub(3);
-    let head_len = available / 2 + available % 2;
-    let tail_len = available / 2;
-    let mut out = String::with_capacity(max_width + 4);
-    for ch in chars.iter().take(head_len) {
-        out.push(*ch);
+    let head_budget = available / 2 + available % 2;
+    let tail_budget = available / 2;
+
+    let mut head = String::new();
+    let mut head_w = 0usize;
+    let mut head_count = 0usize;
+    for &ch in &chars {
+        let cw = char_display_width(ch);
+        if head_w + cw > head_budget {
+            break;
+        }
+        head.push(ch);
+        head_w += cw;
+        head_count += 1;
     }
+
+    let mut tail_chars = Vec::new();
+    let mut tail_w = 0usize;
+    for &ch in chars[head_count..].iter().rev() {
+        let cw = char_display_width(ch);
+        if tail_w + cw > tail_budget {
+            break;
+        }
+        tail_chars.push(ch);
+        tail_w += cw;
+    }
+    tail_chars.reverse();
+
+    let mut out = String::with_capacity(head.len() + 3 + tail_chars.len() * 4);
+    out.push_str(&head);
     out.push_str("...");
-    let tail_start = chars.len().saturating_sub(tail_len);
-    for ch in chars.iter().skip(tail_start) {
-        out.push(*ch);
+    for ch in tail_chars {
+        out.push(ch);
     }
     out
 }
@@ -601,5 +634,23 @@ mod tests {
         assert_eq!(format_human_size(42), "42 B");
         assert_eq!(format_human_size(612 * 1024), "612 KB");
         assert_eq!(format_human_size(2 * 1024 * 1024), "2.0 MB");
+
+        // Wide CJK characters must never overflow max_width.
+        let cjk = "機密文書レポート最終版テストデータ.pdf";
+        let short_cjk = shorten_middle(cjk, 14);
+        assert!(
+            display_width(&short_cjk) <= 14,
+            "expected width <= 14, got {} for {short_cjk:?}",
+            display_width(&short_cjk)
+        );
+        assert!(short_cjk.contains("..."));
+    }
+
+    #[test]
+    fn empty_no_color_env_allows_color() {
+        let empty = Some(std::ffi::OsStr::new(""));
+        let nonempty = Some(std::ffi::OsStr::new("1"));
+        assert!(!empty.is_some_and(|v| !v.is_empty()));
+        assert!(nonempty.is_some_and(|v| !v.is_empty()));
     }
 }

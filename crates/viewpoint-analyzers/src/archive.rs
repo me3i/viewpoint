@@ -378,6 +378,34 @@ fn analyze_zip_local_headers(
             });
         }
 
+        let has_data_descriptor = (flags & 0x08) != 0 && comp_size == 0;
+        if has_data_descriptor {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!(
+                    "ZIP entry '{entry_name}' at offset {off} uses a data descriptor (size unknown without Central Directory); scanning forward for next local header"
+                ),
+                offset: Some(off as u64),
+                limit_hit: false,
+            });
+            out.structure.push(StructureNode {
+                name: format!("ZIP:{entry_name}"),
+                offset: off as u64,
+                size: (hdr_end - off) as u64,
+                detail: format!(
+                    "method={method}, data_descriptor=true{}",
+                    if encrypted { ", encrypted" } else { "" }
+                ),
+                status: Some("unresolved".to_string()),
+                children: Vec::new(),
+            });
+            entries += 1;
+            if let Some(next_rel) = memchr::memmem::find(&data[hdr_end..], b"PK\x03\x04") {
+                off = hdr_end.saturating_add(next_rel);
+                continue;
+            }
+            break;
+        }
+
         let data_end = match hdr_end.checked_add(comp_size) {
             Some(v) if v <= data.len() => v,
             _ => {
@@ -604,6 +632,9 @@ fn is_traversal_path(name: &str) -> bool {
         || name.contains("../")
         || name.contains("..\\")
         || name == ".."
+        || (name.len() >= 2
+            && name.as_bytes()[0].is_ascii_alphabetic()
+            && name.as_bytes()[1] == b':')
 }
 
 fn sanitize_entry(name: &str) -> String {
@@ -729,5 +760,13 @@ mod tests {
                 .iter()
                 .any(|e| e.data == b"FLAG{central_dir_zip_ok}")
         );
+    }
+
+    #[test]
+    fn detects_windows_drive_letter_traversal_paths() {
+        assert!(is_traversal_path("C:\\Windows\\System32\\evil.dll"));
+        assert!(is_traversal_path("D:/evil.txt"));
+        assert!(is_traversal_path("c:relative.txt"));
+        assert!(!is_traversal_path("subdir/file.txt"));
     }
 }

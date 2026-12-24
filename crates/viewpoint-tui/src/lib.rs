@@ -120,6 +120,7 @@ pub struct App {
     show_export: bool,
     export_dir_override: Option<PathBuf>,
     status_msg: String,
+    status_dirty: bool,
     recent: Vec<String>,
     history_entries: Vec<HistoryEntry>,
     history_sel: usize,
@@ -152,8 +153,9 @@ impl App {
             show_help: false,
             show_export: false,
             export_dir_override: None,
-            status_msg: "Ready. [b] Browse [w] Workspaces [y] History [d] Deep [?] Help [q] Quit"
+            status_msg: "Ready. [b] Browse [w] Workspaces [y] History [?] Help [q] Quit"
                 .to_string(),
+            status_dirty: false,
             recent: Vec::new(),
             history_entries: Vec::new(),
             history_sel: 0,
@@ -196,13 +198,13 @@ impl App {
     /// Load an already-computed report directly into the Investigation screen.
     pub fn load_report(&mut self, report: InvestigationReport) {
         self.status_msg = format!(
-            "Loaded {} ({} artifacts, {} findings, {} ms, mode={})",
+            "Loaded {} ({} artifacts, {} findings, {} ms)",
             report.root_name,
             report.artifacts.len(),
             report.findings.len(),
             report.duration_ms,
-            report.mode
         );
+        self.status_dirty = false;
         let label = format!("{} ({})", report.root_name, report.mode);
         if !self.recent.contains(&label) {
             self.recent.insert(0, label);
@@ -262,19 +264,24 @@ impl App {
         self.browser_scroll = 0;
     }
 
+    fn set_status(&mut self, msg: String) {
+        self.status_msg = msg;
+        self.status_dirty = true;
+    }
+
     fn investigate(&mut self, path: &Path) {
         let engine = default_engine();
         match engine.investigate_path(path, self.mode, None, None) {
             Ok(report) => self.load_report(report),
             Err(err) => {
-                self.status_msg = format!("Error: {err}");
+                self.set_status(format!("Error: {err}"));
             }
         }
     }
 
     fn export_report_bundle(&mut self) {
         let Some(report) = &self.report else {
-            self.status_msg = "No investigation loaded to export.".to_string();
+            self.set_status("No investigation loaded to export.".to_string());
             return;
         };
         let base = self
@@ -285,14 +292,14 @@ impl App {
         let out_dir = base.join(folder);
         match write_bundle(report, &out_dir) {
             Ok(files) => {
-                self.status_msg = format!(
+                self.set_status(format!(
                     "[ok] Exported {} files to {}",
                     files.len(),
                     out_dir.display()
-                );
+                ));
             }
             Err(err) => {
-                self.status_msg = format!("[!!] Export failed: {err}");
+                self.set_status(format!("[!!] Export failed: {err}"));
             }
         }
         self.show_export = false;
@@ -300,7 +307,7 @@ impl App {
 
     fn export_selected_artifact(&mut self) {
         let Some(report) = &self.report else {
-            self.status_msg = "No investigation loaded to export.".to_string();
+            self.set_status("No investigation loaded to export.".to_string());
             return;
         };
         let target = report
@@ -308,15 +315,15 @@ impl App {
             .get(self.artifact_idx)
             .or_else(|| report.artifacts.first());
         let Some(art) = target else {
-            self.status_msg = "No artifact selected.".to_string();
+            self.set_status("No artifact selected.".to_string());
             self.show_export = false;
             return;
         };
         let Some(bytes) = &art.retained_bytes else {
-            self.status_msg = format!(
+            self.set_status(format!(
                 "[!] Raw bytes not retained in memory for {} ({})",
                 art.id, art.name
-            );
+            ));
             self.show_export = false;
             return;
         };
@@ -325,7 +332,7 @@ impl App {
             .clone()
             .unwrap_or_else(|| self.cwd.clone());
         if let Err(err) = fs::create_dir_all(&base) {
-            self.status_msg = format!("[!!] Export failed: {err}");
+            self.set_status(format!("[!!] Export failed: {err}"));
             self.show_export = false;
             return;
         }
@@ -333,15 +340,15 @@ impl App {
         let target_path = base.join(fname);
         match fs::write(&target_path, bytes) {
             Ok(()) => {
-                self.status_msg = format!(
+                self.set_status(format!(
                     "[ok] Exported {} ({} B) to {}",
                     art.id,
                     bytes.len(),
                     target_path.display()
-                );
+                ));
             }
             Err(err) => {
-                self.status_msg = format!("[!!] Export failed: {err}");
+                self.set_status(format!("[!!] Export failed: {err}"));
             }
         }
         self.show_export = false;
@@ -394,13 +401,13 @@ impl App {
             return;
         }
 
+        self.status_dirty = false;
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('e') if self.screen == Screen::Investigation && self.report.is_some() => {
                 self.show_export = true;
             }
-            KeyCode::Char('d') => {}
             KeyCode::Char('h') if self.screen != Screen::Home => self.screen = Screen::Home,
             KeyCode::Char('b') | KeyCode::Char('i') => self.screen = Screen::Browser,
             KeyCode::Char('w') => {
@@ -489,11 +496,12 @@ impl App {
                         if path.exists() {
                             self.investigate(&path);
                         } else {
-                            self.status_msg = format!("File no longer exists: {}", entry.root_path);
+                            self.set_status(format!("File no longer exists: {}", entry.root_path));
                         }
                     } else {
-                        self.status_msg =
-                            "History entry has no recorded path (e.g. stdin).".to_string();
+                        self.set_status(
+                            "History entry has no recorded path (e.g. stdin).".to_string(),
+                        );
                     }
                 }
             }
@@ -532,7 +540,8 @@ impl App {
                         .map_or(0, |r| r.findings.len().saturating_sub(1));
                     self.finding_sel = (self.finding_sel + 1).min(max);
                 } else if self.tab == Tab::Hex {
-                    self.hex_offset = self.hex_offset.saturating_add(16);
+                    let max_off = self.current_hex_max_offset();
+                    self.hex_offset = self.hex_offset.saturating_add(16).min(max_off);
                 } else {
                     self.scroll = self.scroll.saturating_add(1);
                 }
@@ -546,7 +555,8 @@ impl App {
             }
             KeyCode::PageDown => {
                 if self.tab == Tab::Hex && self.search_query.is_empty() {
-                    self.hex_offset = self.hex_offset.saturating_add(256);
+                    let max_off = self.current_hex_max_offset();
+                    self.hex_offset = self.hex_offset.saturating_add(256).min(max_off);
                 } else {
                     self.scroll = self.scroll.saturating_add(12);
                 }
@@ -554,6 +564,7 @@ impl App {
             KeyCode::Home => {
                 self.scroll = 0;
                 self.hex_offset = 0;
+                self.finding_sel = 0;
             }
             KeyCode::Char('[') if self.tab == Tab::Hex => {
                 self.artifact_idx = self.artifact_idx.saturating_sub(1);
@@ -577,8 +588,10 @@ impl App {
                     }
                     self.hex_offset = (off as usize) & !0x0f;
                     self.tab = Tab::Hex;
-                    self.status_msg =
-                        format!("Jumped to {} offset 0x{off:x} from {}", f.artifact_id, f.id);
+                    self.set_status(format!(
+                        "Jumped to {} offset 0x{off:x} from {}",
+                        f.artifact_id, f.id
+                    ));
                 }
             }
             KeyCode::Esc => {
@@ -591,38 +604,59 @@ impl App {
             }
             KeyCode::Char('1') => {
                 self.search_query.clear();
+                self.scroll = 0;
                 self.tab = Tab::Overview;
             }
             KeyCode::Char('2') => {
                 self.search_query.clear();
+                self.scroll = 0;
                 self.tab = Tab::Structure;
             }
             KeyCode::Char('3') => {
                 self.search_query.clear();
+                self.scroll = 0;
                 self.tab = Tab::Metadata;
             }
             KeyCode::Char('4') => {
                 self.search_query.clear();
+                self.scroll = 0;
                 self.tab = Tab::Contents;
             }
             KeyCode::Char('5') => {
                 self.search_query.clear();
+                self.scroll = 0;
                 self.tab = Tab::Decode;
             }
             KeyCode::Char('6') => {
                 self.search_query.clear();
+                self.scroll = 0;
                 self.tab = Tab::Findings;
             }
             KeyCode::Char('7') => {
                 self.search_query.clear();
+                self.scroll = 0;
                 self.tab = Tab::Hex;
             }
             KeyCode::Char('8') => {
                 self.search_query.clear();
+                self.scroll = 0;
                 self.tab = Tab::Report;
             }
             _ => {}
         }
+    }
+
+    fn current_hex_max_offset(&self) -> usize {
+        self.report
+            .as_ref()
+            .and_then(|r| {
+                r.artifacts
+                    .get(self.artifact_idx)
+                    .or_else(|| r.artifacts.first())
+            })
+            .and_then(|a| a.retained_bytes.as_ref())
+            .map(|b| b.len().saturating_sub(1) & !0x0f)
+            .unwrap_or(0)
     }
 
     fn accent(&self) -> Color {
@@ -761,21 +795,27 @@ impl App {
     /// Render the current screen into a `ratatui::Frame`.
     pub fn render(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
+        let w = area.width as usize;
         let footer_text = if self.search_active {
-            format!(
-                " Search all artifacts: {}_  (Enter apply, Esc clear)",
-                self.search_query
-            )
+            format!(" Search: {}_ (Enter apply, Esc clear)", self.search_query)
+        } else if self.status_dirty && !self.status_msg.is_empty() {
+            format!(" {}", self.status_msg)
         } else if !self.search_query.is_empty() && self.screen == Screen::Investigation {
-            format!(
-                " Filter: '{}' (Esc clear)   ? help   / search   e export   h home   q quit",
-                self.search_query
-            )
-        } else if self.screen == Screen::Home {
-            " Up/Down move   Enter open   . hidden   w workspaces   y history   ? help   q quit"
-                .to_string()
+            if w < 60 {
+                format!(" '{}' Esc clear  ? help  q quit", self.search_query)
+            } else {
+                format!(
+                    " Filter: '{}' (Esc clear)   ? help   / search   e export   h home   q quit",
+                    self.search_query
+                )
+            }
         } else {
-            " ? help   / search   e export   h home   q quit".to_string()
+            self.screen_footer_hint(w).to_string()
+        };
+        let footer_style = if self.status_dirty && !self.search_active {
+            self.accent_style()
+        } else {
+            self.dim_style()
         };
 
         if self.screen == Screen::Home {
@@ -784,10 +824,7 @@ impl App {
                 .constraints([Constraint::Min(1), Constraint::Length(1)])
                 .split(area);
             self.render_home(frame, chunks[0]);
-            let footer = Paragraph::new(Span::styled(
-                clip_plain(&footer_text, area.width as usize),
-                self.dim_style(),
-            ));
+            let footer = Paragraph::new(Span::styled(clip_plain(&footer_text, w), footer_style));
             frame.render_widget(footer, chunks[1]);
         } else {
             let chunks = Layout::default()
@@ -806,15 +843,21 @@ impl App {
                 Screen::Workspaces => "WORKSPACES",
                 Screen::History => "HISTORY",
             };
-            let header = Paragraph::new(Line::from(vec![
-                Span::styled(" [X] ", self.border_style()),
-                Span::styled("VIEWPOINT ", self.accent_style()),
-                Span::styled("// GOD'S EYE  ", self.dim_style()),
-                Span::styled("mode: ", self.text_style()),
-                Span::styled(self.mode.to_string(), self.accent_style()),
-                Span::styled(format!("  [{screen_label}]"), self.text_style()),
-            ]))
-            .block(self.rounded_block(""));
+            let header_line = if w < 46 {
+                Line::from(vec![
+                    Span::styled(" [X] ", self.border_style()),
+                    Span::styled("VIEWPOINT ", self.accent_style()),
+                    Span::styled(format!("[{screen_label}]"), self.text_style()),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(" [X] ", self.border_style()),
+                    Span::styled("VIEWPOINT ", self.accent_style()),
+                    Span::styled("// GOD'S EYE  ", self.dim_style()),
+                    Span::styled(format!("[{screen_label}]"), self.text_style()),
+                ])
+            };
+            let header = Paragraph::new(header_line).block(self.rounded_block(""));
             frame.render_widget(header, chunks[0]);
 
             match self.screen {
@@ -825,10 +868,7 @@ impl App {
                 Screen::History => self.render_history(frame, chunks[1]),
             }
 
-            let footer = Paragraph::new(Span::styled(
-                clip_plain(&footer_text, area.width as usize),
-                self.dim_style(),
-            ));
+            let footer = Paragraph::new(Span::styled(clip_plain(&footer_text, w), footer_style));
             frame.render_widget(footer, chunks[2]);
         }
 
@@ -836,6 +876,41 @@ impl App {
             self.render_help_overlay(frame, area);
         } else if self.show_export {
             self.render_export_overlay(frame, area);
+        }
+    }
+
+    fn screen_footer_hint(&self, width: usize) -> &'static str {
+        match self.screen {
+            Screen::Home | Screen::Browser => {
+                if width < 55 {
+                    " Enter open  . hidden  ? help  q quit"
+                } else if width < 78 {
+                    " Up/Down move  Enter open  . hidden  y hist  ? help  q quit"
+                } else {
+                    " Up/Down move   Enter open   . hidden   w workspaces   y history   ? help   q quit"
+                }
+            }
+            Screen::Investigation => {
+                if width < 50 {
+                    " ? help  / find  e exp  h home  q quit"
+                } else {
+                    " ? help   / search   e export   h home   q quit"
+                }
+            }
+            Screen::Workspaces => {
+                if width < 50 {
+                    " b browse  y hist  h home  ? help  q"
+                } else {
+                    " b browse   y history   h home   ? help   q quit"
+                }
+            }
+            Screen::History => {
+                if width < 50 {
+                    " Enter open  h home  ? help  q quit"
+                } else {
+                    " Up/Down move   Enter open   h home   ? help   q quit"
+                }
+            }
         }
     }
 
@@ -951,6 +1026,7 @@ impl App {
             frame.render_widget(empty, area);
             return;
         }
+        let inner_w = area.width.saturating_sub(2) as usize;
         let inner_h = area.height.saturating_sub(2).max(1) as usize;
         let start = self.history_sel.saturating_sub(inner_h / 2);
         let items: Vec<ListItem<'_>> = self
@@ -960,16 +1036,26 @@ impl App {
             .skip(start)
             .take(inner_h)
             .map(|(idx, e)| {
-                let short_sha: String = e.root_sha256.chars().take(12).collect();
-                let row = format!(
-                    " #{:<3} {:<24} {:<10} {:<6} find={:<3} sha={short_sha}  {}",
-                    e.id,
-                    clip_plain(&e.root_name, 24),
-                    clip_plain(&e.format_label, 10),
-                    e.mode,
-                    e.findings_count,
-                    clip_plain(&e.finished_at, 19)
-                );
+                let row = if inner_w < 60 {
+                    let name_w = inner_w.saturating_sub(14).max(8);
+                    format!(
+                        " #{:<3} {} f={}",
+                        e.id,
+                        clip_plain(&e.root_name, name_w),
+                        e.findings_count
+                    )
+                } else {
+                    let short_sha: String = e.root_sha256.chars().take(12).collect();
+                    let name_w = inner_w.saturating_sub(54).clamp(12, 24);
+                    format!(
+                        " #{:<3} {:<name_w$} {:<10} find={:<3} sha={short_sha}  {}",
+                        e.id,
+                        clip_plain(&e.root_name, name_w),
+                        clip_plain(&e.format_label, 10),
+                        e.findings_count,
+                        clip_plain(&e.finished_at, 19)
+                    )
+                };
                 let style = if idx == self.history_sel {
                     self.highlight_style()
                 } else {
@@ -978,17 +1064,21 @@ impl App {
                 ListItem::new(row).style(style)
             })
             .collect();
-        let list = List::new(items).block(self.rounded_block(Span::styled(
+        let title = if inner_w < 46 {
+            format!(" History ({}) ", self.history_entries.len())
+        } else {
             format!(
                 " History ({} entries — Enter to reopen) ",
                 self.history_entries.len()
-            ),
-            self.accent_style(),
-        )));
+            )
+        };
+        let list =
+            List::new(items).block(self.rounded_block(Span::styled(title, self.accent_style())));
         frame.render_widget(list, area);
     }
 
     fn render_browser(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let inner_w = area.width.saturating_sub(2) as usize;
         let inner_h = area.height.saturating_sub(2) as usize;
         let list_h = inner_h.max(1);
         if self.browser_sel < self.browser_scroll {
@@ -996,6 +1086,8 @@ impl App {
         } else if self.browser_sel >= self.browser_scroll + list_h {
             self.browser_scroll = self.browser_sel + 1 - list_h;
         }
+        let size_col = if inner_w < 50 { 9usize } else { 12usize };
+        let name_col = inner_w.saturating_sub(7 + size_col + 2).max(8);
         let items: Vec<ListItem<'_>> = self
             .entries
             .iter()
@@ -1006,10 +1098,13 @@ impl App {
                 let marker = if e.is_dir { "[DIR]" } else { "     " };
                 let size_s = if e.is_dir {
                     "-".to_string()
+                } else if inner_w < 50 {
+                    format_human_size(e.size)
                 } else {
                     format!("{} B", e.size)
                 };
-                let row = format!(" {marker} {:<44} {:>12}", e.name, size_s);
+                let display_name = clip_plain(&e.name, name_col);
+                let row = format!(" {marker} {display_name:<name_col$} {size_s:>size_col$}");
                 let style = if idx == self.browser_sel {
                     self.highlight_style()
                 } else {
@@ -1018,11 +1113,20 @@ impl App {
                 ListItem::new(row).style(style)
             })
             .collect();
-        let title = format!(
-            " Browser: {} ([.] hidden={}) ",
-            self.cwd.display(),
-            if self.show_hidden { "on" } else { "off" }
-        );
+        let cwd_s = self.cwd.display().to_string();
+        let title_budget = inner_w.saturating_sub(26).max(6);
+        let title = if inner_w < 46 {
+            format!(
+                " Browser: {} ",
+                shorten_middle(&cwd_s, inner_w.saturating_sub(12).max(6))
+            )
+        } else {
+            format!(
+                " Browser: {} ([.] hidden={}) ",
+                shorten_middle(&cwd_s, title_budget),
+                if self.show_hidden { "on" } else { "off" }
+            )
+        };
         let list =
             List::new(items).block(self.rounded_block(Span::styled(title, self.accent_style())));
         frame.render_widget(list, area);
@@ -1034,10 +1138,41 @@ impl App {
             .constraints([Constraint::Length(3), Constraint::Min(1)])
             .split(area);
 
-        let titles: Vec<Line<'_>> = Tab::ALL.iter().map(|t| Line::from(t.title())).collect();
+        let compact_tabs = area.width < 88;
+        let titles: Vec<Line<'_>> = Tab::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let label = if area.width < 52 {
+                    format!("{}", i + 1)
+                } else if compact_tabs {
+                    match t {
+                        Tab::Overview => "OVW",
+                        Tab::Structure => "STR",
+                        Tab::Metadata => "META",
+                        Tab::Contents => "CNT",
+                        Tab::Decode => "DEC",
+                        Tab::Findings => "FIND",
+                        Tab::Hex => "HEX",
+                        Tab::Report => "RPT",
+                    }
+                    .to_string()
+                } else {
+                    t.title().to_string()
+                };
+                Line::from(label)
+            })
+            .collect();
         let tabs = Tabs::new(titles)
             .select(self.tab.index())
-            .block(self.rounded_block(Span::styled(" Tabs (1-8 / Tab) ", self.accent_style())))
+            .block(self.rounded_block(Span::styled(
+                if area.width < 52 {
+                    format!(" {} (1-8) ", self.tab.title())
+                } else {
+                    " Tabs (1-8 / Tab) ".to_string()
+                },
+                self.accent_style(),
+            )))
             .style(self.text_style())
             .highlight_style(self.highlight_style());
         frame.render_widget(tabs, chunks[0]);
@@ -1083,32 +1218,24 @@ impl App {
 
             let detail_lines = if let Some(f) = report.findings.get(self.finding_sel) {
                 let (plain, next) = explain_finding(f);
-                vec![
+                let mut dl = vec![
                     Line::from(Span::styled(
-                        format!(
-                            " {} {}",
-                            severity_symbol(f.severity),
-                            clip_plain(&f.title, width.saturating_sub(8))
-                        ),
+                        format!(" {} {}", severity_symbol(f.severity), f.title),
                         match f.severity {
                             Severity::Critical | Severity::High => self.red_style(),
                             Severity::Medium => self.yellow_style(),
                             Severity::Low | Severity::Info => self.dim_style(),
                         },
                     )),
-                    Line::from(Span::styled(
-                        format!(" {}", clip_plain(&plain, width.saturating_sub(4))),
-                        self.text_style(),
-                    )),
-                    Line::from(Span::styled(
-                        if f.severity >= Severity::Medium && !next.is_empty() {
-                            format!(" Next: {}", clip_plain(&next, width.saturating_sub(10)))
-                        } else {
-                            String::new()
-                        },
+                    Line::from(Span::styled(format!(" {plain}"), self.text_style())),
+                ];
+                if f.severity >= Severity::Medium && !next.is_empty() {
+                    dl.push(Line::from(Span::styled(
+                        format!(" Next: {next}"),
                         self.accent_style(),
-                    )),
-                ]
+                    )));
+                }
+                dl
             } else {
                 vec![Line::from(Span::styled(
                     " No finding selected.",
@@ -1308,7 +1435,7 @@ impl App {
                     ]));
                 }
 
-                // 4. Inside (concise summary)
+                // 4. Inside (grouped routine PDF streams; always show flagged/finding children)
                 let children: Vec<&ArtifactRecord> = report.artifacts.iter().skip(1).collect();
                 if !children.is_empty() {
                     let finding_arts: HashSet<&str> = report
@@ -1316,16 +1443,24 @@ impl App {
                         .iter()
                         .map(|f| f.artifact_id.0.as_str())
                         .collect();
-                    let pdf_streams = children
-                        .iter()
-                        .filter(|a| {
-                            !finding_arts.contains(a.id.0.as_str())
-                                && !a.indicators.iter().any(|i| i.kind == "flag_pattern")
-                                && a.transformation_chain
-                                    .last()
-                                    .is_some_and(|s| s.method == "pdf_flate_stream")
-                        })
-                        .count();
+                    let mut pdf_streams = 0usize;
+                    let mut flagged_children: Vec<&ArtifactRecord> = Vec::new();
+                    let mut other_children: Vec<&ArtifactRecord> = Vec::new();
+                    for a in children {
+                        let has_hit = finding_arts.contains(a.id.0.as_str())
+                            || a.indicators.iter().any(|i| i.kind == "flag_pattern");
+                        let is_pdf_stream = a
+                            .transformation_chain
+                            .last()
+                            .is_some_and(|s| s.method == "pdf_flate_stream");
+                        if has_hit {
+                            flagged_children.push(a);
+                        } else if is_pdf_stream {
+                            pdf_streams += 1;
+                        } else {
+                            other_children.push(a);
+                        }
+                    }
                     out.push(Line::from(""));
                     out.push(Line::from(Span::styled("  INSIDE", accent)));
                     if pdf_streams > 0 {
@@ -1340,8 +1475,20 @@ impl App {
                             ),
                             self.text_style(),
                         )));
-                    } else {
-                        for a in children.iter().take(2) {
+                    }
+                    for a in flagged_children {
+                        let short = short_child_name(&report.root_name, &a.name);
+                        out.push(Line::from(Span::styled(
+                            format!(
+                                "    {} ({})",
+                                clip_plain(short, text_w.saturating_sub(18)),
+                                format_human_size(a.size)
+                            ),
+                            self.yellow_style(),
+                        )));
+                    }
+                    if pdf_streams == 0 {
+                        for a in other_children.iter().take(2) {
                             let short = short_child_name(&report.root_name, &a.name);
                             out.push(Line::from(Span::styled(
                                 format!(
@@ -1550,26 +1697,32 @@ impl App {
                     .get(self.artifact_idx)
                     .or_else(|| report.artifacts.first());
                 if let Some(art) = target {
-                    out.push(Line::from(Span::styled(
+                    let hex_header = if width < 58 {
+                        format!(" {} ({} B) [ / ] switch", art.id, art.size)
+                    } else {
                         format!(
-                            " Artifact {} ({}, {} B) — [[]/[]] switch artifact, [e] export",
+                            " Artifact {} ({}, {} B) — [ / ] switch artifact, [e] export",
                             art.id, art.name, art.size
-                        ),
+                        )
+                    };
+                    out.push(Line::from(Span::styled(
+                        clip_plain(&hex_header, width),
                         accent,
                     )));
                     if let Some(bytes) = &art.retained_bytes {
                         let start = self.hex_offset.min(bytes.len().saturating_sub(1));
                         let rows = content_h.saturating_sub(1).max(1);
+                        let bytes_per_row = if width < 56 { 8usize } else { 16usize };
                         for row in 0..rows {
-                            let off = start + row * 16;
+                            let off = start + row * bytes_per_row;
                             if off >= bytes.len() {
                                 break;
                             }
-                            let end = (off + 16).min(bytes.len());
+                            let end = (off + bytes_per_row).min(bytes.len());
                             let slice = &bytes[off..end];
-                            let mut hex = String::with_capacity(48);
-                            let mut asc = String::with_capacity(16);
-                            for i in 0..16 {
+                            let mut hex = String::with_capacity(bytes_per_row * 3);
+                            let mut asc = String::with_capacity(bytes_per_row);
+                            for i in 0..bytes_per_row {
                                 if let Some(&b) = slice.get(i) {
                                     hex.push_str(&format!("{b:02x} "));
                                     asc.push(if (0x20..=0x7e).contains(&b) {
@@ -1581,8 +1734,13 @@ impl App {
                                     hex.push_str("   ");
                                 }
                             }
+                            let row_line = if width < 40 {
+                                format!(" {off:06x} {hex}")
+                            } else {
+                                format!(" {off:08x}  {hex} |{asc}|")
+                            };
                             out.push(Line::from(Span::styled(
-                                format!(" {off:08x}  {hex} |{asc}|"),
+                                clip_plain(&row_line, width),
                                 self.text_style(),
                             )));
                         }
@@ -1615,12 +1773,12 @@ impl App {
             Line::from("  [h] Home   [b] Browse   [w] Workspaces   [y] History"),
             Line::from("  [j]/[k] or Up/Down Move / Scroll   [Enter] Open / Jump"),
             Line::from("  [1]-[8] or Tab/Shift+Tab Switch investigation tabs"),
-            Line::from("  [[] / []] Switch artifact in Hex view"),
+            Line::from("  [ / ] Switch artifact in Hex view"),
             Line::from(""),
             Line::from(Span::styled(" Tools", self.accent_style())),
             Line::from("  [/] Search across all artifacts   [Esc] Clear / Back"),
             Line::from("  [e] Export selected artifact or full report bundle"),
-            Line::from("  [d] Toggle deep mode              [q] Quit"),
+            Line::from("  [q] Quit"),
             Line::from(""),
             Line::from(Span::styled(" Symbol Legend", self.accent_style())),
             Line::from(vec![
@@ -1641,14 +1799,17 @@ impl App {
                 self.dim_style(),
             )),
         ];
-        let help = Paragraph::new(lines).block(
-            self.rounded_block(Span::styled(" Help — VIEWPOINT v1.1 ", self.accent_style())),
-        );
+        let help = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(self.rounded_block(Span::styled(
+                format!(" Help — VIEWPOINT v{} ", env!("CARGO_PKG_VERSION")),
+                self.accent_style(),
+            )));
         frame.render_widget(help, popup);
     }
 
     fn render_export_overlay(&self, frame: &mut Frame<'_>, area: Rect) {
-        let popup = centered_rect(area, 60, 9);
+        let popup = centered_rect(area, 66, 9);
         frame.render_widget(Clear, popup);
         let art_label = self
             .report
@@ -1663,38 +1824,39 @@ impl App {
         let lines = vec![
             Line::from(""),
             Line::from(Span::styled(
-                "  [r]  Export full report bundle (JSON, MD, HTML + extracted)",
+                "  [r]  Export report bundle (JSON, MD, HTML + extracted)",
                 self.text_style(),
             )),
             Line::from(Span::styled(
-                format!(
-                    "  [a]  Export selected artifact bytes: {}",
-                    clip_plain(&art_label, 28)
-                ),
+                format!("  [a]  Export selected artifact: {art_label}"),
                 self.text_style(),
             )),
             Line::from(""),
             Line::from(Span::styled("  [Esc] Cancel", self.dim_style())),
         ];
         let exp = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
             .block(self.rounded_block(Span::styled(" Export ", self.accent_style())));
         frame.render_widget(exp, popup);
     }
 }
 
 fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
-    let w = max_w.min(area.width.saturating_sub(2)).max(20);
-    let h = max_h.min(area.height.saturating_sub(2)).max(6);
+    let w = max_w.min(area.width.saturating_sub(2)).min(area.width);
+    let h = max_h.min(area.height.saturating_sub(2)).min(area.height);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
     Rect::new(x, y, w, h)
 }
 
-fn default_history_path() -> Option<PathBuf> {
-    if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
+fn history_path_from_env(
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg.filter(|v| !v.is_empty()) {
         Some(PathBuf::from(xdg).join("viewpoint").join("history.db"))
     } else {
-        env::var_os("HOME").map(|h| {
+        home.filter(|v| !v.is_empty()).map(|h| {
             PathBuf::from(h)
                 .join(".local")
                 .join("share")
@@ -1702,6 +1864,13 @@ fn default_history_path() -> Option<PathBuf> {
                 .join("history.db")
         })
     }
+}
+
+fn default_history_path() -> Option<PathBuf> {
+    history_path_from_env(
+        env::var_os("XDG_DATA_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+    )
 }
 
 fn clip_plain(s: &str, max: usize) -> String {
@@ -1731,9 +1900,9 @@ pub fn run_tui(initial_path: Option<PathBuf>, mode: InvestigationMode) -> io::Re
         ));
     }
     enable_raw_mode()?;
+    let _cleanup = TerminalCleanup;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let _cleanup = TerminalCleanup;
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -1895,5 +2064,137 @@ mod tests {
         assert!(hist_text.contains("sample_hist.bin"));
 
         let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn centered_rect_clamps_on_tiny_terminal() {
+        let tiny = Rect::new(0, 0, 10, 5);
+        let r = centered_rect(tiny, 64, 18);
+        assert!(r.x + r.width <= tiny.x + tiny.width);
+        assert!(r.y + r.height <= tiny.y + tiny.height);
+        assert!(r.width <= tiny.width);
+        assert!(r.height <= tiny.height);
+    }
+
+    #[test]
+    fn history_path_ignores_empty_xdg_data_home() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            history_path_from_env(Some(OsStr::new("")), Some(OsStr::new("/home/alice"))),
+            Some(PathBuf::from(
+                "/home/alice/.local/share/viewpoint/history.db"
+            ))
+        );
+        assert_eq!(
+            history_path_from_env(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/alice"))),
+            Some(PathBuf::from("/xdg/viewpoint/history.db"))
+        );
+    }
+
+    #[test]
+    fn overview_shows_flagged_children_alongside_pdf_streams() {
+        let mut report = default_engine().investigate_bytes(
+            "bundle.pdf",
+            None,
+            b"%PDF-1.4\n%%EOF".to_vec(),
+            InvestigationMode::Deep,
+            None,
+            None,
+        );
+        let mut routine = report.artifacts[0].clone();
+        routine.id = viewpoint_core::ArtifactId("A0002".to_string());
+        routine.name = "bundle.pdf#stream1".to_string();
+        routine.depth = 1;
+        routine.transformation_chain = vec![viewpoint_core::TransformationStep {
+            method: "pdf_flate_stream".to_string(),
+            detail: String::new(),
+            offset: Some(0),
+            length: Some(0),
+        }];
+        let mut flagged = routine.clone();
+        flagged.id = viewpoint_core::ArtifactId("A0003".to_string());
+        flagged.name = "bundle.pdf#secret_stream".to_string();
+        flagged.indicators.push(viewpoint_core::Indicator {
+            kind: "flag_pattern".to_string(),
+            value: "FLAG{hidden_in_pdf}".to_string(),
+            offset: Some(0),
+        });
+        report.artifacts.push(routine);
+        report.artifacts.push(flagged);
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::new(None, InvestigationMode::Default);
+        app.load_report(report);
+        terminal.draw(|f| app.render(f)).expect("draw overview");
+        let ov = buffer_text(&terminal);
+        assert!(
+            ov.contains("1 compressed PDF stream"),
+            "missing stream count:\n{ov}"
+        );
+        assert!(ov.contains("secret_stream"), "missing flagged child:\n{ov}");
+    }
+
+    #[test]
+    fn renders_narrow_40_60_80_screens_and_status_message() {
+        let engine = default_engine();
+        let report = engine.investigate_bytes(
+            "narrow_demo.txt",
+            None,
+            b"hello world CTFlearn{narrow_ok}\n".to_vec(),
+            InvestigationMode::Deep,
+            None,
+            None,
+        );
+        for &(w, h) in &[(40u16, 24u16), (60, 24), (80, 24)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            let mut app = App::new(None, InvestigationMode::Deep);
+            app.load_report(report.clone());
+            terminal.draw(|f| app.render(f)).expect("draw overview");
+            let ov = buffer_text(&terminal);
+            assert!(
+                !ov.contains("mode:"),
+                "mode should be removed from header at {w}x{h}"
+            );
+
+            app.handle_key_event(KeyEvent::from(KeyCode::Char('7')));
+            terminal.draw(|f| app.render(f)).expect("draw hex");
+            let hex = buffer_text(&terminal);
+            assert!(
+                !hex.contains("[[]"),
+                "double bracket typo in hex at {w}x{h}"
+            );
+
+            app.handle_key_event(KeyEvent::from(KeyCode::Char('?')));
+            terminal.draw(|f| app.render(f)).expect("draw help");
+            let help = buffer_text(&terminal);
+            assert!(
+                help.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+                "help should show crate version at {w}x{h}"
+            );
+            assert!(
+                !help.contains("Toggle deep mode"),
+                "stale deep mode hint in help"
+            );
+            assert!(
+                !help.contains("[[]"),
+                "double bracket typo in help at {w}x{h}"
+            );
+            app.handle_key_event(KeyEvent::from(KeyCode::Esc));
+
+            app.set_status("[ok] Status visible".to_string());
+            terminal.draw(|f| app.render(f)).expect("draw status");
+            let with_status = buffer_text(&terminal);
+            assert!(
+                with_status.contains("[ok] Status visible"),
+                "status_msg should render in footer at {w}x{h}"
+            );
+            app.handle_key_event(KeyEvent::from(KeyCode::Char('1')));
+            assert!(
+                !app.status_dirty,
+                "navigation key should clear status_dirty"
+            );
+        }
     }
 }

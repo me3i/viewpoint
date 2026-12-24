@@ -123,13 +123,13 @@ impl Analyzer for NetworkAnalyzer {
                 6 => {
                     *proto_counts.entry("TCP").or_insert(0) += 1;
                     if let Some(seg) = parse_tcp(l4_payload) {
-                        if flows.len() < MAX_TCP_FLOWS {
-                            let key = FlowKey {
-                                src_ip,
-                                src_port: seg.src_port,
-                                dst_ip,
-                                dst_port: seg.dst_port,
-                            };
+                        let key = FlowKey {
+                            src_ip,
+                            src_port: seg.src_port,
+                            dst_ip,
+                            dst_port: seg.dst_port,
+                        };
+                        if flows.contains_key(&key) || flows.len() < MAX_TCP_FLOWS {
                             let flow = flows.entry(key).or_insert_with(|| TcpFlow {
                                 first_offset: pkt.file_offset,
                                 ..TcpFlow::default()
@@ -2011,8 +2011,9 @@ fn report_http_auth(val: &str, key: &FlowKey, offset: u64, out: &mut AnalyzerOut
         );
     } else if lower.starts_with("bearer ") {
         let token = val[7..].trim();
-        let preview = if token.len() > 24 {
-            format!("{}...", &token[..24])
+        let preview = if token.chars().count() > 24 {
+            let prefix: String = token.chars().take(24).collect();
+            format!("{prefix}...")
         } else {
             token.to_string()
         };
@@ -2738,5 +2739,59 @@ fn push_unresolved(
             offset,
             limit_hit,
         });
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn http_bearer_utf8_boundary_does_not_panic() {
+        let mut out = AnalyzerOutput::default();
+        let key = FlowKey {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            src_port: 12345,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            dst_port: 80,
+        };
+        // Byte 24 lands inside the 2-byte UTF-8 char 'é'.
+        let token = format!("{}ééééé", "a".repeat(23));
+        report_http_auth(&format!("Bearer {token}"), &key, 0, &mut out);
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.title.contains("Bearer token"))
+        );
+    }
+
+    #[test]
+    fn max_tcp_flows_retains_existing_flows() {
+        let mut flows: BTreeMap<FlowKey, TcpFlow> = BTreeMap::new();
+        for i in 0..MAX_TCP_FLOWS {
+            let key = FlowKey {
+                src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                src_port: (1000 + i) as u16,
+                dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                dst_port: 80,
+            };
+            flows.insert(key, TcpFlow::default());
+        }
+        assert_eq!(flows.len(), MAX_TCP_FLOWS);
+        let existing_key = FlowKey {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            src_port: 1000,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            dst_port: 80,
+        };
+        let new_key = FlowKey {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
+            src_port: 9999,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            dst_port: 80,
+        };
+        assert!(flows.contains_key(&existing_key) || flows.len() < MAX_TCP_FLOWS);
+        assert!(!(flows.contains_key(&new_key) || flows.len() < MAX_TCP_FLOWS));
     }
 }

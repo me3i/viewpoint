@@ -155,7 +155,9 @@ pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
         }
 
         // Non-dangerous suspicious evidence.
-        if is_benign_hidden_data_title(&title_lc) {
+        let is_benign = is_benign_hidden_data_title(&title_lc)
+            && !(title_lc.contains("comment") && f.severity >= Severity::High);
+        if is_benign {
             if f.severity >= Severity::Medium {
                 push_unique(
                     &mut suspicious_reasons,
@@ -225,7 +227,7 @@ pub fn explain_finding(finding: &Finding) -> (String, String) {
     if t.contains("flag-like") || t.contains("flag pattern") {
         (
             "A text pattern that looks like a CTF flag was found inside this file.".to_string(),
-            "Verify the flag string shown in the Flags Found box above.".to_string(),
+            "Verify the flag string shown in the FLAGS FOUND section.".to_string(),
         )
     } else if t.contains("macro")
         && (t.contains("auto-run") || d.contains("auto-run") || d.contains("autoopen"))
@@ -425,7 +427,7 @@ pub fn suggested_next_steps(
     }
     if !flags.is_empty() {
         steps.push(format!(
-            "Found {} flag candidate(s) — check the Flags Found box above.",
+            "Found {} flag candidate(s) — check the FLAGS FOUND section.",
             flags.len()
         ));
     }
@@ -624,6 +626,44 @@ mod tests {
             plain.to_ascii_lowercase().contains("view")
                 || plain.to_ascii_lowercase().contains("page"),
             "expected view destination explanation, got: {plain}"
+        );
+    }
+
+    #[test]
+    fn disguised_macho_and_wasm_are_dangerous() {
+        let macho = base_report("vacation.jpg", b"\xCF\xFA\xED\xFE\x07\x00\x00\x01");
+        assert_eq!(compute_verdict(&macho).level, VerdictLevel::Dangerous);
+
+        let wasm = base_report("resume.pdf", b"\x00asm\x01\x00\x00\x00");
+        assert_eq!(compute_verdict(&wasm).level, VerdictLevel::Dangerous);
+    }
+
+    #[test]
+    fn high_severity_comment_finding_is_not_swallowed_and_no_tui_box_wording() {
+        let mut r = base_report("doc.txt", b"FLAG{check_wording}\n");
+        let flag_f = r
+            .findings
+            .iter()
+            .find(|f| f.title.to_ascii_lowercase().contains("flag-like"))
+            .expect("flag finding");
+        let (_, next) = explain_finding(flag_f);
+        assert!(!next.contains("box above"));
+        let steps = suggested_next_steps(&r, &compute_verdict(&r), &["FLAG{check_wording}".into()]);
+        assert!(steps.iter().all(|s| !s.contains("box above")));
+
+        push_finding(
+            &mut r,
+            "Malicious script in comment field",
+            Severity::High,
+            "Suspicious payload",
+            "eval()",
+        );
+        let v = compute_verdict(&r);
+        assert_eq!(v.level, VerdictLevel::Suspicious);
+        assert!(
+            v.reasons
+                .iter()
+                .any(|reason| reason == "Malicious script in comment field")
         );
     }
 }

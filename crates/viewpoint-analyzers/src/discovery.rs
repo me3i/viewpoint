@@ -332,10 +332,8 @@ fn find_carve_end(data: &[u8], off: usize, id: &str, max_len: usize) -> usize {
             max_end
         }
         "gif" => {
-            if let Some(pos) = slice.iter().rposition(|&b| b == 0x3B)
-                && pos > 12
-            {
-                return off + pos + 1;
+            if let Some(end) = find_gif_end(slice) {
+                return off.saturating_add(end).min(max_end);
             }
             max_end
         }
@@ -347,6 +345,67 @@ fn find_carve_end(data: &[u8], off: usize, id: &str, max_len: usize) -> usize {
         }
         _ => max_end,
     }
+}
+
+/// Walk GIF structural blocks from the header and return the byte offset right after trailer `0x3B`.
+fn find_gif_end(slice: &[u8]) -> Option<usize> {
+    if slice.len() < 14 || (!slice.starts_with(b"GIF87a") && !slice.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let packed = slice[10];
+    let has_gct = (packed & 0x80) != 0;
+    let gct_bytes = if has_gct {
+        (1usize << (u32::from(packed & 0x07) + 1)).saturating_mul(3)
+    } else {
+        0
+    };
+    let mut off = 13usize.checked_add(gct_bytes)?;
+    let mut blocks = 0usize;
+    while off < slice.len() && blocks < 1024 {
+        blocks += 1;
+        match slice[off] {
+            0x3B => return Some(off + 1),
+            0x21 => {
+                // Extension block: introducer (1) + label (1) + sub-blocks
+                off = off.checked_add(2)?;
+                loop {
+                    let &sz = slice.get(off)?;
+                    off = off.checked_add(1)?;
+                    if sz == 0 {
+                        break;
+                    }
+                    off = off.checked_add(usize::from(sz))?;
+                }
+            }
+            0x2C => {
+                // Image Descriptor: 10 bytes + optional LCT + LZW min code size (1) + sub-blocks
+                if off.saturating_add(10) > slice.len() {
+                    return None;
+                }
+                let img_packed = slice[off + 9];
+                let has_lct = (img_packed & 0x80) != 0;
+                let lct_bytes = if has_lct {
+                    (1usize << (u32::from(img_packed & 0x07) + 1)).saturating_mul(3)
+                } else {
+                    0
+                };
+                off = off
+                    .checked_add(10)?
+                    .checked_add(lct_bytes)?
+                    .checked_add(1)?;
+                loop {
+                    let &sz = slice.get(off)?;
+                    off = off.checked_add(1)?;
+                    if sz == 0 {
+                        break;
+                    }
+                    off = off.checked_add(usize::from(sz))?;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[cfg(test)]

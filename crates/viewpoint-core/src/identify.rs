@@ -64,6 +64,8 @@ pub fn identify(data: &[u8], name: &str) -> Identification {
                     | ("xlsx", "zip")
                     | ("pptx", "zip")
                     | ("epub", "zip")
+                    | ("odt", "zip")
+                    | ("svg", "xml")
             )
     });
 
@@ -165,60 +167,67 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
         );
     }
     if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        let box_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
         let brand = &data[8..12];
-        if brand == b"avif" || brand == b"avis" {
-            push(
-                out,
-                "avif",
-                "AVIF image",
-                "image/avif",
-                FormatCategory::Image,
-                95,
-                "ISOBMFF ftyp avif",
-            );
-        } else if matches!(
-            brand,
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
-        ) {
-            push(
-                out,
-                "heic",
-                "HEIC/HEIF image",
-                "image/heic",
-                FormatCategory::Image,
-                93,
-                "ISOBMFF ftyp heic/mif1",
-            );
-        } else if matches!(brand, b"M4A " | b"M4B ") {
-            push(
-                out,
-                "m4a",
-                "M4A audio",
-                "audio/mp4",
-                FormatCategory::Media,
-                94,
-                "ISOBMFF ftyp M4A",
-            );
-        } else if brand == b"qt  " {
-            push(
-                out,
-                "mov",
-                "QuickTime MOV video",
-                "video/quicktime",
-                FormatCategory::Media,
-                94,
-                "ISOBMFF ftyp qt",
-            );
-        } else {
-            push(
-                out,
-                "mp4",
-                "MP4 media container",
-                "video/mp4",
-                FormatCategory::Media,
-                88,
-                "ISOBMFF ftyp box",
-            );
+        if (box_size >= 12 || box_size == 1)
+            && brand
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b' ')
+        {
+            if brand == b"avif" || brand == b"avis" {
+                push(
+                    out,
+                    "avif",
+                    "AVIF image",
+                    "image/avif",
+                    FormatCategory::Image,
+                    95,
+                    "ISOBMFF ftyp avif",
+                );
+            } else if matches!(
+                brand,
+                b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+            ) {
+                push(
+                    out,
+                    "heic",
+                    "HEIC/HEIF image",
+                    "image/heic",
+                    FormatCategory::Image,
+                    93,
+                    "ISOBMFF ftyp heic/mif1",
+                );
+            } else if matches!(brand, b"M4A " | b"M4B ") {
+                push(
+                    out,
+                    "m4a",
+                    "M4A audio",
+                    "audio/mp4",
+                    FormatCategory::Media,
+                    94,
+                    "ISOBMFF ftyp M4A",
+                );
+            } else if brand == b"qt  " {
+                push(
+                    out,
+                    "mov",
+                    "QuickTime MOV video",
+                    "video/quicktime",
+                    FormatCategory::Media,
+                    94,
+                    "ISOBMFF ftyp qt",
+                );
+            } else {
+                push(
+                    out,
+                    "mp4",
+                    "MP4 media container",
+                    "video/mp4",
+                    FormatCategory::Media,
+                    88,
+                    "ISOBMFF ftyp box",
+                );
+            }
         }
     }
     if data.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
@@ -273,7 +282,7 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
         || data.starts_with(b"PK\x05\x06")
         || data.starts_with(b"PK\x07\x08")
     {
-        let window = &data[..data.len().min(65536)];
+        let window = &data[..data.len().min(512 * 1024)];
         if memmem(window, b"META-INF/MANIFEST.MF") {
             push(
                 out,
@@ -448,7 +457,10 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
     }
     if data.starts_with(b"MZ") && data.len() >= 64 {
         let pe_off = u32::from_le_bytes([data[60], data[61], data[62], data[63]]) as usize;
-        if pe_off + 4 <= data.len() && &data[pe_off..pe_off + 4] == b"PE\x00\x00" {
+        if data
+            .get(pe_off..)
+            .is_some_and(|s| s.starts_with(b"PE\x00\x00"))
+        {
             push(
                 out,
                 "pe",
@@ -730,10 +742,21 @@ fn detect_text_and_code(data: &[u8], name: &str, out: &mut Vec<FormatDetection>)
 
     // Shebang detection
     if let Some(first_line) = trimmed.lines().next()
-        && first_line.starts_with("#!")
+        && let Some(rest) = first_line.strip_prefix("#!")
     {
-        let fl = first_line.to_ascii_lowercase();
-        if fl.contains("python") {
+        let mut parts = rest.split_whitespace();
+        let interpreter = parts.next().and_then(|tok| {
+            let base = tok.rsplit('/').next().unwrap_or(tok);
+            if base == "env" {
+                parts
+                    .find(|arg| !arg.starts_with('-'))
+                    .map(|a| a.rsplit('/').next().unwrap_or(a))
+            } else {
+                Some(base)
+            }
+        });
+        let interp_lc = interpreter.unwrap_or("").to_ascii_lowercase();
+        if interp_lc.starts_with("python") {
             push(
                 out,
                 "python",
@@ -743,7 +766,7 @@ fn detect_text_and_code(data: &[u8], name: &str, out: &mut Vec<FormatDetection>)
                 94,
                 format!("shebang: {first_line}"),
             );
-        } else if fl.contains("node") || fl.contains("deno") || fl.contains("bun") {
+        } else if matches!(interp_lc.as_str(), "node" | "nodejs" | "deno" | "bun") {
             push(
                 out,
                 "javascript",
@@ -753,7 +776,10 @@ fn detect_text_and_code(data: &[u8], name: &str, out: &mut Vec<FormatDetection>)
                 92,
                 format!("shebang: {first_line}"),
             );
-        } else if fl.contains("sh") || fl.contains("bash") || fl.contains("zsh") {
+        } else if matches!(
+            interp_lc.as_str(),
+            "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"
+        ) {
             push(
                 out,
                 "shell",
@@ -763,7 +789,7 @@ fn detect_text_and_code(data: &[u8], name: &str, out: &mut Vec<FormatDetection>)
                 94,
                 format!("shebang: {first_line}"),
             );
-        } else if fl.contains("ruby") {
+        } else if interp_lc == "ruby" {
             push(
                 out,
                 "ruby",
@@ -773,7 +799,7 @@ fn detect_text_and_code(data: &[u8], name: &str, out: &mut Vec<FormatDetection>)
                 92,
                 format!("shebang: {first_line}"),
             );
-        } else if fl.contains("php") {
+        } else if interp_lc.starts_with("php") {
             push(
                 out,
                 "php",
@@ -783,7 +809,7 @@ fn detect_text_and_code(data: &[u8], name: &str, out: &mut Vec<FormatDetection>)
                 92,
                 format!("shebang: {first_line}"),
             );
-        } else if fl.contains("lua") {
+        } else if interp_lc.starts_with("lua") {
             push(
                 out,
                 "lua",
@@ -975,6 +1001,22 @@ fn check_extension_mismatch(primary: &FormatDetection, name: &str) -> Option<Str
             ext.as_str(),
             "zip" | "jar" | "docx" | "xlsx" | "pptx" | "epub" | "odt" | "apk" | "whl"
         ),
+        "jar" => matches!(ext.as_str(), "jar" | "war" | "ear" | "apk" | "aar"),
+        "docx" => matches!(ext.as_str(), "docx" | "docm" | "dotx" | "dotm"),
+        "xlsx" => matches!(ext.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm"),
+        "pptx" => matches!(ext.as_str(), "pptx" | "pptm" | "potx" | "potm"),
+        "epub" => ext == "epub",
+        "odt" => matches!(ext.as_str(), "odt" | "ott" | "ods" | "odp"),
+        "avif" => ext == "avif",
+        "heic" => matches!(ext.as_str(), "heic" | "heif" | "hif"),
+        "m4a" => matches!(ext.as_str(), "m4a" | "m4b" | "mp4"),
+        "mov" => matches!(ext.as_str(), "mov" | "qt"),
+        "psd" => ext == "psd",
+        "rtf" => ext == "rtf",
+        "cab" => ext == "cab",
+        "avi" => ext == "avi",
+        "webm" => ext == "webm",
+        "mkv" => matches!(ext.as_str(), "mkv" | "mka"),
         "gzip" => matches!(ext.as_str(), "gz" | "gzip" | "tgz"),
         "tar" => ext == "tar",
         "bzip2" => matches!(ext.as_str(), "bz2" | "bzip2"),
@@ -984,6 +1026,12 @@ fn check_extension_mismatch(primary: &FormatDetection, name: &str) -> Option<Str
         "rar" => ext == "rar",
         "elf" => matches!(ext.as_str(), "elf" | "so" | "o" | "bin" | "out"),
         "pe" => matches!(ext.as_str(), "exe" | "dll" | "sys" | "scr" | "ocx"),
+        "macho" => matches!(
+            ext.as_str(),
+            "macho" | "dylib" | "bundle" | "so" | "o" | "bin" | "out" | "app"
+        ),
+        "java_class" => ext == "class",
+        "wasm" => ext == "wasm",
         "sqlite" => matches!(ext.as_str(), "db" | "sqlite" | "sqlite3"),
         "pcap" => matches!(ext.as_str(), "pcap" | "cap"),
         "pcapng" => ext == "pcapng",
@@ -1090,5 +1138,46 @@ mod tests {
     fn identifies_shell_shebang() {
         let id = identify(b"#!/usr/bin/env bash\necho hi\n", "run");
         assert_eq!(id.primary.id, "shell");
+        let wish = identify(b"#!/usr/bin/wish\nputs hi\n", "gui.tcl");
+        assert_ne!(wish.primary.id, "shell");
+    }
+
+    #[test]
+    fn detects_disguised_macho_and_wasm() {
+        let macho = identify(b"\xCF\xFA\xED\xFE\x07\x00\x00\x01", "photo.jpg");
+        assert_eq!(macho.primary.id, "macho");
+        assert_eq!(macho.primary.category, FormatCategory::Executable);
+        assert!(macho.extension_mismatch.is_some());
+
+        let wasm = identify(b"\x00asm\x01\x00\x00\x00", "invoice.pdf");
+        assert_eq!(wasm.primary.id, "wasm");
+        assert_eq!(wasm.primary.category, FormatCategory::Executable);
+        assert!(wasm.extension_mismatch.is_some());
+    }
+
+    #[test]
+    fn valid_odt_and_svg_are_not_polyglot() {
+        let mut odt = b"PK\x03\x04\x14\x00\x00\x00\x00\x00".to_vec();
+        odt.extend_from_slice(b"mimetypeapplication/vnd.oasis.opendocument.text");
+        let odt_id = identify(&odt, "doc.odt");
+        assert_eq!(odt_id.primary.id, "odt");
+        assert!(!odt_id.is_polyglot);
+        assert!(odt_id.extension_mismatch.is_none());
+
+        let svg = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        let svg_id = identify(svg, "icon.svg");
+        assert_eq!(svg_id.primary.id, "svg");
+        assert!(!svg_id.is_polyglot);
+        assert!(svg_id.extension_mismatch.is_none());
+    }
+
+    #[test]
+    fn tightens_ftyp_box_size_and_brand_check() {
+        // Invalid box_size (4 < 12) should not match mp4.
+        let bad = b"\x00\x00\x00\x04ftypisom";
+        assert_ne!(identify(bad, "x.bin").primary.id, "mp4");
+        // Valid box_size and ASCII brand matches mp4.
+        let good = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+        assert_eq!(identify(good, "x.mp4").primary.id, "mp4");
     }
 }

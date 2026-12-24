@@ -95,48 +95,55 @@ impl Analyzer for DecodeAnalyzer {
             });
         }
 
-        if looks_like_zlib(ctx.data)
-            && let Some(decompressed) = bounded_zlib(ctx.data, max_decompress_out)
-            && !decompressed.is_empty()
-            && emitted < max_candidates
-        {
-            emitted += 1;
-            let name = format!("{}.zlib_out", ctx.name);
-            out.findings.push(FindingDraft {
-                title: "Zlib stream decompressed".to_string(),
-                category: "decode".to_string(),
-                severity: Severity::Info,
-                confidence: Confidence::Confirmed,
-                status: EvidenceStatus::Decoded,
-                description: format!(
-                    "Decompressed {} bytes to {} bytes via zlib.",
-                    ctx.data.len(),
-                    decompressed.len()
-                ),
-                evidence: format!("zlib header {:02x} {:02x}", ctx.data[0], ctx.data[1]),
-                offset: Some(0),
-                extraction_hint: Some(name.clone()),
-            });
-            out.extracted.push(ExtractedArtifact {
-                name,
-                data: decompressed,
-                step: TransformationStep {
-                    method: "zlib_decompress".to_string(),
-                    detail: "zlib stream decompression".to_string(),
-                    offset: Some(0),
-                    length: Some(ctx.data.len() as u64),
-                },
-                is_decode_step: true,
-            });
-        } else if looks_like_zlib(ctx.data) {
-            out.unresolved.push(UnresolvedDraft {
-                reason: format!(
-                    "Zlib stream failed validation or exceeded {} MiB decompression limit{deep_hint}",
-                    max_decompress_out / (1024 * 1024)
-                ),
-                offset: Some(0),
-                limit_hit: true,
-            });
+        if looks_like_zlib(ctx.data) {
+            match bounded_zlib_checked(ctx.data, max_decompress_out) {
+                DecompressResult::Ok(decompressed) => {
+                    if !decompressed.is_empty() && emitted < max_candidates {
+                        emitted += 1;
+                        let name = format!("{}.zlib_out", ctx.name);
+                        out.findings.push(FindingDraft {
+                            title: "Zlib stream decompressed".to_string(),
+                            category: "decode".to_string(),
+                            severity: Severity::Info,
+                            confidence: Confidence::Confirmed,
+                            status: EvidenceStatus::Decoded,
+                            description: format!(
+                                "Decompressed {} bytes to {} bytes via zlib.",
+                                ctx.data.len(),
+                                decompressed.len()
+                            ),
+                            evidence: format!(
+                                "zlib header {:02x} {:02x}",
+                                ctx.data[0], ctx.data[1]
+                            ),
+                            offset: Some(0),
+                            extraction_hint: Some(name.clone()),
+                        });
+                        out.extracted.push(ExtractedArtifact {
+                            name,
+                            data: decompressed,
+                            step: TransformationStep {
+                                method: "zlib_decompress".to_string(),
+                                detail: "zlib stream decompression".to_string(),
+                                offset: Some(0),
+                                length: Some(ctx.data.len() as u64),
+                            },
+                            is_decode_step: true,
+                        });
+                    }
+                }
+                DecompressResult::LimitHit => {
+                    out.unresolved.push(UnresolvedDraft {
+                        reason: format!(
+                            "Zlib stream exceeded {} MiB decompression limit{deep_hint}",
+                            max_decompress_out / (1024 * 1024)
+                        ),
+                        offset: Some(0),
+                        limit_hit: true,
+                    });
+                }
+                DecompressResult::Invalid => {}
+            }
         }
 
         // Only run text decoders on printable UTF-8 text (4 MiB default / 16 MiB --deep).
@@ -173,9 +180,30 @@ impl Analyzer for DecodeAnalyzer {
             ("base32", decode_base32(trimmed)),
             ("hex", decode_hex(trimmed)),
             ("binary", decode_binary_bits(trimmed)),
-            ("url_decode", decode_url_percent(trimmed)),
-            ("html_entities", decode_html_entities(trimmed)),
-            ("unicode_escape", decode_escapes(trimmed)),
+            (
+                "url_decode",
+                if count_url_percent_escapes(trimmed) >= 2 {
+                    decode_url_percent(trimmed)
+                } else {
+                    None
+                },
+            ),
+            (
+                "html_entities",
+                if count_html_entities(trimmed) >= 3 {
+                    decode_html_entities(trimmed)
+                } else {
+                    None
+                },
+            ),
+            (
+                "unicode_escape",
+                if count_unicode_hex_escapes(trimmed) >= 2 {
+                    decode_escapes(trimmed)
+                } else {
+                    None
+                },
+            ),
             ("morse", decode_morse(trimmed)),
         ];
 
@@ -409,8 +437,26 @@ impl Analyzer for DecodeAnalyzer {
     }
 }
 
+enum DecompressResult {
+    Ok(Vec<u8>),
+    LimitHit,
+    Invalid,
+}
+
+fn bounded_zlib_checked(data: &[u8], max_out: usize) -> DecompressResult {
+    let mut decoder = ZlibDecoder::new(data).take(max_out.saturating_add(1) as u64);
+    let mut out = Vec::new();
+    if decoder.read_to_end(&mut out).is_err() {
+        return DecompressResult::Invalid;
+    }
+    if out.len() > max_out {
+        return DecompressResult::LimitHit;
+    }
+    DecompressResult::Ok(out)
+}
+
 pub fn bounded_gzip(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    let mut decoder = GzDecoder::new(data).take((max_out + 1) as u64);
+    let mut decoder = GzDecoder::new(data).take(max_out.saturating_add(1) as u64);
     let mut out = Vec::new();
     decoder.read_to_end(&mut out).ok()?;
     if out.len() > max_out {
@@ -420,17 +466,14 @@ pub fn bounded_gzip(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
 }
 
 pub fn bounded_zlib(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    let mut decoder = ZlibDecoder::new(data).take((max_out + 1) as u64);
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out).ok()?;
-    if out.len() > max_out {
-        return None;
+    match bounded_zlib_checked(data, max_out) {
+        DecompressResult::Ok(out) => Some(out),
+        DecompressResult::LimitHit | DecompressResult::Invalid => None,
     }
-    Some(out)
 }
 
 pub fn bounded_deflate(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    let mut decoder = DeflateDecoder::new(data).take((max_out + 1) as u64);
+    let mut decoder = DeflateDecoder::new(data).take(max_out.saturating_add(1) as u64);
     let mut out = Vec::new();
     decoder.read_to_end(&mut out).ok()?;
     if out.len() > max_out {
@@ -573,6 +616,79 @@ fn decode_binary_bits(input: &str) -> Option<Vec<u8>> {
         out.push(v);
     }
     Some(out)
+}
+
+fn count_url_percent_escapes(input: &str) -> usize {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut count = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' && hex_val(bytes[i + 1]).is_some() && hex_val(bytes[i + 2]).is_some() {
+            count += 1;
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn count_html_entities(input: &str) -> usize {
+    let mut rest = input;
+    let mut count = 0usize;
+    while let Some(amp) = rest.find('&') {
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';').filter(|&s| s <= 12) {
+            let entity = &after[1..semi];
+            let valid = matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos" | "nbsp")
+                || ((entity.starts_with("#x") || entity.starts_with("#X"))
+                    && u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .is_some())
+                || (entity.starts_with('#')
+                    && entity[1..]
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32)
+                        .is_some());
+            if valid {
+                count += 1;
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        rest = &after[1..];
+    }
+    count
+}
+
+fn count_unicode_hex_escapes(input: &str) -> usize {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut count = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes[i + 1] == b'u'
+                && i + 6 <= bytes.len()
+                && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                count += 1;
+                i += 6;
+                continue;
+            }
+            if bytes[i + 1] == b'x'
+                && i + 4 <= bytes.len()
+                && bytes[i + 2..i + 4].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                count += 1;
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    count
 }
 
 fn decode_url_percent(input: &str) -> Option<Vec<u8>> {
@@ -1034,5 +1150,16 @@ mod tests {
         de.write_all(msg).expect("d write");
         let d = de.finish().expect("d finish");
         assert_eq!(bounded_deflate(&d, 1024).as_deref(), Some(msg.as_slice()));
+    }
+
+    #[test]
+    fn invalid_zlib_header_collision_does_not_report_limit_hit() {
+        // 0x78 0x9C is a valid zlib header (0x789C % 31 == 0), followed by non-zlib garbage.
+        let fake_zlib = [0x78, 0x9C, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x01, 0x02, 0x03];
+        let out = run_decode(&fake_zlib, InvestigationMode::Default);
+        assert!(
+            !out.unresolved.iter().any(|u| u.limit_hit),
+            "inflate validation failure must not report limit_hit=true"
+        );
     }
 }

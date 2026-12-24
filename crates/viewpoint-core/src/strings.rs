@@ -375,9 +375,12 @@ pub fn extract_strings_with_limit(
     max_hits: usize,
     max_utf16_bytes: usize,
 ) -> (StringExtraction, bool) {
+    const MAX_INDICATORS: usize = 200;
     let min_len = min_len.max(4);
     let mut hits = Vec::new();
     let mut total_count = 0usize;
+    let mut indicators = Vec::new();
+    let mut seen_indicators: HashSet<(String, String)> = HashSet::new();
 
     // ASCII scan
     let mut start: Option<usize> = None;
@@ -391,14 +394,26 @@ pub fn extract_strings_with_limit(
             && i - s >= min_len
         {
             total_count += 1;
-            if hits.len() < max_hits {
-                let end = i.min(s + 512);
+            let end = i.min(s + 512);
+            if hits.len() < max_hits || indicators.len() < MAX_INDICATORS {
                 let value = String::from_utf8_lossy(&data[s..end]).into_owned();
-                hits.push(StringHit {
-                    offset: s as u64,
-                    encoding: StringEncoding::Ascii,
-                    value,
-                });
+                if indicators.len() < MAX_INDICATORS {
+                    extract_indicators_from_slice(
+                        s as u64,
+                        StringEncoding::Ascii,
+                        &value,
+                        MAX_INDICATORS,
+                        &mut seen_indicators,
+                        &mut indicators,
+                    );
+                }
+                if hits.len() < max_hits {
+                    hits.push(StringHit {
+                        offset: s as u64,
+                        encoding: StringEncoding::Ascii,
+                        value,
+                    });
+                }
             }
         }
     }
@@ -406,13 +421,26 @@ pub fn extract_strings_with_limit(
         && data.len() - s >= min_len
     {
         total_count += 1;
-        if hits.len() < max_hits {
-            let end = data.len().min(s + 512);
-            hits.push(StringHit {
-                offset: s as u64,
-                encoding: StringEncoding::Ascii,
-                value: String::from_utf8_lossy(&data[s..end]).into_owned(),
-            });
+        let end = data.len().min(s + 512);
+        if hits.len() < max_hits || indicators.len() < MAX_INDICATORS {
+            let value = String::from_utf8_lossy(&data[s..end]).into_owned();
+            if indicators.len() < MAX_INDICATORS {
+                extract_indicators_from_slice(
+                    s as u64,
+                    StringEncoding::Ascii,
+                    &value,
+                    MAX_INDICATORS,
+                    &mut seen_indicators,
+                    &mut indicators,
+                );
+            }
+            if hits.len() < max_hits {
+                hits.push(StringHit {
+                    offset: s as u64,
+                    encoding: StringEncoding::Ascii,
+                    value,
+                });
+            }
         }
     }
 
@@ -424,20 +452,24 @@ pub fn extract_strings_with_limit(
             true,
             min_len.max(5),
             max_hits,
+            MAX_INDICATORS,
             &mut hits,
             &mut total_count,
+            &mut seen_indicators,
+            &mut indicators,
         );
         scan_utf16(
             data,
             false,
             min_len.max(5),
             max_hits,
+            MAX_INDICATORS,
             &mut hits,
             &mut total_count,
+            &mut seen_indicators,
+            &mut indicators,
         );
     }
-
-    let indicators = extract_indicators(&hits, 200);
 
     (
         StringExtraction {
@@ -449,13 +481,17 @@ pub fn extract_strings_with_limit(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_utf16(
     data: &[u8],
     little_endian: bool,
     min_len: usize,
     max_hits: usize,
+    max_indicators: usize,
     hits: &mut Vec<StringHit>,
     total_count: &mut usize,
+    seen_indicators: &mut HashSet<(String, String)>,
+    indicators: &mut Vec<Indicator>,
 ) {
     let mut i = 0usize;
     let encoding = if little_endian {
@@ -481,15 +517,80 @@ fn scan_utf16(
         }
         if chars.len() >= min_len {
             *total_count += 1;
-            if hits.len() < max_hits {
-                hits.push(StringHit {
-                    offset: start as u64,
-                    encoding,
-                    value: chars.into_iter().collect(),
-                });
+            if hits.len() < max_hits || indicators.len() < max_indicators {
+                let value: String = chars.into_iter().collect();
+                if indicators.len() < max_indicators {
+                    extract_indicators_from_slice(
+                        start as u64,
+                        encoding,
+                        &value,
+                        max_indicators,
+                        seen_indicators,
+                        indicators,
+                    );
+                }
+                if hits.len() < max_hits {
+                    hits.push(StringHit {
+                        offset: start as u64,
+                        encoding,
+                        value,
+                    });
+                }
             }
         } else {
             i = start + 1;
+        }
+    }
+}
+
+fn extract_indicators_from_slice(
+    base_offset: u64,
+    encoding: StringEncoding,
+    value: &str,
+    max_indicators: usize,
+    seen: &mut HashSet<(String, String)>,
+    out: &mut Vec<Indicator>,
+) {
+    let scale = match encoding {
+        StringEncoding::Ascii => 1u64,
+        StringEncoding::Utf16Le | StringEncoding::Utf16Be => 2u64,
+    };
+    let patterns: [(&str, &Regex); 6] = [
+        ("url", &URL_RE),
+        ("email", &EMAIL_RE),
+        ("ipv4", &IPV4_RE),
+        ("unix_path", &UNIX_PATH_RE),
+        ("windows_path", &WIN_PATH_RE),
+        ("secret_hint", &SECRET_HINT_RE),
+    ];
+
+    for (kind, re) in patterns {
+        for m in re.find_iter(value) {
+            if out.len() >= max_indicators {
+                return;
+            }
+            let val = m.as_str().to_string();
+            let key = (kind.to_string(), val.clone());
+            if seen.insert(key) {
+                out.push(Indicator {
+                    kind: kind.to_string(),
+                    value: val,
+                    offset: Some(base_offset + m.start() as u64 * scale),
+                });
+            }
+        }
+    }
+    for (rel_off, val) in find_flags_with_offsets(value) {
+        if out.len() >= max_indicators {
+            return;
+        }
+        let key = ("flag_pattern".to_string(), val.clone());
+        if seen.insert(key) {
+            out.push(Indicator {
+                kind: "flag_pattern".to_string(),
+                value: val,
+                offset: Some(base_offset + rel_off as u64 * scale),
+            });
         }
     }
 }
@@ -500,48 +601,18 @@ pub fn extract_indicators(hits: &[StringHit], max_indicators: usize) -> Vec<Indi
     let mut out = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
 
-    let patterns: [(&str, &Regex); 6] = [
-        ("url", &URL_RE),
-        ("email", &EMAIL_RE),
-        ("ipv4", &IPV4_RE),
-        ("unix_path", &UNIX_PATH_RE),
-        ("windows_path", &WIN_PATH_RE),
-        ("secret_hint", &SECRET_HINT_RE),
-    ];
-
     for hit in hits {
         if out.len() >= max_indicators {
             break;
         }
-        for (kind, re) in patterns {
-            for m in re.find_iter(&hit.value) {
-                if out.len() >= max_indicators {
-                    return out;
-                }
-                let val = m.as_str().to_string();
-                let key = (kind.to_string(), val.clone());
-                if seen.insert(key) {
-                    out.push(Indicator {
-                        kind: kind.to_string(),
-                        value: val,
-                        offset: Some(hit.offset + m.start() as u64),
-                    });
-                }
-            }
-        }
-        for (rel_off, val) in find_flags_with_offsets(&hit.value) {
-            if out.len() >= max_indicators {
-                return out;
-            }
-            let key = ("flag_pattern".to_string(), val.clone());
-            if seen.insert(key) {
-                out.push(Indicator {
-                    kind: "flag_pattern".to_string(),
-                    value: val,
-                    offset: Some(hit.offset + rel_off as u64),
-                });
-            }
-        }
+        extract_indicators_from_slice(
+            hit.offset,
+            hit.encoding,
+            &hit.value,
+            max_indicators,
+            &mut seen,
+            &mut out,
+        );
     }
 
     out
@@ -643,5 +714,38 @@ mod tests {
                 find_flags(n)
             );
         }
+    }
+
+    #[test]
+    fn utf16_indicator_offsets_are_multiplied_by_two() {
+        let mut buf = vec![0u8; 4]; // start at byte offset 4
+        for b in b"xx FLAG{wide_off} yy" {
+            buf.push(*b);
+            buf.push(0);
+        }
+        let res = extract_strings(&buf, 4, 100);
+        let flag = res
+            .indicators
+            .iter()
+            .find(|i| i.kind == "flag_pattern" && i.value == "FLAG{wide_off}")
+            .expect("expected utf16 flag indicator");
+        // "xx " is 3 UTF-16 chars = 6 bytes -> offset 4 + 6 = 10
+        assert_eq!(flag.offset, Some(10));
+    }
+
+    #[test]
+    fn extracts_indicators_past_max_hits() {
+        let mut buf = Vec::new();
+        for i in 0..10 {
+            buf.extend_from_slice(format!("noise_string_{i:02}\x00").as_bytes());
+        }
+        buf.extend_from_slice(b"FLAG{after_max_hits}\x00");
+        let res = extract_strings(&buf, 4, 3);
+        assert_eq!(res.hits.len(), 3);
+        assert!(
+            res.indicators
+                .iter()
+                .any(|i| i.kind == "flag_pattern" && i.value == "FLAG{after_max_hits}")
+        );
     }
 }

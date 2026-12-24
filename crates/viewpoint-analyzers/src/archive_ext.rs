@@ -1379,8 +1379,15 @@ fn analyze_7z(
 }
 
 fn extract_7z_names(hdr: &[u8], base_off: u64, out: &mut AnalyzerOutput) {
-    // Look for kName (0x11) followed by size (encoded uint64) and external=0x00
-    let mut pos = 0usize;
+    // Only scan inside a kFilesInfo (0x05) section after the kHeader (0x01) marker
+    // to avoid false hits from arbitrary 0x11 bytes in unrelated header fields.
+    if hdr.first() != Some(&0x01) {
+        return;
+    }
+    let Some(files_info_rel) = hdr[1..].iter().position(|&b| b == 0x05) else {
+        return;
+    };
+    let mut pos = 1usize.saturating_add(files_info_rel).saturating_add(1);
     while pos + 3 < hdr.len() {
         if hdr[pos] == 0x11
             && let Some((size, p1)) = read_7z_u64(hdr, pos + 1)

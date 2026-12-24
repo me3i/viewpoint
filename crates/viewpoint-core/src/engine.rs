@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -103,20 +104,36 @@ impl Engine {
         on_progress: Option<&(dyn Fn(ProgressEvent) + Sync)>,
     ) -> Result<InvestigationReport, ViewpointError> {
         let limits = Limits::for_mode(mode);
-        let meta = fs::metadata(path).map_err(|source| ViewpointError::Io {
+        let file = fs::File::open(path).map_err(|source| ViewpointError::Io {
             path: path.display().to_string(),
             source,
         })?;
-        if meta.len() > limits.max_artifact_bytes {
+        let meta = file.metadata().map_err(|source| ViewpointError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Err(ViewpointError::Io {
+                path: path.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path is not a regular file",
+                ),
+            });
+        }
+        let mut data = Vec::new();
+        file.take(limits.max_artifact_bytes.saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(|source| ViewpointError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        if data.len() as u64 > limits.max_artifact_bytes {
             return Err(ViewpointError::SizeLimitExceeded {
-                actual: meta.len(),
+                actual: data.len() as u64,
                 limit: limits.max_artifact_bytes,
             });
         }
-        let data = fs::read(path).map_err(|source| ViewpointError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -241,9 +258,8 @@ impl Engine {
             } else {
                 None
             };
-            let retained_bytes = if item.data.len() <= max_retained_bytes {
-                Some(item.data.clone())
-            } else {
+            let retain_bytes = item.data.len() <= max_retained_bytes;
+            if !retain_bytes {
                 let hint = if mode == InvestigationMode::Default {
                     " (rerun with --deep to raise to 32 MiB)"
                 } else {
@@ -261,8 +277,7 @@ impl Engine {
                     offset: None,
                     limit_hit: true,
                 });
-                None
-            };
+            }
 
             let mut record = ArtifactRecord {
                 id: item.id.clone(),
@@ -281,7 +296,7 @@ impl Engine {
                 sample_strings: strings.hits,
                 indicators: strings.indicators,
                 text_preview,
-                retained_bytes,
+                retained_bytes: None,
             };
 
             // Built-in core observations
@@ -369,7 +384,7 @@ impl Engine {
                         },
                         category: "indicator".to_string(),
                         severity: if ind.kind == "flag_pattern" {
-                            Severity::High
+                            Severity::Info
                         } else {
                             Severity::Medium
                         },
@@ -571,6 +586,9 @@ impl Engine {
                 });
             }
 
+            if retain_bytes {
+                record.retained_bytes = Some(item.data);
+            }
             artifacts.push(record);
         }
 
@@ -678,15 +696,34 @@ fn deduplicate_and_rank_findings(artifacts: &[ArtifactRecord], findings: &mut Ve
     let mut merged: Vec<Finding> = Vec::with_capacity(findings.len());
     let mut by_data: BTreeMap<(String, u64, String), usize> = BTreeMap::new();
     let mut by_embedded_off: BTreeMap<(String, u64), usize> = BTreeMap::new();
-    let mut exact_seen: HashSet<(String, String, Option<u64>, String)> = HashSet::new();
+    let mut exact_seen: BTreeMap<(String, String, Option<u64>, String), usize> = BTreeMap::new();
 
     for f in findings.drain(..) {
-        if !exact_seen.insert((
+        let exact_key = (
             f.artifact_id.0.clone(),
             f.title.clone(),
             f.offset,
             f.evidence.clone(),
-        )) {
+        );
+        if let Some(&idx) = exact_seen.get(&exact_key) {
+            let existing = &mut merged[idx];
+            if f.severity > existing.severity {
+                existing.severity = f.severity;
+            }
+            if f.confidence > existing.confidence {
+                existing.confidence = f.confidence;
+            }
+            if existing.extraction_ref.is_none() {
+                existing.extraction_ref = f.extraction_ref;
+            }
+            if !existing.analyzer.split('+').any(|a| a == f.analyzer) {
+                existing.analyzer.push('+');
+                existing.analyzer.push_str(&f.analyzer);
+            }
+            if !existing.description.contains(&f.description) {
+                existing.description.push(' ');
+                existing.description.push_str(&f.description);
+            }
             continue;
         }
         if let Some(off) = f.offset
@@ -747,6 +784,7 @@ fn deduplicate_and_rank_findings(artifacts: &[ArtifactRecord], findings: &mut Ve
             }
             by_data.insert(key, merged.len());
         }
+        exact_seen.insert(exact_key, merged.len());
         merged.push(f);
     }
     *findings = merged;
@@ -760,31 +798,38 @@ fn deduplicate_and_rank_findings(artifacts: &[ArtifactRecord], findings: &mut Ve
         .map(|a| (a.id.0.as_str(), a.parent_id.as_ref().map(|p| p.0.as_str())))
         .collect();
     let mut drop_indices = HashSet::new();
-    let n = findings.len();
-    for i in 0..n {
-        if findings[i].evidence.is_empty()
+    let mut groups: BTreeMap<(&str, &str, &str), Vec<usize>> = BTreeMap::new();
+    for (i, f) in findings.iter().enumerate() {
+        if f.evidence.is_empty()
             || !matches!(
-                findings[i].category.as_str(),
+                f.category.as_str(),
                 "indicator" | "credentials" | "flag" | "secret"
             )
         {
             continue;
         }
-        for j in 0..n {
-            if i == j {
-                continue;
-            }
-            if findings[i].category == findings[j].category
-                && findings[i].title == findings[j].title
-                && findings[i].evidence == findings[j].evidence
-                && is_ancestor(
+        groups
+            .entry((f.category.as_str(), f.title.as_str(), f.evidence.as_str()))
+            .or_default()
+            .push(i);
+    }
+    for idxs in groups.into_values() {
+        if idxs.len() < 2 {
+            continue;
+        }
+        for &i in &idxs {
+            for &j in &idxs {
+                if i == j {
+                    continue;
+                }
+                if is_ancestor(
                     findings[i].artifact_id.0.as_str(),
                     findings[j].artifact_id.0.as_str(),
                     &parent_map,
-                )
-            {
-                drop_indices.insert(i);
-                break;
+                ) {
+                    drop_indices.insert(i);
+                    break;
+                }
             }
         }
     }
@@ -1121,5 +1166,87 @@ mod tests {
         assert!(ids.contains(&"A0004"));
         assert!(!ids.contains(&"A0001"));
         assert!(!ids.contains(&"A0002"));
+    }
+
+    #[test]
+    fn flag_pattern_indicator_has_info_severity() {
+        let engine = Engine::new(AnalyzerRegistry::new());
+        let report = engine.investigate_bytes(
+            "notes.txt",
+            None,
+            b"found FLAG{not_high_severity} here\n".to_vec(),
+            InvestigationMode::Default,
+            None,
+            None,
+        );
+        let flag_findings: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| f.title == "Flag-like token detected")
+            .collect();
+        assert_eq!(flag_findings.len(), 1);
+        assert_eq!(flag_findings[0].severity, Severity::Info);
+    }
+
+    #[test]
+    fn exact_duplicate_merge_keeps_max_severity() {
+        let mk_art = |id: &str| ArtifactRecord {
+            id: ArtifactId(id.to_string()),
+            parent_id: None,
+            name: "a.bin".to_string(),
+            origin_path: None,
+            size: 10,
+            depth: 0,
+            hashes: compute_hashes(b"x"),
+            identification: identify(b"x", "a.bin"),
+            entropy: entropy_profile(b"x"),
+            transformation_chain: Vec::new(),
+            metadata: Vec::new(),
+            structure: Vec::new(),
+            strings_count: 0,
+            sample_strings: Vec::new(),
+            indicators: Vec::new(),
+            text_preview: None,
+            retained_bytes: None,
+        };
+        let mut findings = vec![
+            Finding {
+                id: "F1".to_string(),
+                artifact_id: ArtifactId("A0001".to_string()),
+                title: "Same title".to_string(),
+                category: "test".to_string(),
+                severity: Severity::Low,
+                confidence: Confidence::Low,
+                status: EvidenceStatus::Probable,
+                description: "First".to_string(),
+                evidence: "EV".to_string(),
+                offset: Some(12),
+                extraction_ref: None,
+                analyzer: "alpha".to_string(),
+            },
+            Finding {
+                id: "F2".to_string(),
+                artifact_id: ArtifactId("A0001".to_string()),
+                title: "Same title".to_string(),
+                category: "test".to_string(),
+                severity: Severity::High,
+                confidence: Confidence::High,
+                status: EvidenceStatus::Confirmed,
+                description: "Second".to_string(),
+                evidence: "EV".to_string(),
+                offset: Some(12),
+                extraction_ref: Some(ArtifactId("A0002".to_string())),
+                analyzer: "beta".to_string(),
+            },
+        ];
+        deduplicate_and_rank_findings(&[mk_art("A0001")], &mut findings);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].confidence, Confidence::High);
+        assert_eq!(
+            findings[0].extraction_ref.as_ref().map(|a| a.0.as_str()),
+            Some("A0002")
+        );
+        assert!(findings[0].analyzer.contains("alpha") && findings[0].analyzer.contains("beta"));
     }
 }

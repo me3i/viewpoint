@@ -72,8 +72,13 @@ impl Analyzer for PdfAnalyzer {
 
             stream_ranges.push((start, end));
 
-            let dict_start = pos.saturating_sub(512);
-            let header_window = &data[dict_start..pos];
+            let lookback_start = pos.saturating_sub(2048);
+            let lookback = &data[lookback_start..pos];
+            let dict_rel = memmem::rfind(lookback, b"endobj")
+                .map(|r| r + 6)
+                .or_else(|| memmem::rfind(lookback, b" obj").map(|r| r + 4))
+                .unwrap_or(0);
+            let header_window = &lookback[dict_rel..];
             let has_flate = find_pdf_name(header_window, b"/FlateDecode").is_some()
                 || find_pdf_name(header_window, b"/Fl").is_some();
             let is_objstm = find_pdf_name(header_window, b"/ObjStm").is_some();
@@ -215,15 +220,15 @@ fn classify_action_target(
         if let Some(&body) = objects.get(&obj_num) {
             return classify_action_body(body, objects, depth + 1);
         }
-        // Check decompressed object streams for `N G R` target dictionaries.
+        // Check decompressed object streams by parsing the `/ObjStm` header table
+        // (`obj_num rel_offset ...`) and only inspecting object `obj_num`'s own slice.
         for stm in objstm_texts {
-            if contains_dangerous_action(stm) {
+            if let Some(obj_slice) = find_obj_in_objstm(stm, obj_num) {
+                let (sev, desc, status) = classify_action_body(obj_slice, objects, depth + 1);
                 return (
-                    Severity::High,
-                    format!(
-                        "indirect object {obj_num} (compressed object stream has active action)"
-                    ),
-                    EvidenceStatus::Confirmed,
+                    sev,
+                    format!("indirect object {obj_num} in compressed object stream ({desc})"),
+                    status,
                 );
             }
         }
@@ -304,12 +309,21 @@ fn classify_action_body(
         );
     }
 
-    // Nested `/O 5 0 R` or `/E 5 0 R` inside `/AA << /O 5 0 R >>`
-    if let Some(pos) = trimmed.find_nested_ref()
-        && let Some(obj_num) = parse_indirect_ref(&trimmed[pos..])
-        && let Some(&target) = objects.get(&obj_num)
-    {
-        return classify_action_body(target, objects, depth + 1);
+    // Nested `/O 5 0 R`, `/E 6 0 R`, etc. inside `/AA << /O 5 0 R /E 6 0 R >>`.
+    // Inspect all trigger keys and return the highest severity match.
+    let mut best_nested: Option<(Severity, String, EvidenceStatus)> = None;
+    for pos in trimmed.find_all_nested_refs() {
+        if let Some(obj_num) = parse_indirect_ref(&trimmed[pos..])
+            && let Some(&target) = objects.get(&obj_num)
+        {
+            let res = classify_action_body(target, objects, depth + 1);
+            if best_nested.as_ref().is_none_or(|b| res.0 > b.0) {
+                best_nested = Some(res);
+            }
+        }
+    }
+    if let Some(res) = best_nested {
+        return res;
     }
 
     (
@@ -320,11 +334,12 @@ fn classify_action_body(
 }
 
 trait NestedRefFind {
-    fn find_nested_ref(&self) -> Option<usize>;
+    fn find_all_nested_refs(&self) -> Vec<usize>;
 }
 
 impl NestedRefFind for [u8] {
-    fn find_nested_ref(&self) -> Option<usize> {
+    fn find_all_nested_refs(&self) -> Vec<usize> {
+        let mut out = Vec::new();
         for key in [
             b"/O".as_slice(),
             b"/E",
@@ -335,9 +350,74 @@ impl NestedRefFind for [u8] {
             b"/WS",
         ] {
             if let Some(pos) = find_pdf_name(self, key) {
-                return Some(pos + key.len());
+                out.push(pos + key.len());
             }
         }
+        out
+    }
+}
+
+/// Parse an `/ObjStm` header table (`obj_num rel_offset ...`) and return the slice for `target`.
+fn find_obj_in_objstm(stm: &[u8], target: u32) -> Option<&[u8]> {
+    let mut p = 0usize;
+    let mut pairs: Vec<(u32, usize)> = Vec::new();
+    let max_pairs = 512usize;
+
+    while pairs.len() < max_pairs {
+        while p < stm.len() && stm[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let num_start = p;
+        while p < stm.len() && stm[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == num_start {
+            break;
+        }
+        let obj_num = std::str::from_utf8(&stm[num_start..p])
+            .ok()?
+            .parse::<u32>()
+            .ok()?;
+
+        while p < stm.len() && stm[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let off_start = p;
+        while p < stm.len() && stm[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == off_start {
+            // Reached object body; unwind to before this number.
+            p = num_start;
+            break;
+        }
+        let rel_off = std::str::from_utf8(&stm[off_start..p])
+            .ok()?
+            .parse::<usize>()
+            .ok()?;
+        pairs.push((obj_num, rel_off));
+    }
+
+    if pairs.is_empty() {
+        return None;
+    }
+    while p < stm.len() && stm[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let first = p;
+    let idx = pairs.iter().position(|&(num, _)| num == target)?;
+    let start = first.checked_add(pairs[idx].1)?;
+    if start >= stm.len() {
+        return None;
+    }
+    let end = pairs
+        .get(idx + 1)
+        .and_then(|&(_, next_off)| first.checked_add(next_off))
+        .unwrap_or(stm.len())
+        .min(stm.len());
+    if end > start {
+        Some(&stm[start..end])
+    } else {
         None
     }
 }
@@ -544,6 +624,19 @@ mod tests {
                 .iter()
                 .any(|f| f.evidence == "/Launch" && f.severity == Severity::High),
             "expected /Launch inside compressed /ObjStm to be detected"
+        );
+    }
+
+    #[test]
+    fn nested_aa_checks_all_trigger_keys_and_picks_highest_severity() {
+        // /O points to a benign view destination (Info), while /E points to a JS action (High).
+        let pdf = b"%PDF-1.5\n1 0 obj\n<< /AA << /O 2 0 R /E 3 0 R >> >>\nendobj\n2 0 obj\n<< /GoTo [4 0 R /Fit] >>\nendobj\n3 0 obj\n<< /S /JavaScript /JS (app.alert(1)) >>\nendobj\n4 0 obj\n<< /Type /Page >>\nendobj\n%%EOF";
+        let out = run_pdf(pdf);
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.evidence == "/AA" && f.severity == Severity::High),
+            "expected /AA with benign /O and dangerous /E to report High severity"
         );
     }
 }

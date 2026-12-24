@@ -113,9 +113,14 @@ impl Analyzer for CryptoAnalyzer {
         }
 
         // Single-byte and repeating-key XOR brute-force candidate search in --deep mode.
-        // Only skip when the input already looks like readable English text (so ASCII-keyed
-        // XOR ciphertexts that happen to stay printable are still recovered).
+        // Skip recognized structured/binary formats, PDF stream artifacts, and already-readable
+        // English text to avoid false positives on benign files.
+        let skip_xor_format = is_structured_format_for_xor(&ctx.identification.primary.id)
+            || ctx.name.contains(".stream_")
+            || ctx.name.contains(".xor_0x")
+            || ctx.name.contains(".rxor_");
         if ctx.mode == InvestigationMode::Deep
+            && !skip_xor_format
             && ctx.data.len() >= 12
             && ctx.data.len() <= 16 * 1024
             && !looks_like_english_text(&ctx.data[..ctx.data.len().min(256)])
@@ -247,7 +252,48 @@ fn identify_hash_string(s: &str) -> Option<&'static str> {
     None
 }
 
+fn is_structured_format_for_xor(id: &str) -> bool {
+    matches!(
+        id,
+        "pdf"
+            | "png"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tiff"
+            | "zip"
+            | "gzip"
+            | "bzip2"
+            | "xz"
+            | "zstd"
+            | "7z"
+            | "cab"
+            | "tar"
+            | "elf"
+            | "pe"
+            | "macho"
+            | "wasm"
+            | "sqlite"
+            | "pcap"
+            | "pcapng"
+            | "mp4"
+            | "wav"
+            | "flac"
+            | "ogg"
+            | "mp3"
+    )
+}
+
 fn find_best_single_byte_xor(data: &[u8]) -> Option<(u8, i32, Vec<u8>)> {
+    let input_printable = data
+        .iter()
+        .filter(|&&b| (0x20..=0x7e).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
+        .count();
+    let input_spaces = data.iter().filter(|&&b| b == b' ').count();
+    let input_score =
+        (input_printable * 100 / data.len()) as i32 + (input_spaces.min(20) as i32 * 2);
+
     let mut best: Option<(u8, i32, Vec<u8>)> = None;
     for key in 1u8..=255 {
         let mut printable = 0usize;
@@ -270,10 +316,12 @@ fn find_best_single_byte_xor(data: &[u8]) -> Option<(u8, i32, Vec<u8>)> {
         let decoded: Vec<u8> = data.iter().map(|&b| b ^ key).collect();
         let upper = String::from_utf8_lossy(&decoded).to_ascii_uppercase();
         let mut score = (printable * 100 / data.len()) as i32 + (spaces.min(20) as i32 * 2);
-        if upper.contains("FLAG{") || upper.contains("CTF{") || upper.contains("HTTP") {
-            score += 60;
+        if upper.contains("FLAG{") || upper.contains("CTF{") {
+            score += 40;
+        } else if upper.contains("HTTP") {
+            score += 5;
         }
-        if score >= 115 && best.as_ref().is_none_or(|b| score > b.1) {
+        if score >= 115 && score > input_score && best.as_ref().is_none_or(|b| score > b.1) {
             best = Some((key, score, decoded));
         }
     }
@@ -299,8 +347,11 @@ fn find_best_repeating_xor(data: &[u8]) -> Option<(Vec<u8>, i32, Vec<u8>)> {
     let input_avg: i32 =
         data.iter().map(|&b| english_byte_score(b)).sum::<i32>() / (data.len() as i32);
     let mut best: Option<(Vec<u8>, i32, Vec<u8>)> = None;
-    let max_k = 12usize.min(data.len() / 3);
+    let max_k = 12usize.min(data.len() / 10);
     for key_len in 2..=max_k {
+        if data.len() < key_len * 10 {
+            continue;
+        }
         let mut key = Vec::with_capacity(key_len);
         for col in 0..key_len {
             let mut best_b = 0u8;
@@ -322,6 +373,9 @@ fn find_best_repeating_xor(data: &[u8]) -> Option<(Vec<u8>, i32, Vec<u8>)> {
         if key.iter().all(|&b| b == key[0]) {
             continue;
         }
+        if key.iter().filter(|&&b| b == 0).count() * 2 > key_len {
+            continue;
+        }
         let decoded: Vec<u8> = data
             .iter()
             .enumerate()
@@ -339,11 +393,12 @@ fn find_best_repeating_xor(data: &[u8]) -> Option<(Vec<u8>, i32, Vec<u8>)> {
         {
             continue;
         }
+        let penalty = (key_len as i32) - 2;
         let avg_score: i32 = decoded.iter().map(|&b| english_byte_score(b)).sum::<i32>()
             / (decoded.len() as i32)
-            - (key_len as i32 / 2);
+            - penalty;
         let upper = String::from_utf8_lossy(&decoded).to_ascii_uppercase();
-        let bonus = if upper.contains("FLAG{") || upper.contains("CTF{") || upper.contains("HTTP") {
+        let bonus = if upper.contains("FLAG{") || upper.contains("CTF{") {
             10
         } else {
             0
@@ -485,5 +540,33 @@ mod tests {
                 .any(|f| f.title.contains("PEM private key"))
         );
         assert!(out.findings.iter().any(|f| f.title.contains("SHA-256")));
+    }
+
+    #[test]
+    fn clean_pdf_does_not_trigger_rxor_false_positive() {
+        let mut pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n%%EOF\n".to_vec();
+        pdf.extend_from_slice(&[0x00, 0x00, 0x03, 0x45, 0x45].repeat(20));
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&pdf, "clean.pdf");
+        let limits = Limits::for_mode(InvestigationMode::Deep);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "clean.pdf",
+            data: &pdf,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Deep,
+            limits: &limits,
+        };
+        let out = CryptoAnalyzer.analyze(&ctx);
+        assert!(
+            !out.extracted.iter().any(|e| e.name.contains(".rxor_")),
+            "clean PDF must not trigger rxor_ extraction"
+        );
+        assert!(
+            !out.extracted.iter().any(|e| e.name.contains(".xor_0x")),
+            "clean PDF must not trigger xor_0x extraction"
+        );
     }
 }

@@ -458,7 +458,7 @@ fn analyze_bmp(data: &[u8], root_name: &str, mode: InvestigationMode, out: &mut 
     {
         let bytes_per_px = (bpp / 8) as usize;
         let row_bytes = (width_u as usize).saturating_mul(bytes_per_px);
-        let padded_stride = (row_bytes + 3) & !3;
+        let padded_stride = row_bytes.saturating_add(3) & !3;
         let pixel_data = &data[pixel_off..data.len().min(pixel_off + MAX_LSB_SCAN_BYTES)];
         let available_rows = pixel_data.len() / padded_stride.max(1);
         let rows = (height as usize).min(available_rows);

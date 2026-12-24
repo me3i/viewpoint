@@ -1,11 +1,12 @@
 //! Report generators (JSON, Markdown, self-contained HTML) and safe artifact exporter.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use viewpoint_core::{InvestigationReport, Severity};
+use viewpoint_core::{ArtifactRecord, InvestigationReport, Severity};
 
 /// Errors produced when rendering or writing reports.
 #[derive(Debug, Error)]
@@ -78,13 +79,16 @@ pub fn render_markdown(report: &InvestigationReport) -> String {
         let _ = writeln!(out, "| SHA-1 | `{}` |", root.hashes.sha1);
         let _ = writeln!(out, "| SHA-256 | `{}` |", root.hashes.sha256);
         let _ = writeln!(out, "| SHA-512 | `{}` |", root.hashes.sha512);
+        let _ = writeln!(out, "| SHA3-256 | `{}` |", root.hashes.sha3_256);
+        let _ = writeln!(out, "| BLAKE2b-256 | `{}` |", root.hashes.blake2b_256);
+        let _ = writeln!(out, "| BLAKE3 | `{}` |", root.hashes.blake3);
         let _ = writeln!(out);
     }
 
     let _ = writeln!(out, "## Artifact Tree");
     let _ = writeln!(out);
-    for a in &report.artifacts {
-        let indent = "  ".repeat(a.depth);
+    for (a, depth) in ordered_artifact_tree(&report.artifacts) {
+        let indent = "  ".repeat(depth);
         let via = a
             .transformation_chain
             .last()
@@ -227,6 +231,9 @@ ul{{margin:6px 0;padding-left:20px}}
             ("SHA-1", &root.hashes.sha1),
             ("SHA-256", &root.hashes.sha256),
             ("SHA-512", &root.hashes.sha512),
+            ("SHA3-256", &root.hashes.sha3_256),
+            ("BLAKE2b-256", &root.hashes.blake2b_256),
+            ("BLAKE3", &root.hashes.blake3),
         ] {
             let _ = writeln!(
                 out,
@@ -241,8 +248,8 @@ ul{{margin:6px 0;padding-left:20px}}
         out,
         "<h2>Artifact Tree</h2><table><thead><tr><th>ID</th><th>Name</th><th>Format</th><th>Size</th><th>Entropy</th><th>Method</th></tr></thead><tbody>"
     );
-    for a in &report.artifacts {
-        let pad = "&nbsp;&nbsp;".repeat(a.depth * 2);
+    for (a, depth) in ordered_artifact_tree(&report.artifacts) {
+        let pad = "&nbsp;&nbsp;".repeat(depth * 2);
         let method = a
             .transformation_chain
             .last()
@@ -363,7 +370,11 @@ pub fn write_bundle(
                 })?;
                 created_extracted = true;
             }
-            let safe_name = format!("{}_{}", a.id.0, sanitize_filename(&a.name));
+            let safe_name = format!(
+                "{}_{}",
+                sanitize_filename(&a.id.0),
+                sanitize_filename(&a.name)
+            );
             let target = extracted_dir.join(safe_name);
             fs::write(&target, bytes).map_err(|source| ReportError::Io {
                 path: target.display().to_string(),
@@ -396,8 +407,57 @@ pub fn html_escape(input: &str) -> String {
 fn md_escape(input: &str) -> String {
     input
         .replace('|', "\\|")
+        .replace('`', "\\`")
         .replace('\n', " ")
         .replace('\r', "")
+}
+
+/// Group artifacts by `parent_id` in depth-first order so siblings and descendants render nested.
+fn ordered_artifact_tree(artifacts: &[ArtifactRecord]) -> Vec<(&ArtifactRecord, usize)> {
+    let mut children_by_parent: BTreeMap<&str, Vec<&ArtifactRecord>> = BTreeMap::new();
+    let known_ids: HashSet<&str> = artifacts.iter().map(|a| a.id.0.as_str()).collect();
+    let mut roots = Vec::new();
+    for a in artifacts {
+        match a.parent_id.as_ref() {
+            Some(pid) if known_ids.contains(pid.0.as_str()) => {
+                children_by_parent
+                    .entry(pid.0.as_str())
+                    .or_default()
+                    .push(a);
+            }
+            _ => roots.push(a),
+        }
+    }
+    let mut ordered = Vec::with_capacity(artifacts.len());
+    let mut visited = HashSet::new();
+    for root in roots {
+        dfs_artifact_tree(root, 0, &children_by_parent, &mut visited, &mut ordered);
+    }
+    // Safety fallback for any disconnected cycle.
+    for a in artifacts {
+        if !visited.contains(a.id.0.as_str()) {
+            ordered.push((a, a.depth));
+        }
+    }
+    ordered
+}
+
+fn dfs_artifact_tree<'a>(
+    node: &'a ArtifactRecord,
+    depth: usize,
+    children_by_parent: &BTreeMap<&'a str, Vec<&'a ArtifactRecord>>,
+    visited: &mut HashSet<&'a str>,
+    out: &mut Vec<(&'a ArtifactRecord, usize)>,
+) {
+    if !visited.insert(node.id.0.as_str()) {
+        return;
+    }
+    out.push((node, depth));
+    if let Some(kids) = children_by_parent.get(node.id.0.as_str()) {
+        for kid in kids {
+            dfs_artifact_tree(kid, depth + 1, children_by_parent, visited, out);
+        }
+    }
 }
 
 /// Sanitize a filename so it can never escape the extraction directory (defeats path traversal).
@@ -469,5 +529,69 @@ mod tests {
         let written = write_bundle(&report, &out_dir).expect("write bundle");
         assert!(written.len() >= 3);
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn md_escape_escapes_backticks_and_reports_include_all_8_hashes_and_nested_tree() {
+        assert_eq!(md_escape("a`b|c\nd"), "a\\`b\\|c d");
+
+        let engine = viewpoint_core::Engine::new(viewpoint_core::AnalyzerRegistry::new());
+        let mut report = engine.investigate_bytes(
+            "root.bin",
+            None,
+            b"root payload".to_vec(),
+            viewpoint_core::InvestigationMode::Default,
+            None,
+            None,
+        );
+        let mut child1 = report.artifacts[0].clone();
+        child1.id = viewpoint_core::ArtifactId("A0002".to_string());
+        child1.parent_id = Some(viewpoint_core::ArtifactId("A0001".to_string()));
+        child1.name = "child1.bin".to_string();
+        child1.depth = 1;
+
+        let mut child2 = report.artifacts[0].clone();
+        child2.id = viewpoint_core::ArtifactId("A0003".to_string());
+        child2.parent_id = Some(viewpoint_core::ArtifactId("A0001".to_string()));
+        child2.name = "child2.bin".to_string();
+        child2.depth = 1;
+
+        let mut grandchild = report.artifacts[0].clone();
+        grandchild.id = viewpoint_core::ArtifactId("A0004".to_string());
+        grandchild.parent_id = Some(viewpoint_core::ArtifactId("A0002".to_string()));
+        grandchild.name = "grandchild.bin".to_string();
+        grandchild.depth = 2;
+
+        // Intentionally store in BFS order: A0001, A0002, A0003, A0004.
+        report.artifacts.push(child1);
+        report.artifacts.push(child2);
+        report.artifacts.push(grandchild);
+
+        let md = render_markdown(&report);
+        let html = render_html(&report);
+        for alg in [
+            "CRC32",
+            "MD5",
+            "SHA-1",
+            "SHA-256",
+            "SHA-512",
+            "SHA3-256",
+            "BLAKE2b-256",
+            "BLAKE3",
+        ] {
+            assert!(md.contains(alg), "markdown missing hash {alg}");
+            assert!(html.contains(alg), "html missing hash {alg}");
+        }
+
+        // DFS tree order puts grandchild (A0004) under child1 (A0002) BEFORE child2 (A0003).
+        let md_pos_c1 = md.find("A0002").expect("A0002 in md");
+        let md_pos_gc = md.find("A0004").expect("A0004 in md");
+        let md_pos_c2 = md.find("A0003").expect("A0003 in md");
+        assert!(md_pos_c1 < md_pos_gc && md_pos_gc < md_pos_c2);
+
+        let html_pos_c1 = html.find("A0002").expect("A0002 in html");
+        let html_pos_gc = html.find("A0004").expect("A0004 in html");
+        let html_pos_c2 = html.find("A0003").expect("A0003 in html");
+        assert!(html_pos_c1 < html_pos_gc && html_pos_gc < html_pos_c2);
     }
 }

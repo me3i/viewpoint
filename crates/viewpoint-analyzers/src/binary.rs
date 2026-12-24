@@ -326,12 +326,19 @@ fn analyze_pe(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
         offset: Some((pe_off + 6) as u64),
     });
 
-    let sec_table = pe_off + 24 + opt_size;
+    let Some(opt_off) = pe_off.checked_add(24) else {
+        return;
+    };
+    let Some(sec_table) = opt_off.checked_add(opt_size) else {
+        return;
+    };
     let mut max_raw_end = sec_table;
 
     for i in 0..num_sections.min(96) {
-        let e = sec_table.saturating_add(i * 40);
-        if e + 40 > data.len() {
+        let Some(e) = i.checked_mul(40).and_then(|off| sec_table.checked_add(off)) else {
+            break;
+        };
+        if e.saturating_add(40) > data.len() {
             break;
         }
         let s_name = read_cstr(&data[e..e + 8]);
@@ -340,7 +347,9 @@ fn analyze_pe(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
         let raw_ptr =
             u32::from_le_bytes([data[e + 20], data[e + 21], data[e + 22], data[e + 23]]) as usize;
         let chars = u32::from_le_bytes([data[e + 36], data[e + 37], data[e + 38], data[e + 39]]);
-        let end = raw_ptr.saturating_add(raw_size);
+        let Some(end) = raw_ptr.checked_add(raw_size) else {
+            continue;
+        };
         if end > max_raw_end && end <= data.len() {
             max_raw_end = end;
         }
@@ -348,7 +357,7 @@ fn analyze_pe(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
         let is_w = (chars & 0x8000_0000) != 0;
         let is_x = (chars & 0x2000_0000) != 0;
         let ent = if raw_size > 0 && end <= data.len() {
-            shannon_entropy(&data[raw_ptr..end.min(raw_ptr + 65536)])
+            shannon_entropy(&data[raw_ptr..end.min(raw_ptr.saturating_add(65536))])
         } else {
             0.0
         };
@@ -393,9 +402,38 @@ fn analyze_pe(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
         });
     }
 
-    if max_raw_end < data.len() && data.len() - max_raw_end >= 16 {
-        let overlay = &data[max_raw_end..];
-        let name = format!("{root_name}.overlay_at_{max_raw_end}");
+    // Check IMAGE_DIRECTORY_ENTRY_SECURITY (data directory index 4) for Authenticode signatures.
+    let security_range = pe_security_directory_range(data, opt_off, opt_size);
+    if let Some((sec_off, sec_end)) = security_range {
+        out.metadata.push(MetadataEntry {
+            group: "pe".to_string(),
+            key: "authenticode_signature".to_string(),
+            value: format!("{} bytes at 0x{sec_off:x}", sec_end.saturating_sub(sec_off)),
+            offset: Some(sec_off as u64),
+        });
+        out.structure.push(StructureNode {
+            name: "SECURITY_DIRECTORY".to_string(),
+            offset: sec_off as u64,
+            size: sec_end.saturating_sub(sec_off) as u64,
+            detail: "PE Authenticode signature table".to_string(),
+            status: Some("valid".to_string()),
+            children: Vec::new(),
+        });
+    }
+
+    // Exclude Authenticode signature bytes from unknown overlay warnings.
+    let overlay_start = match security_range {
+        Some((sec_off, sec_end))
+            if sec_off >= max_raw_end && sec_off.saturating_sub(max_raw_end) < 16 =>
+        {
+            sec_end
+        }
+        _ => max_raw_end,
+    };
+
+    if overlay_start < data.len() && data.len().saturating_sub(overlay_start) >= 16 {
+        let overlay = &data[overlay_start..];
+        let name = format!("{root_name}.overlay_at_{overlay_start}");
         out.findings.push(FindingDraft {
             title: "PE overlay data detected".to_string(),
             category: "embedded".to_string(),
@@ -406,8 +444,8 @@ fn analyze_pe(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
                 "Found {} bytes appended after the last PE section.",
                 overlay.len()
             ),
-            evidence: format!("offset=0x{max_raw_end:x}, len={}", overlay.len()),
-            offset: Some(max_raw_end as u64),
+            evidence: format!("offset=0x{overlay_start:x}, len={}", overlay.len()),
+            offset: Some(overlay_start as u64),
             extraction_hint: Some(name.clone()),
         });
         out.extracted.push(ExtractedArtifact {
@@ -416,11 +454,64 @@ fn analyze_pe(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
             step: TransformationStep {
                 method: "pe_overlay".to_string(),
                 detail: "Bytes after last PE section".to_string(),
-                offset: Some(max_raw_end as u64),
+                offset: Some(overlay_start as u64),
                 length: Some(overlay.len() as u64),
             },
             is_decode_step: false,
         });
+    }
+}
+
+/// Returns `(start, end)` file offsets of `IMAGE_DIRECTORY_ENTRY_SECURITY` (index 4) if present.
+fn pe_security_directory_range(
+    data: &[u8],
+    opt_off: usize,
+    opt_size: usize,
+) -> Option<(usize, usize)> {
+    let opt_end = opt_off.checked_add(opt_size)?;
+    if opt_size < 2 || opt_end > data.len() {
+        return None;
+    }
+    let magic = u16::from_le_bytes([data[opt_off], data[opt_off + 1]]);
+    let (num_rva_rel, dd_rel) = match magic {
+        0x010b => (92usize, 96usize),   // PE32
+        0x020b => (108usize, 112usize), // PE32+
+        _ => return None,
+    };
+    let num_rva_off = opt_off.checked_add(num_rva_rel)?;
+    let sec_entry_off = opt_off.checked_add(dd_rel)?.checked_add(4 * 8)?;
+    if num_rva_off.checked_add(4)? > opt_end || sec_entry_off.checked_add(8)? > opt_end {
+        return None;
+    }
+    let num_rva = u32::from_le_bytes([
+        data[num_rva_off],
+        data[num_rva_off + 1],
+        data[num_rva_off + 2],
+        data[num_rva_off + 3],
+    ]);
+    if num_rva <= 4 {
+        return None;
+    }
+    let sec_off = u32::from_le_bytes([
+        data[sec_entry_off],
+        data[sec_entry_off + 1],
+        data[sec_entry_off + 2],
+        data[sec_entry_off + 3],
+    ]) as usize;
+    let sec_size = u32::from_le_bytes([
+        data[sec_entry_off + 4],
+        data[sec_entry_off + 5],
+        data[sec_entry_off + 6],
+        data[sec_entry_off + 7],
+    ]) as usize;
+    if sec_off == 0 || sec_size == 0 {
+        return None;
+    }
+    let sec_end = sec_off.checked_add(sec_size)?;
+    if sec_end <= data.len() {
+        Some((sec_off, sec_end))
+    } else {
+        None
     }
 }
 

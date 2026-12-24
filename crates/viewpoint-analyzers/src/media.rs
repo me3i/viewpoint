@@ -477,6 +477,47 @@ fn analyze_ogg(data: &[u8], out: &mut AnalyzerOutput) {
     });
 }
 
+fn decode_id3_text(payload: &[u8]) -> String {
+    if payload.len() <= 1 {
+        return String::new();
+    }
+    let encoding = payload[0];
+    let body = &payload[1..];
+    let raw = match encoding {
+        // UTF-16 with BOM
+        1 => {
+            if body.len() >= 2 && body[0] == 0xFE && body[1] == 0xFF {
+                decode_utf16_bytes(&body[2..], false)
+            } else if body.len() >= 2 && body[0] == 0xFF && body[1] == 0xFE {
+                decode_utf16_bytes(&body[2..], true)
+            } else {
+                decode_utf16_bytes(body, true)
+            }
+        }
+        // UTF-16BE without BOM
+        2 => decode_utf16_bytes(body, false),
+        // ISO-8859-1 (0) or UTF-8 (3)
+        _ => String::from_utf8_lossy(body).into_owned(),
+    };
+    raw.trim_matches('\0').to_string()
+}
+
+fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> String {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let u = if little_endian {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+        };
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
+}
+
 fn analyze_mp3(data: &[u8], out: &mut AnalyzerOutput) {
     let mut audio_off = 0usize;
     if data.len() >= 10 && data.starts_with(b"ID3") {
@@ -497,7 +538,7 @@ fn analyze_mp3(data: &[u8], out: &mut AnalyzerOutput) {
 
         let mut p = 10usize;
         let mut frames = 0usize;
-        while p + 10 <= tag_end && frames < MAX_ID3_FRAMES {
+        while p.saturating_add(10) <= tag_end && frames < MAX_ID3_FRAMES {
             if data[p] == 0 {
                 break;
             }
@@ -510,18 +551,15 @@ fn analyze_mp3(data: &[u8], out: &mut AnalyzerOutput) {
             } else {
                 u32::from_be_bytes([data[p + 4], data[p + 5], data[p + 6], data[p + 7]]) as usize
             };
-            if fsize == 0 || p + 10 + fsize > tag_end {
+            let Some(frame_end) = p.checked_add(10).and_then(|v| v.checked_add(fsize)) else {
+                break;
+            };
+            if fsize == 0 || frame_end > tag_end {
                 break;
             }
             if fid.starts_with('T') {
-                let payload = &data[p + 10..p + 10 + fsize];
-                let text = if payload.len() > 1 {
-                    String::from_utf8_lossy(&payload[1..])
-                        .trim_matches('\0')
-                        .to_string()
-                } else {
-                    String::new()
-                };
+                let payload = &data[p + 10..frame_end];
+                let text = decode_id3_text(payload);
                 if !text.is_empty() {
                     out.metadata.push(MetadataEntry {
                         group: "id3v2".to_string(),
@@ -531,7 +569,7 @@ fn analyze_mp3(data: &[u8], out: &mut AnalyzerOutput) {
                     });
                 }
             }
-            p += 10 + fsize;
+            p = frame_end;
             frames += 1;
         }
     }

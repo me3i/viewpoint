@@ -494,7 +494,10 @@ fn parse_ifd(
             extraction_hint: None,
         });
     }
-    read_u32(tiff, ifd_off + 2 + count.min(128) * 12, le).map(|v| v as usize)
+    let next_ifd_off = ifd_off
+        .checked_add(2)
+        .and_then(|v| count.checked_mul(12).and_then(|n| v.checked_add(n)))?;
+    read_u32(tiff, next_ifd_off, le).map(|v| v as usize)
 }
 
 #[cfg(test)]
@@ -580,5 +583,24 @@ mod tests {
         };
         let out = JpegAnalyzer.analyze(&ctx);
         assert!(out.extracted.iter().any(|e| e.data == b"REAL_TRAIL"));
+    }
+
+    #[test]
+    fn parse_ifd_computes_next_ifd_with_full_entry_count() {
+        let count = 130u16;
+        let ifd_off = 8usize;
+        let next_ifd_val = 0x1234_5678u32;
+        let total = ifd_off + 2 + (count as usize) * 12 + 4;
+        let mut tiff = vec![0u8; total];
+        tiff[0..2].copy_from_slice(b"II");
+        tiff[2..4].copy_from_slice(&42u16.to_le_bytes());
+        tiff[4..8].copy_from_slice(&(ifd_off as u32).to_le_bytes());
+        tiff[ifd_off..ifd_off + 2].copy_from_slice(&count.to_le_bytes());
+        let next_off = ifd_off + 2 + (count as usize) * 12;
+        tiff[next_off..next_off + 4].copy_from_slice(&next_ifd_val.to_le_bytes());
+
+        let mut out = AnalyzerOutput::default();
+        let got = parse_ifd(&tiff, ifd_off, true, "exif", 0, &mut out);
+        assert_eq!(got, Some(next_ifd_val as usize));
     }
 }

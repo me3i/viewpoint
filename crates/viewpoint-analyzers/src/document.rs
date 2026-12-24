@@ -638,7 +638,7 @@ fn analyze_xml(data: &[u8], out: &mut AnalyzerOutput) {
     });
 
     if let Some(pos) = text.find("<!ENTITY") {
-        let window = &text[pos..text.len().min(pos + 256)];
+        let window: String = text[pos..].chars().take(256).collect();
         let upper = window.to_ascii_uppercase();
         if upper.contains("SYSTEM") || upper.contains("PUBLIC") {
             out.findings.push(FindingDraft {
@@ -1051,6 +1051,24 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.title.contains("javascript:"))
+        );
+    }
+
+    #[test]
+    fn xml_entity_utf8_boundary_does_not_panic() {
+        // Place a multi-byte UTF-8 character across byte offset `pos + 256` after `<!ENTITY`.
+        let mut xml = String::from("<?xml version=\"1.0\"?><!DOCTYPE r [");
+        let entity = "<!ENTITY x SYSTEM \"file:///etc/passwd\">";
+        xml.push_str(entity);
+        let pad = 255usize.saturating_sub(entity.len());
+        xml.push_str(&"a".repeat(pad));
+        xml.push('é'); // 2-byte UTF-8 char straddling byte 256
+        xml.push_str("tail]><r/>");
+        let out = run_doc("xxe.xml", xml.as_bytes());
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.title.contains("External XML entity"))
         );
     }
 }
