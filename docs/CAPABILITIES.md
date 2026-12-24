@@ -20,7 +20,9 @@ Legend: `yes` = implemented & directly tested, `partial` = subset implemented or
 | Binary | ELF, PE/COFF | yes (ELF64) | partial (ELF32 sections skipped; PE untested) | partial (PE overlay untested) | n/a | 2 |
 | Binary | Mach-O, WASM, Java class | untested (magic checks present) | planned | planned | n/a | 3 |
 | Document | PDF | yes | partial (blind zlib on all streams) | partial (FlateDecode untested) | partial (zlib untested) | 2 |
-| Document | HTML, XML, JSON, YAML, CSV, RTF, Markdown, TXT, Office, EPUB | untested (magic checks present) | no (only script hints on html/svg) | planned | planned | 3 |
+| Document | Office (DOCX, XLSX, PPTX, ODT), EPUB | yes | yes (metadata, macros, external rels, DDE, manifest/chapters) | yes (text preview & ZIP entries) | n/a | 3 |
+| Document | JSON, XML, HTML | yes | yes (`serde_json`, root/elements/XXE, title/forms/scripts/iframes/javascript:) | n/a | n/a | 3 |
+| Document | YAML, CSV, RTF, Markdown, TXT | untested (magic checks present) | planned | planned | n/a | 3 |
 | Crypto | Hash ID, PEM key detection, single-byte XOR (`--deep`) | n/a | partial (single-token hash ID only; no JWT despite comment; PEM untested) | partial | partial | 2 |
 | Network | PCAP / PCAPNG | untested | untested (classic PCAP only; PCAPNG = no) | planned | n/a | 3 |
 | Media | WAV, MP3, FLAC, OGG, M4A, MP4, MKV, AVI, MOV, WebM | untested (magic checks present) | planned | planned | n/a | 3 |

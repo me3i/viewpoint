@@ -1,7 +1,7 @@
 # VIEWPOINT Progress
 
 ## Current Stage
-All open Stage 1–2 bugs from `docs/ISSUES.md` are fixed and tested (**58 tests passing**, 0 warnings). Ready for Stage 3 format expansion.
+Stage 3 group (1) complete (Office DOCX/XLSX/PPTX/ODT, EPUB, JSON, XML, HTML). All checks and 68 tests passing.
 
 ## Done
 - **Fresh Reviewer Audit (`9e3c74f`):** Checked every doc claim against code and tests; corrected all tracking docs.

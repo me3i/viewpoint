@@ -5,6 +5,7 @@ pub mod binary;
 pub mod crypto;
 pub mod decode;
 pub mod discovery;
+pub mod document;
 pub mod jpeg;
 pub mod network;
 pub mod pdf;
@@ -23,6 +24,7 @@ pub fn default_registry() -> AnalyzerRegistry {
     registry.register(archive::ArchiveAnalyzer);
     registry.register(binary::BinaryAnalyzer);
     registry.register(pdf::PdfAnalyzer);
+    registry.register(document::DocumentAnalyzer);
     registry.register(network::NetworkAnalyzer);
     registry.register(sqlite::SqliteAnalyzer);
     registry.register(script::ScriptAnalyzer);
