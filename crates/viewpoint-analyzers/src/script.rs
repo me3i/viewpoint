@@ -139,7 +139,18 @@ impl Analyzer for ScriptAnalyzer {
             ];
 
             for &(needle, title, sev) in rules {
-                if let Some(pos) = text.find(needle) {
+                let search_text = if needle == "/bin/sh" && text.starts_with("#!") {
+                    // Skip the shebang line so clean `#!/bin/sh` scripts don't trigger a LOW finding.
+                    if let Some(nl) = text.find('\n') {
+                        (&text[nl + 1..], nl + 1)
+                    } else {
+                        ("", 0)
+                    }
+                } else {
+                    (text, 0)
+                };
+                if let Some(rel) = search_text.0.find(needle) {
+                    let pos = search_text.1 + rel;
                     out.findings.push(FindingDraft {
                         title: title.to_string(),
                         category: "script_static".to_string(),
@@ -950,6 +961,16 @@ mod tests {
                 .iter()
                 .any(|f| f.severity >= Severity::High && f.title.contains("LOLBin dropper")),
             "expected HIGH LOLBin dropper finding, got: {:?}",
+            out.findings
+        );
+    }
+
+    #[test]
+    fn clean_bin_sh_shebang_emits_zero_findings() {
+        let out = run_script("clean.sh", "#!/bin/sh\necho hello\n");
+        assert!(
+            out.findings.is_empty(),
+            "clean #!/bin/sh script should emit zero findings: {:?}",
             out.findings
         );
     }
