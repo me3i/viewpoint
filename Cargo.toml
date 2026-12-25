@@ -44,6 +44,7 @@ ruzstd = "0.9"
 sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
 cab = "0.6"
 signal-hook = "0.4"
+yara-x = { version = "=1.5.0", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp", "math-module", "string-module", "hash-module"] }
 viewpoint-core = { path = "crates/viewpoint-core" }
 viewpoint-analyzers = { path = "crates/viewpoint-analyzers" }
 viewpoint-report = { path = "crates/viewpoint-report" }

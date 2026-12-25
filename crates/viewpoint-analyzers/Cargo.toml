@@ -19,6 +19,7 @@ lzma-rs.workspace = true
 ruzstd.workspace = true
 sevenz-rust2.workspace = true
 cab.workspace = true
+yara-x.workspace = true
 
 [lints]
 workspace = true

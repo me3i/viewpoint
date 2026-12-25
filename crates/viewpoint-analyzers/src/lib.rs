@@ -22,6 +22,7 @@ pub mod png;
 pub mod puzzle;
 pub mod script;
 pub mod sqlite;
+pub mod yara_rules;
 
 use viewpoint_core::{AnalyzerRegistry, Engine};
 
@@ -47,6 +48,7 @@ pub fn default_registry() -> AnalyzerRegistry {
     registry.register(puzzle::PuzzleAnalyzer);
     registry.register(discovery::DiscoveryAnalyzer);
     registry.register(decode::DecodeAnalyzer);
+    registry.register(yara_rules::YaraAnalyzer);
     registry
 }
 
