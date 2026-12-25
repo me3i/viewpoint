@@ -113,12 +113,28 @@ impl Analyzer for LnkAnalyzer {
                     size_bytes[3],
                 ]) as usize;
                 if info_size < 0x1C || pos.saturating_add(info_size) > data.len() {
+                    out.unresolved.push(UnresolvedDraft {
+                        reason: format!(
+                            "Truncated Windows LNK LinkInfo structure at offset {pos} (declared {info_size} bytes, {} remaining)",
+                            data.len().saturating_sub(pos)
+                        ),
+                        offset: Some(pos as u64),
+                        limit_hit: false,
+                    });
                     return out;
                 }
                 let info = &data[pos..pos + info_size];
                 target_path = parse_link_info_target(info);
                 pos += info_size;
             } else {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!(
+                        "Truncated Windows LNK LinkInfo header at offset {pos} ({} bytes remaining)",
+                        data.len().saturating_sub(pos)
+                    ),
+                    offset: Some(pos as u64),
+                    limit_hit: false,
+                });
                 return out;
             }
         }

@@ -1080,6 +1080,39 @@ fn analyze_zstd(data: &[u8], root_name: &str, max_decomp: usize, out: &mut Analy
             offset: Some(pos as u64),
         });
     }
+    let frame_end = if last_block_seen {
+        pos.saturating_add(if has_checksum { 4 } else { 0 })
+    } else {
+        pos
+    };
+    if !last_block_seen {
+        out.unresolved.push(UnresolvedDraft {
+            reason: format!(
+                "Truncated Zstd frame (last block not reached at offset {pos} of {} bytes)",
+                data.len()
+            ),
+            offset: Some(pos as u64),
+            limit_hit: false,
+        });
+    } else if has_checksum && frame_end > data.len() {
+        out.unresolved.push(UnresolvedDraft {
+            reason: format!(
+                "Truncated Zstd content checksum at offset {pos} ({} bytes remaining)",
+                data.len().saturating_sub(pos)
+            ),
+            offset: Some(pos as u64),
+            limit_hit: false,
+        });
+    } else if frame_end < data.len() {
+        let rem = data.len() - frame_end;
+        out.unresolved.push(UnresolvedDraft {
+            reason: format!(
+                "Trailing Zstd frame or truncated data at offset {frame_end} ({rem} bytes not inspected)"
+            ),
+            offset: Some(frame_end as u64),
+            limit_hit: false,
+        });
+    }
 
     if last_block_seen && !has_compressed_block && !exceed_limit {
         let name = strip_compressed_ext(root_name, &[".zst", ".zstd"], "zstd_decoded");
@@ -1227,6 +1260,14 @@ fn analyze_7z(
             detail: "next header out of bounds or exceeds safety limit".to_string(),
             status: Some("truncated".to_string()),
             children: Vec::new(),
+        });
+        out.unresolved.push(UnresolvedDraft {
+            reason: format!(
+                "7z archive truncated: next header at offset {abs_off} ({next_hdr_size} bytes) exceeds file size ({} bytes)",
+                data.len()
+            ),
+            offset: Some(abs_off as u64),
+            limit_hit: false,
         });
         return;
     }

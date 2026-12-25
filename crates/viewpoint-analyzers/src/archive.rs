@@ -518,10 +518,12 @@ fn analyze_tar(data: &[u8], root_name: &str, mode: InvestigationMode, out: &mut 
     let (max_entry, _max_total, deep_hint) = extract_limits(mode);
     let mut off = 0usize;
     let mut entries = 0usize;
+    let mut saw_eof_marker = false;
 
     while off + 512 <= data.len() {
         let hdr = &data[off..off + 512];
         if hdr.iter().all(|&b| b == 0) {
+            saw_eof_marker = true;
             break;
         }
         if entries >= MAX_ARCHIVE_ENTRIES {
@@ -612,6 +614,14 @@ fn analyze_tar(data: &[u8], root_name: &str, mode: InvestigationMode, out: &mut 
             None => break,
         };
         entries += 1;
+    }
+
+    if !saw_eof_marker {
+        out.unresolved.push(UnresolvedDraft {
+            reason: "TAR archive truncated or missing end-of-archive zero block".to_string(),
+            offset: Some(off as u64),
+            limit_hit: false,
+        });
     }
 
     out.metadata.push(MetadataEntry {
@@ -733,11 +743,7 @@ pub fn extract_encrypted_zip_entries(
             let name = sanitize_entry(&raw_name);
             drop(raw);
             let buf = crate::zip_aes::decrypt_winzip_aes_entry(
-                data,
-                header_off,
-                comp_size,
-                password,
-                MAX_ENTRY,
+                data, header_off, comp_size, password, MAX_ENTRY,
             )?;
             decrypted = Some((name, buf));
         }
@@ -944,6 +950,38 @@ mod tests {
                 .any(|u| u.reason.contains("inner.bin") && u.reason.contains("14")),
             "expected unresolved item mentioning unsupported method 14, got: {:?}",
             out.unresolved
+        );
+    }
+
+    #[test]
+    fn truncated_tar_without_eof_block_emits_unresolved() {
+        let mut hdr = [0u8; 512];
+        hdr[..9].copy_from_slice(b"hello.txt");
+        hdr[124..136].copy_from_slice(b"00000000005\0");
+        hdr[156] = b'0';
+        hdr[257..262].copy_from_slice(b"ustar");
+        let mut tar = hdr.to_vec();
+        tar.extend_from_slice(b"hello");
+        tar.resize(1024, 0); // payload block present, but NO EOF zero block
+
+        let mut out = AnalyzerOutput::default();
+        analyze_tar(&tar, "trunc.tar", InvestigationMode::Default, &mut out);
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|u| u.reason.contains("end-of-archive")),
+            "expected unresolved item for missing TAR EOF block, got: {:?}",
+            out.unresolved
+        );
+
+        // Appending a 512-byte zero EOF block makes it complete and clean.
+        tar.extend_from_slice(&[0u8; 512]);
+        let mut out_ok = AnalyzerOutput::default();
+        analyze_tar(&tar, "ok.tar", InvestigationMode::Default, &mut out_ok);
+        assert!(
+            out_ok.unresolved.is_empty(),
+            "complete TAR should have no unresolved items: {:?}",
+            out_ok.unresolved
         );
     }
 }

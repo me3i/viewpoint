@@ -284,7 +284,13 @@ Checks run: `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warn
 - **LOW P-29** (`f738378`): SQLite `notes` table enforces `FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE` with `PRAGMA foreign_keys = ON`.
 
 ### Still Open
-- **P-06 (remaining edge cases):** `tar_half.tar`, `7z_half.7z`, `zst_half.zst`, `lnk_half.lnk`, `xcrn0g04.png`, and `testMP4_drm.m4a` still returned `[ok] NO THREATS FOUND` (require deeper mid-stream truncation/container validation).
+- **P-06 (resolved in v1.5.7):**
+  - `7z_half.7z` → `[?] INCOMPLETE CHECK` (`7z archive truncated: next header at offset 1422 (70 bytes) exceeds file size (746 bytes)`).
+  - `zst_half.zst` → `[?] INCOMPLETE CHECK` (`Trailing Zstd frame or truncated data at offset 113 (71 bytes not inspected)` and inner `TAR archive truncated or missing end-of-archive zero block`).
+  - `lnk_half.lnk` → `[?] INCOMPLETE CHECK` (`Truncated Windows LNK LinkInfo header at offset 76 (2 bytes remaining)`).
+  - `xcrn0g04.png` → `[?] INCOMPLETE CHECK` (`Corrupted PNG signature (expected 89 50 4E 47 0D 0A 1A 0A; possible newline/transfer corruption)`).
+  - `testMP4_drm.m4a` → `[?] INCOMPLETE CHECK` (`ISOBMFF/MP4 contains encrypted or DRM-protected media streams (sinf/encv/enca/drms/drmi/pssh)`).
+  - `tar_half.tar` verified with system `tar -tvf` (`exit=0`): it is a **complete 10-block GNU tar archive** containing two all-zero EOF blocks at offsets `4096` and `4608` (no truncation). Genuinely truncated TAR archives without an end-of-archive zero block now emit `TAR archive truncated or missing end-of-archive zero block` and return `[?] INCOMPLETE CHECK` (regression-tested in `archive::tests::truncated_tar_without_eof_block_emits_unresolved`).
 - **P-15 (minor):** Raw ROT13 ciphertext `SYNT{...}` still triggers generic flag-pattern `INFO` indicator.
 - **P-21:** ELF JSON `sections` array remains empty (summary/structure holds section data).
 - **P-22:** Interactive password prompt supports ZIP (ZipCrypto + WinZip AES) only; 7z and encrypted PDF prompts are not implemented.

@@ -699,12 +699,15 @@ fn analyze_isobmff(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
         let end = pos.saturating_add(box_size).min(data.len());
         let body = &data[pos + hdr_len..end];
 
-        if btype == b"pssh" || memchr::memmem::find(body, b"sinf").is_some()
+        if btype == b"pssh"
+            || memchr::memmem::find(body, b"sinf").is_some()
             || memchr::memmem::find(body, b"encv").is_some()
             || memchr::memmem::find(body, b"enca").is_some()
+            || memchr::memmem::find(body, b"drms").is_some()
+            || memchr::memmem::find(body, b"drmi").is_some()
         {
             out.unresolved.push(UnresolvedDraft {
-                reason: "ISOBMFF/MP4 contains encrypted or DRM-protected media streams (sinf/encv/enca/pssh)".to_string(),
+                reason: "ISOBMFF/MP4 contains encrypted or DRM-protected media streams (sinf/encv/enca/drms/drmi/pssh)".to_string(),
                 offset: Some(pos as u64),
                 limit_hit: false,
             });
@@ -1027,6 +1030,26 @@ mod tests {
                 .metadata
                 .iter()
                 .any(|m| m.key == "doctype" && m.value == "webm")
+        );
+    }
+
+    #[test]
+    fn mp4_with_drms_box_emits_unresolved() {
+        let mut moov_body = b"drms".to_vec();
+        moov_body.extend_from_slice(&[0u8; 16]);
+        let mut data = Vec::new();
+        data.extend_from_slice(&((8 + moov_body.len()) as u32).to_be_bytes());
+        data.extend_from_slice(b"moov");
+        data.extend_from_slice(&moov_body);
+
+        let mut out = AnalyzerOutput::default();
+        analyze_isobmff(&data, "drm.m4a", &mut out);
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|u| u.reason.to_ascii_lowercase().contains("drm")),
+            "expected DRM unresolved item, got: {:?}",
+            out.unresolved
         );
     }
 }

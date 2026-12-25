@@ -20,12 +20,29 @@ impl Analyzer for PngAnalyzer {
     }
 
     fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
-        ctx.data.starts_with(PNG_SIG)
+        ctx.data.starts_with(b"\x89PNG")
     }
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
         let mut out = AnalyzerOutput::default();
         let data = ctx.data;
+
+        if !data.starts_with(PNG_SIG) {
+            out.structure.push(StructureNode {
+                name: "PNG Signature".to_string(),
+                offset: 0,
+                size: data.len().min(8) as u64,
+                detail: "Corrupted PNG signature (expected 89 50 4E 47 0D 0A 1A 0A)".to_string(),
+                status: Some("corrupted".to_string()),
+                children: Vec::new(),
+            });
+            out.unresolved.push(UnresolvedDraft {
+                reason: "Corrupted PNG signature (expected 89 50 4E 47 0D 0A 1A 0A; possible newline/transfer corruption)".to_string(),
+                offset: Some(0),
+                limit_hit: false,
+            });
+            return out;
+        }
 
         out.structure.push(StructureNode {
             name: "PNG Signature".to_string(),
@@ -773,6 +790,34 @@ mod tests {
             out.findings
                 .iter()
                 .any(|f| f.title.to_ascii_lowercase().contains("crc"))
+        );
+    }
+
+    #[test]
+    fn corrupted_png_signature_emits_unresolved() {
+        let bad_sig = b"\x89PNG\r\r\x1a\r\x00\x00\x00\rIHDR";
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(bad_sig, "xcrn.png");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "xcrn.png",
+            data: bad_sig,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        assert!(PngAnalyzer.applies_to(&ctx));
+        let out = PngAnalyzer.analyze(&ctx);
+        assert!(
+            out.unresolved.iter().any(|u| u
+                .reason
+                .to_ascii_lowercase()
+                .contains("corrupted png signature")),
+            "expected corrupted PNG signature unresolved, got: {:?}",
+            out.unresolved
         );
     }
 }
