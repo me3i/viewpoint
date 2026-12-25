@@ -93,7 +93,7 @@ impl Rng {
     }
 }
 
-fn run_all_analyzers(name: &str, data: &[u8], mode: InvestigationMode) {
+fn run_all_analyzers_timed(name: &str, data: &[u8], mode: InvestigationMode, check_limit: bool) {
     let ident = identify(data, name);
     let _ = entropy_profile(data);
     let _ = compute_hashes(data);
@@ -119,10 +119,29 @@ fn run_all_analyzers(name: &str, data: &[u8], mode: InvestigationMode) {
         }
     }
     let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "Hang/slowdown on {name} (len={}, mode={mode}): {elapsed:?}",
-        data.len()
+    if check_limit {
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Hang/slowdown on {name} (len={}, mode={mode}): {elapsed:?}",
+            data.len()
+        );
+    }
+}
+
+fn warmup_analyzers() {
+    // Trigger one-time LazyLock compilation (YARA-X rules and regex automata) before
+    // enforcing the per-input latency bound.
+    run_all_analyzers_timed(
+        "warmup.sh",
+        b"#!/bin/sh\necho warmup\n",
+        InvestigationMode::Default,
+        false,
+    );
+    run_all_analyzers_timed(
+        "warmup.eml",
+        b"From: a@example.org\r\nTo: b@example.org\r\nSubject: w\r\n\r\n<a href=\"https://example.org\">x</a>\r\n",
+        InvestigationMode::Default,
+        false,
     );
 }
 
@@ -225,13 +244,15 @@ fn fuzz_all_formats_truncated_and_corrupted() {
         ("a.ff", vec![0xFFu8; 256]),
     ];
 
+    warmup_analyzers();
+
     let mut rng = Rng(0xDEAD_BEEF_CAFE_BABEu64);
     for (name, seed) in &seeds {
         // Every prefix truncation
         for len in 0..=seed.len() {
             let prefix = &seed[..len];
             let res = std::panic::catch_unwind(|| {
-                run_all_analyzers(name, prefix, InvestigationMode::Default);
+                run_all_analyzers_timed(name, prefix, InvestigationMode::Default, true);
             });
             assert!(res.is_ok(), "PANIC on truncated prefix {name}[..{len}]");
         }
@@ -244,7 +265,7 @@ fn fuzz_all_formats_truncated_and_corrupted() {
                 InvestigationMode::Default
             };
             let res = std::panic::catch_unwind(|| {
-                run_all_analyzers(name, &mutated, mode);
+                run_all_analyzers_timed(name, &mutated, mode, true);
             });
             assert!(
                 res.is_ok(),
