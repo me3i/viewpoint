@@ -1,0 +1,7 @@
+From: Alice <alice@example.org>
+To: Bob <bob@example.org>
+Subject: Weekly project notes
+Date: Fri, 25 Dec 2026 09:00:00 +0000
+Content-Type: text/html; charset=utf-8
+
+<p>Hi Bob, the notes are posted at <a href="https://docs.example.org/notes">https://docs.example.org/notes</a>.</p>

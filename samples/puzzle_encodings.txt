@@ -1,0 +1,7 @@
+Base58 sample: 5L9GKndxjWxaNnW4WiGULuNP5
+Ascii85 sample: <~BQS?8F#ks-AU%X#E,9)<Bl8*&Ch[E5E-6JQCh3~>
+Reversed sample: }omed_elzzup_desrever{galf
+Zero-width sample: visible​‌​​‌​​​​‌‌​‌​​‌​​‌​​​​‌text
+note 	  				
+note 	  	 		
+note  	    	

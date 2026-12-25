@@ -1,0 +1,18 @@
+From: Security Team <alerts@example.org>
+Reply-To: support@attacker.invalid
+To: user@example.org
+Subject: Demo phishing sample (harmless)
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="VPBOUND"
+
+--VPBOUND
+Content-Type: text/html; charset=utf-8
+
+<p>Please review your account at <a href="https://evil.invalid/login">https://example.org/account</a>.</p>
+--VPBOUND
+Content-Type: text/plain; name="note.txt"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="note.txt"
+
+SGFybWxlc3MgYXR0YWNobWVudCBmb3IgVklFV1BPSU5UIHYxLjUgZGVtby4K
+--VPBOUND--

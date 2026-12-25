@@ -1,0 +1,1 @@
+powershell.exe -NoProfile -EncodedCommand VwByAGkAdABlAC0ASABvAHMAdAAgACcASABlAGwAbABvACAAZgByAG8AbQAgAGQAZQBtAG8AIABQAFMAJwA=
