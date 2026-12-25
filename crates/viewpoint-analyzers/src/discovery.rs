@@ -158,6 +158,10 @@ impl Analyzer for DiscoveryAnalyzer {
             if spec.id == "zip" {
                 continue;
             }
+            // PNG images inside an ICO container are standard (Windows Vista+).
+            if spec.id == "png" && ctx.identification.primary.id == "ico" {
+                continue;
+            }
             if carved >= max_carves {
                 break;
             }
@@ -225,6 +229,34 @@ impl Analyzer for DiscoveryAnalyzer {
     }
 }
 
+/// Validate an embedded GZIP candidate by checking RFC 1952 header fields
+/// and confirming `flate2` can decode at least the header and first deflate bytes
+/// without error (prevents random font/binary magic collisions).
+fn is_valid_gzip_stream(rem: &[u8]) -> bool {
+    if rem.len() < 18 {
+        return false;
+    }
+    let flg = rem[3];
+    let xfl = rem[8];
+    let os = rem[9];
+    if (flg & 0xE0) != 0 {
+        return false;
+    }
+    if !matches!(xfl, 0 | 2 | 4) {
+        return false;
+    }
+    if !matches!(os, 0..=13 | 255) {
+        return false;
+    }
+    use std::io::Read as _;
+    let mut decoder = flate2::read::GzDecoder::new(rem);
+    let mut probe = [0u8; 64];
+    match decoder.read(&mut probe) {
+        Ok(n) => n > 0 || rem.len() >= 20,
+        Err(_) => false,
+    }
+}
+
 fn validate_hit(data: &[u8], off: usize, id: &str) -> bool {
     let rem = &data[off..];
     match id {
@@ -238,7 +270,7 @@ fn validate_hit(data: &[u8], off: usize, id: &str) -> bool {
             let name_len = u16::from_le_bytes([rem[26], rem[27]]) as usize;
             matches!(comp, 0 | 8) && name_len > 0 && name_len <= 256 && 30 + name_len <= rem.len()
         }
-        "gzip" => rem.len() >= 18 && (rem[3] & 0xE0) == 0,
+        "gzip" => is_valid_gzip_stream(rem),
         "elf" => rem.len() >= 16 && matches!(rem[4], 1 | 2) && matches!(rem[5], 1 | 2),
         "sqlite" => {
             if rem.len() < 100 {
@@ -437,6 +469,83 @@ mod tests {
             out.extracted
                 .iter()
                 .any(|e| e.data.starts_with(b"%PDF-1.4") && e.data.ends_with(b"%%EOF"))
+        );
+    }
+
+    #[test]
+    fn skips_png_inside_ico_and_validates_gzip_streams() {
+        // Clean ICO header containing a PNG entry must NOT carve the PNG as an embedded threat.
+        let mut ico = vec![0u8, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0];
+        let png_stub: &[u8] =
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x06\x00\x00\x00";
+        ico.extend_from_slice(&(png_stub.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(png_stub);
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&ico, "icon.ico");
+        let limits = Limits::for_mode(InvestigationMode::Deep);
+        let ctx_ico = AnalyzerContext {
+            id: &id,
+            name: "icon.ico",
+            data: &ico,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Deep,
+            limits: &limits,
+        };
+        let out_ico = DiscoveryAnalyzer.analyze(&ctx_ico);
+        assert!(
+            !out_ico.findings.iter().any(|f| f.title.contains("PNG")),
+            "PNG inside ICO should not be flagged as embedded: {:?}",
+            out_ico.findings
+        );
+
+        // Fake GZIP magic bytes inside font-like data must NOT be carved.
+        let mut fake = vec![0x41u8; 32];
+        fake.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0x03]);
+        fake.extend_from_slice(&[0xFF; 32]);
+        let ident_fake = identify(&fake, "font.otf");
+        let ctx_fake = AnalyzerContext {
+            id: &id,
+            name: "font.otf",
+            data: &fake,
+            identification: &ident_fake,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Deep,
+            limits: &limits,
+        };
+        let out_fake = DiscoveryAnalyzer.analyze(&ctx_fake);
+        assert!(
+            !out_fake.findings.iter().any(|f| f.title.contains("GZIP")),
+            "invalid GZIP magic collision must not be carved: {:?}",
+            out_fake.findings
+        );
+
+        // Real embedded GZIP stream MUST still be detected and carved.
+        use std::io::Write as _;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(b"real embedded gzip payload for testing")
+            .expect("write gzip");
+        let gz_bytes = enc.finish().expect("finish gzip");
+        let mut real_blob = vec![0x22u8; 24];
+        real_blob.extend_from_slice(&gz_bytes);
+        let ident_real = identify(&real_blob, "carrier.bin");
+        let ctx_real = AnalyzerContext {
+            id: &id,
+            name: "carrier.bin",
+            data: &real_blob,
+            identification: &ident_real,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Deep,
+            limits: &limits,
+        };
+        let out_real = DiscoveryAnalyzer.analyze(&ctx_real);
+        assert!(
+            out_real.findings.iter().any(|f| f.title.contains("GZIP")),
+            "real embedded GZIP stream must still be detected"
         );
     }
 }

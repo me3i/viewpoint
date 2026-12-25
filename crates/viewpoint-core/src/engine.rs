@@ -402,8 +402,25 @@ impl Engine {
                 });
                 next_finding_num += 1;
             }
+            let from_xor_guess = item
+                .chain
+                .iter()
+                .any(|s| s.method.starts_with("xor_0x") || s.method.starts_with("rxor_"));
             for ind in &record.indicators {
                 if ind.kind == "flag_pattern" || ind.kind == "secret_hint" {
+                    // Never report generic flag-like tokens derived from a heuristic XOR guess
+                    // unless they use a well-known CTF flag prefix.
+                    if ind.kind == "flag_pattern" && from_xor_guess {
+                        let lower = ind.value.to_ascii_lowercase();
+                        let known_prefix = lower.starts_with("flag{")
+                            || lower.starts_with("ctf{")
+                            || lower.starts_with("htb{")
+                            || lower.starts_with("picoctf{")
+                            || lower.starts_with("thm{");
+                        if !known_prefix {
+                            continue;
+                        }
+                    }
                     findings.push(Finding {
                         id: format!("F{:04}", next_finding_num),
                         artifact_id: item.id.clone(),

@@ -109,8 +109,8 @@ impl Analyzer for ScriptAnalyzer {
         // 1. Static keyword observations (code/html/svg only to avoid noise in plain prose).
         if is_code_like {
             let rules: &[(&str, &str, Severity)] = &[
-                ("eval(", "Dynamic code evaluation (eval)", Severity::Medium),
-                ("exec(", "Dynamic code execution (exec)", Severity::Medium),
+                ("eval(", "Dynamic code evaluation (eval)", Severity::Info),
+                ("exec(", "Dynamic code execution (exec)", Severity::Info),
                 ("subprocess.", "Subprocess execution API", Severity::Medium),
                 (
                     "os.system",
@@ -843,6 +843,35 @@ mod tests {
             run_script("unclosed.js", "const s = \"unterminated")
                 .extracted
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn standalone_eval_and_exec_are_info_while_combined_attacks_warn() {
+        let out_eval = run_script("lib.js", "function run(x) { return eval(x); }\n");
+        let f_eval = out_eval
+            .findings
+            .iter()
+            .find(|f| f.title == "Dynamic code evaluation (eval)")
+            .expect("eval finding");
+        assert_eq!(f_eval.severity, Severity::Info);
+
+        let out_exec = run_script("re.js", "const m = /foo/.exec('foo');\n");
+        let f_exec = out_exec
+            .findings
+            .iter()
+            .find(|f| f.title == "Dynamic code execution (exec)")
+            .expect("exec finding");
+        assert_eq!(f_exec.severity, Severity::Info);
+
+        let out_attack = run_script("evil.js", "eval(atob('Y29uc29sZS5sb2coJ3B3bmVkJyk='));\n");
+        assert!(
+            out_attack
+                .findings
+                .iter()
+                .any(|f| f.severity >= Severity::Medium),
+            "eval(atob(...)) must still warn at Medium+: {:?}",
+            out_attack.findings
         );
     }
 }

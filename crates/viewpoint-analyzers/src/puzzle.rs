@@ -88,7 +88,10 @@ impl Analyzer for PuzzleAnalyzer {
         }
 
         // 3. Reversed text (only report when reversal reveals a flag, URL, or script header not present forward).
-        if text.len() <= 64 * 1024
+        // Never report reversed text derived from a heuristic XOR guess.
+        let from_xor_guess = ctx.name.contains(".xor_0x") || ctx.name.contains(".rxor_");
+        if !from_xor_guess
+            && text.len() <= 64 * 1024
             && let Some((decoded, detail, offset)) = detect_reversed_meaningful(text)
             && emitted < MAX_EMITTED_PER_ARTIFACT
             && !seen.contains(&decoded)

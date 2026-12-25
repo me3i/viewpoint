@@ -114,7 +114,7 @@ impl Analyzer for CryptoAnalyzer {
 
         // Single-byte and repeating-key XOR brute-force candidate search in --deep mode.
         // Skip recognized structured/binary formats, PDF stream artifacts, and already-readable
-        // English text to avoid false positives on benign files.
+        // text/XML to avoid false positives on benign files.
         let skip_xor_format = is_structured_format_for_xor(&ctx.identification.primary.id)
             || ctx.name.contains(".stream_")
             || ctx.name.contains(".xor_0x")
@@ -123,7 +123,7 @@ impl Analyzer for CryptoAnalyzer {
             && !skip_xor_format
             && ctx.data.len() >= 12
             && ctx.data.len() <= 16 * 1024
-            && !looks_like_english_text(&ctx.data[..ctx.data.len().min(256)])
+            && !looks_like_readable_text(&ctx.data[..ctx.data.len().min(256)])
         {
             if let Some((key, score, decoded)) = find_best_single_byte_xor(ctx.data) {
                 let name = format!("{}.xor_0x{key:02x}", ctx.name);
@@ -215,8 +215,27 @@ fn is_likely_jwt(s: &str) -> bool {
         })
 }
 
-fn looks_like_english_text(data: &[u8]) -> bool {
+fn looks_like_readable_text(data: &[u8]) -> bool {
     if data.is_empty() {
+        return true;
+    }
+    let start = data
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(data.len());
+    let trimmed = &data[start..];
+    if trimmed.starts_with(b"<?xml")
+        || trimmed.starts_with(b"<!doctype")
+        || trimmed.starts_with(b"<!DOCTYPE")
+        || trimmed.starts_with(b"<html")
+        || trimmed.starts_with(b"<svg")
+    {
+        return true;
+    }
+    if (trimmed.starts_with(b"{") || trimmed.starts_with(b"["))
+        && trimmed.contains(&b':')
+        && trimmed.contains(&b'"')
+    {
         return true;
     }
     let printable = data
@@ -225,9 +244,15 @@ fn looks_like_english_text(data: &[u8]) -> bool {
         .count();
     let spaces = data.iter().filter(|&&b| b == b' ').count();
     let letters = data.iter().filter(|&&b| b.is_ascii_alphabetic()).count();
-    printable * 100 / data.len() >= 95
+    if printable * 100 / data.len() >= 95
         && letters * 100 / data.len() >= 55
         && spaces * 100 / data.len() >= 8
+    {
+        return true;
+    }
+    let lt = data.iter().filter(|&&b| b == b'<').count();
+    let gt = data.iter().filter(|&&b| b == b'>').count();
+    printable * 100 / data.len() >= 95 && lt >= 2 && gt >= 2
 }
 
 fn identify_hash_string(s: &str) -> Option<&'static str> {
@@ -262,22 +287,49 @@ fn is_structured_format_for_xor(id: &str) -> bool {
             | "webp"
             | "bmp"
             | "tiff"
+            | "ico"
+            | "avif"
+            | "heic"
+            | "psd"
+            | "svg"
+            | "xml"
+            | "html"
+            | "json"
+            | "yaml"
+            | "markdown"
+            | "csv"
+            | "rtf"
+            | "eml"
+            | "lnk"
             | "zip"
+            | "jar"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "epub"
             | "gzip"
             | "bzip2"
             | "xz"
             | "zstd"
             | "7z"
             | "cab"
+            | "rar"
             | "tar"
             | "elf"
             | "pe"
             | "macho"
+            | "java_class"
             | "wasm"
             | "sqlite"
             | "pcap"
             | "pcapng"
             | "mp4"
+            | "mov"
+            | "m4a"
+            | "avi"
+            | "mkv"
+            | "webm"
             | "wav"
             | "flac"
             | "ogg"
@@ -568,5 +620,44 @@ mod tests {
             !out.extracted.iter().any(|e| e.name.contains(".xor_0x")),
             "clean PDF must not trigger xor_0x extraction"
         );
+    }
+
+    #[test]
+    fn readable_xml_and_json_do_not_trigger_xor_guessing() {
+        let samples = [
+            (
+                "doc.xml",
+                b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>".as_slice(),
+            ),
+            (
+                "data.json",
+                b"{\"name\":\"viewpoint\",\"version\":\"1.5.2\",\"ok\":true}".as_slice(),
+            ),
+            (
+                "raw.txt",
+                b"<?xml version=\"1.0\"?><a b=\"1\" c=\"2\" d=\"3\" e=\"4\"/>".as_slice(),
+            ),
+        ];
+        for (name, bytes) in samples {
+            let id = ArtifactId("A0001".to_string());
+            let ident = identify(bytes, name);
+            let limits = Limits::for_mode(InvestigationMode::Deep);
+            let ctx = AnalyzerContext {
+                id: &id,
+                name,
+                data: bytes,
+                identification: &ident,
+                depth: 0,
+                decode_depth: 0,
+                mode: InvestigationMode::Deep,
+                limits: &limits,
+            };
+            let out = CryptoAnalyzer.analyze(&ctx);
+            assert!(
+                out.extracted.is_empty(),
+                "expected no XOR guesses on {name}, got: {:?}",
+                out.extracted.iter().map(|e| &e.name).collect::<Vec<_>>()
+            );
+        }
     }
 }

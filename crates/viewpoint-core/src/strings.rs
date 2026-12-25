@@ -570,6 +570,9 @@ fn extract_indicators_from_slice(
                 return;
             }
             let val = m.as_str().to_string();
+            if kind == "secret_hint" && is_placeholder_secret(&val) {
+                continue;
+            }
             let key = (kind.to_string(), val.clone());
             if seen.insert(key) {
                 out.push(Indicator {
@@ -593,6 +596,72 @@ fn extract_indicators_from_slice(
             });
         }
     }
+}
+
+/// Return `true` when a `SECRET_HINT_RE` match is clearly a format template,
+/// documentation marker, or placeholder rather than a real credential.
+fn is_placeholder_secret(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(sep_idx) = trimmed.find([':', '=']) else {
+        return false;
+    };
+    let val = trimmed[sep_idx + 1..]
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''));
+    if val.is_empty() {
+        return true;
+    }
+    let val_upper = val.to_ascii_uppercase();
+    // GTK-Doc markers like `SECRET:CAPS`, `PASSWORD:CAPS`, `TOKEN:CAPS`.
+    if val_upper == "CAPS" || val_upper.starts_with("CAPS:") {
+        return true;
+    }
+    // Printf / template placeholders like `%s`, `%s4-HMAC-SHA256`, `{token}`, `<key>`, `${PWD}`.
+    if val.contains("%s")
+        || val.contains("%d")
+        || val.contains("%u")
+        || val.contains("%x")
+        || val.contains("%p")
+        || val.contains("%v")
+        || val.contains("${")
+        || (val.starts_with('<') && val.ends_with('>'))
+        || (val.starts_with('{') && val.ends_with('}'))
+        || val.contains("...")
+    {
+        return true;
+    }
+    // Auth scheme word with no credential token after it (e.g. "Authorization: Bearer").
+    let val_lower = val.to_ascii_lowercase();
+    matches!(
+        val_lower.as_str(),
+        "bearer"
+            | "basic"
+            | "digest"
+            | "token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "placeholder"
+            | "example"
+            | "changeme"
+            | "your_token"
+            | "your-token"
+            | "your_password"
+            | "your-password"
+            | "your_secret"
+            | "your-secret"
+            | "none"
+            | "null"
+            | "true"
+            | "false"
+            | "empty"
+            | "todo"
+            | "tbd"
+            | "string"
+            | "value"
+            | "xxxx"
+            | "****"
+    )
 }
 
 /// Extract structured indicators from discovered string hits.
@@ -746,6 +815,33 @@ mod tests {
             res.indicators
                 .iter()
                 .any(|i| i.kind == "flag_pattern" && i.value == "FLAG{after_max_hits}")
+        );
+    }
+
+    #[test]
+    fn ignores_placeholder_and_doc_secret_hints_but_keeps_real_ones() {
+        let clean = b"Authorization: Bearer\nAuthorization: %s4-HMAC-SHA256\nSECRET:CAPS\nPASSWORD:CAPS\nTOKEN:CAPS\npassword=placeholder\napi_key=<your-key>\n";
+        let res_clean = extract_strings(clean, 4, 100);
+        let clean_secrets: Vec<_> = res_clean
+            .indicators
+            .iter()
+            .filter(|i| i.kind == "secret_hint")
+            .collect();
+        assert!(
+            clean_secrets.is_empty(),
+            "expected no secret hints for placeholders, got: {clean_secrets:?}"
+        );
+
+        let harmful = b"password=MyRealSecretPass99\napi_key=sk_live_1234567890abcdef\n";
+        let res_harmful = extract_strings(harmful, 4, 100);
+        let harmful_secrets: Vec<_> = res_harmful
+            .indicators
+            .iter()
+            .filter(|i| i.kind == "secret_hint")
+            .collect();
+        assert!(
+            harmful_secrets.len() >= 2,
+            "expected real secrets to still be detected, got: {harmful_secrets:?}"
         );
     }
 }

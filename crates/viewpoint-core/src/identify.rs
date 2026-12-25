@@ -1115,7 +1115,7 @@ fn check_extension_mismatch(primary: &FormatDetection, name: &str) -> Option<Str
         "ogg" => matches!(ext.as_str(), "ogg" | "oga" | "ogv"),
         "mp4" => matches!(ext.as_str(), "mp4" | "m4v" | "m4a"),
         "html" => matches!(ext.as_str(), "html" | "htm"),
-        "xml" => ext == "xml",
+        "xml" => matches!(ext.as_str(), "xml" | "conf"),
         "svg" => ext == "svg",
         "json" => ext == "json",
         _ => true,
@@ -1243,6 +1243,15 @@ mod tests {
         assert_eq!(svg_id.primary.id, "svg");
         assert!(!svg_id.is_polyglot);
         assert!(svg_id.extension_mismatch.is_none());
+
+        let xml_conf =
+            b"<?xml version=\"1.0\"?><fontconfig><alias><family>sans</family></alias></fontconfig>";
+        let conf_id = identify(xml_conf, "60-latin.conf");
+        assert!(conf_id.extension_mismatch.is_none());
+
+        let png_conf = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00";
+        let png_conf_id = identify(png_conf, "sneaky.conf");
+        assert!(png_conf_id.extension_mismatch.is_some());
     }
 
     #[test]

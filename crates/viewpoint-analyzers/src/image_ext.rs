@@ -330,16 +330,32 @@ fn analyze_gif(data: &[u8], root_name: &str, mode: InvestigationMode, out: &mut 
         let trail = &data[off..data.len().min(off + max_trail)];
         if !trail.is_empty() {
             let child_name = format!("{root_name}.trailing_at_{off}");
+            let is_single_byte = trail.len() == 1;
             out.findings.push(FindingDraft {
-                title: "Trailing data appended after GIF trailer".to_string(),
+                title: if is_single_byte {
+                    "Single trailing byte after GIF trailer".to_string()
+                } else {
+                    "Trailing data appended after GIF trailer".to_string()
+                },
                 category: "steganography".to_string(),
-                severity: Severity::Medium,
+                severity: if is_single_byte {
+                    Severity::Info
+                } else {
+                    Severity::Medium
+                },
                 confidence: Confidence::Confirmed,
                 status: EvidenceStatus::Extracted,
-                description: format!(
-                    "Found {} bytes appended after GIF trailer (0x3B) at offset {off}.",
-                    trail.len()
-                ),
+                description: if is_single_byte {
+                    format!(
+                        "Found 1 trailing byte (0x{:02x}) after GIF trailer (0x3B) at offset {off}; likely padding or newline.",
+                        trail[0]
+                    )
+                } else {
+                    format!(
+                        "Found {} bytes appended after GIF trailer (0x3B) at offset {off}.",
+                        trail.len()
+                    )
+                },
                 evidence: format!("offset=0x{off:x}, len={}", trail.len()),
                 offset: Some(off as u64),
                 extraction_hint: Some(child_name.clone()),
@@ -1120,5 +1136,38 @@ mod tests {
                 .any(|m| m.key == "dimensions" && m.value == "200x100")
         );
         assert!(out_psd.metadata.iter().any(|m| m.value.contains("RGB")));
+    }
+
+    #[test]
+    fn gif_single_trailing_byte_is_info_while_multi_byte_is_medium() {
+        let mut gif_base = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        gif_base.push(0x3B); // GIF trailer
+
+        let mut one_byte = gif_base.clone();
+        one_byte.push(b'\n');
+        let mut out_one = AnalyzerOutput::default();
+        analyze_gif(&one_byte, "one.gif", InvestigationMode::Deep, &mut out_one);
+        let f_one = out_one
+            .findings
+            .iter()
+            .find(|f| f.title.contains("GIF trailer"))
+            .expect("expected finding for 1 trailing byte");
+        assert_eq!(f_one.severity, Severity::Info);
+
+        let mut many_bytes = gif_base;
+        many_bytes.extend_from_slice(b"HIDDEN_PAYLOAD");
+        let mut out_many = AnalyzerOutput::default();
+        analyze_gif(
+            &many_bytes,
+            "many.gif",
+            InvestigationMode::Deep,
+            &mut out_many,
+        );
+        let f_many = out_many
+            .findings
+            .iter()
+            .find(|f| f.title.contains("GIF trailer"))
+            .expect("expected finding for multi-byte trailing data");
+        assert_eq!(f_many.severity, Severity::Medium);
     }
 }
