@@ -153,7 +153,7 @@ fn analyze_zip_central_dir(
             out.findings.push(FindingDraft {
                 title: "Encrypted ZIP entry detected".to_string(),
                 category: "crypto".to_string(),
-                severity: Severity::Medium,
+                severity: Severity::Info,
                 confidence: Confidence::Confirmed,
                 status: EvidenceStatus::Unresolved,
                 description: format!("ZIP entry '{entry_name}' is marked encrypted."),
