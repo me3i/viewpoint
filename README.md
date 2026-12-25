@@ -7,58 +7,132 @@
   Local, offline, pure-Rust forensic investigation engine.
 </p>
 
+<p align="center">
+  <img src="https://img.shields.io/badge/version-1.5.8-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Version 1.5.8">
+  <img src="https://img.shields.io/badge/Rust-1.85%2B-C0303A?style=flat-square&labelColor=0d0d12" alt="Rust 1.85+">
+  <img src="https://img.shields.io/badge/offline-zero%20external%20tools-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Offline, zero external tools">
+  <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-C0303A?style=flat-square&labelColor=0d0d12" alt="License">
+</p>
+
 ---
 
-Takes any digital artifact and automatically identifies, analyzes, extracts, decodes recursively, correlates evidence, and explains what is inside — without requiring the analyst to guess which tool or flag to run.
+**VIEWPOINT** takes any digital artifact and automatically identifies, analyzes, extracts, decodes recursively, correlates evidence, and explains what is inside — without requiring you to guess which tool or flag to run. Originals are never modified, nothing analyzed is ever executed, and all processing runs locally with zero network use or telemetry.
+
+## Quick Install (Linux)
+
+```bash
+git clone https://github.com/me3i/viewpoint.git
+cd viewpoint
+./install.sh
+viewpoint
+```
+
+`install.sh` never uses `sudo`. It:
+- Checks for **Rust ≥ 1.85** (`rustc`/`cargo`) and a **C compiler** (`cc`/`gcc`/`clang`), explaining how to install anything missing.
+- Builds and installs with `cargo install --path crates/viewpoint-cli --locked --force`.
+- Adds `~/.cargo/bin` to your `PATH` cleanly for **bash**, **zsh**, and **fish**.
+- Installs the Linux desktop launcher (`viewpoint.desktop`) and SVG icon (`viewpoint.svg`) so VIEWPOINT appears in your app menu and opens in a terminal.
+- Records what it added in `~/.local/share/viewpoint/install-manifest` so `./uninstall.sh` removes only what it created.
+
+### Update
+
+Pull the latest changes and re-run `./install.sh`:
+
+```bash
+git pull
+./install.sh
+```
+
+### Uninstall
+
+```bash
+./uninstall.sh
+```
+
+`uninstall.sh` removes only the binary, desktop entry, icon, and shell PATH entries added by `install.sh`. Your history database (`~/.local/share/viewpoint/history.db`) and custom YARA rules (`~/.config/viewpoint/rules/`) are left untouched.
+
+---
 
 ## Usage
 
-```text
-viewpoint                   Open the interactive terminal environment
-viewpoint <path>            Full automatic discovery of a file or directory
-viewpoint <a> <b>           Investigate and compare two files
-viewpoint <path> --deep     Alias for default maximum analysis capacity (always active)
-viewpoint <path> --out <dir>  Save HTML, Markdown, JSON reports and extracted files
-viewpoint <path> --out -    Print JSON report to stdout
-viewpoint -                 Read artifact from stdin
-viewpoint doctor            Version, capabilities, and health check
-```
+| Command | Behavior |
+|---|---|
+| `viewpoint` | Open the interactive terminal environment (TUI) |
+| `viewpoint <path>` | Full automatic discovery of a file or directory |
+| `viewpoint <a> <b>` | Investigate and compare two files |
+| `viewpoint <path> --deep` | Compatibility alias (maximum analysis capacity is always active) |
+| `viewpoint <path> --out <dir>` | Save HTML, Markdown, JSON reports and extracted files |
+| `viewpoint <path> --out -` | Print JSON report to stdout |
+| `viewpoint -` | Read artifact from stdin |
+| `viewpoint doctor` | Version, capabilities, limits, and health check |
 
-Encrypted ZIP and encrypted 7z archives prompt once for a password on an interactive terminal (hidden input, never stored or logged, zeroed in memory after use).
+> Encrypted **ZIP** and encrypted **7z** archives prompt once for a password on an interactive terminal. Input is hidden, never stored, never logged, and zeroed in memory after use.
 
-## TUI Screens & Theme
-- Theme: blush pink (`#F4A7B9`) accents fading to white with crimson (`#C0303A`) borders.
-- Screens: `[h]` Home, `[b]`/`[i]` Browse, `[c]` Can Scan capabilities, `[w]` Workspaces, `[y]` History, and the 8-tab Investigation view (`[1]`-`[8]`, `[?]` for full keybinding help).
+### Exit Codes
 
-## Additional Capabilities
-- **EML** email parsing (headers, MIME parts, attachments)
-- **Windows `.lnk`** shortcut inspection
-- **YARA-X** local rule scanning (`~/.config/viewpoint/rules/`)
+| Code | Meaning |
+|---|---|
+| `0` | Completed cleanly |
+| `1` | I/O or runtime error |
+| `2` | Invalid command-line usage |
+| `130` | Interrupted (`Ctrl+C`) |
 
-## Exit Codes
-- `0`: Completed successfully
-- `1`: I/O or runtime error
-- `2`: Invalid command-line usage
-- `130`: Interrupted
+Honors `NO_COLOR` and automatically disables color when stdout is not a TTY.
 
-## Build & Install
+---
+
+## Interactive TUI
+
+- **Theme:** Blush pink (`#F4A7B9`) accents fading to white with crimson (`#C0303A`) borders.
+- **Screens:** `[h]` Home · `[b]`/`[i]` Browse · `[c]` Can Scan · `[w]` Workspaces · `[y]` History · 8-tab Investigation view (`[1]`–`[8]`).
+- **Keybindings:**
+  - `j`/`k` or `Up`/`Down` — move / scroll · `PgUp`/`PgDn`/`Home` — jump
+  - `Tab`/`Shift+Tab`, `Left`/`Right`/`l`, or `1`–`8` — switch investigation tabs
+  - `[` / `]` — switch artifact in Hex view
+  - `/` — search across all artifacts · `e` — export artifact or report bundle
+  - `.` — toggle hidden files (Browse) · `r` — re-open report (Home)
+  - `?` — help overlay · `Esc` — clear / back · `q` / `Ctrl+C` — quit
+
+---
+
+## What VIEWPOINT Can Scan
+
+Run `viewpoint doctor` (or press `c` in the TUI) for the full live capability list. Highlights:
+
+- **Images:** PNG, JPEG, GIF, BMP, TIFF, WebP, AVIF, ICO, PSD, SVG (metadata, chunks, LSB, trailing data, decompression bomb guards)
+- **Documents & Email:** PDF (actions, JavaScript, `/ObjStm`, `/FlateDecode`), DOCX/XLSX/PPTX/ODT/EPUB (OOXML/OLE/VBA macro extraction), EML (headers, MIME parts, attachments), JSON, XML, HTML, Windows `.lnk` shortcuts
+- **Scripts & Rules:** Shell, Python, JavaScript, PowerShell deobfuscation; built-in and custom **YARA-X** rules (`~/.config/viewpoint/rules/`)
+- **Archives & Compression:** ZIP (Central Directory, WinZip AES-256 & ZipCrypto), TAR, GZIP, BZIP2, XZ, Zstd, 7z (with encrypted prompt), CAB, RAR (header-only)
+- **Executables & Bytecode:** ELF, PE/COFF, Mach-O, Java `.class`/JAR, WebAssembly
+- **Media, Databases & Captures:** WAV, FLAC, OGG, MP3, MP4/MOV/M4A, AVI, MKV/WebM, SQLite, PCAP/PCAPNG
+- **Recursive Decoding:** Base64, Base64URL, Base32, Base58, Ascii85, hex, binary, octal, URL `%XX`, HTML entities, `\u`/`\x` escapes, Morse, ROT13/ROT47, Caesar, single/repeating-key XOR, embedded signature carving
+
+---
+
+## Safety, Verdicts & Limits
+
+- **Verdicts:** Evidence-based `DANGEROUS`, `SUSPICIOUS`, `INCOMPLETE CHECK`, or `NO THREATS FOUND` — never claims a file is "safe". Static check only, not an antivirus.
+- **Maximum (Deep) limits are always active** (`--deep` is kept as a compatibility alias):
+  - **Per-artifact cap:** `32 MiB` for decompression, archive extraction, carving, JSON parsing, UTF-16 scanning, and hex-view retention.
+  - **Text decoding cap:** `16 MiB` (reports partial prefix inspection when exceeded).
+  - **Engine caps:** max file `128 MiB`, total extracted `512 MiB`, recursion depth `12`, artifacts `512`, decode chain `10`, time budget `240s`.
+  - **Archive & bomb protection:** max `256` entries per archive; compression bomb guard stops `>= 100×` expansion for outputs `>= 1 MiB` across GZIP, Zlib, Deflate, ZIP, BZIP2, XZ, Zstd, 7z, PDF `/FlateDecode`, PNG `zTXt`/`iTXt`/`IDAT`, and PPT OLE streams, emitting a `HIGH` finding and `DANGEROUS` verdict.
+  - **Depth limit reporting:** hitting the decode chain or recursion depth limit records a `limit_hit` unresolved entry and yields `INCOMPLETE CHECK`.
+  - **Directory scan cap:** `64` files per invocation (prints a note to `stderr` when exceeded).
+- **Concurrency-safe history:** SQLite store uses `WAL` mode and a 30s `busy_timeout`, and reports history errors to `stderr`.
+
+---
+
+## Build From Source & Verify
 
 ```bash
-cargo build --release --offline
-cargo install --path crates/viewpoint-cli --offline
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+bash tests/verify.sh
 ```
 
-## Known Limits
-- **Maximum (Deep) limits are always active** (`--deep` is kept as a compatibility alias):
-  - **Per-artifact cap:** `32 MiB` for GZIP/Zlib/BZIP2/XZ/Zstd/7z/CAB decompression, ZIP/TAR entry extraction, embedded signature carving, GIF/BMP/WebP trailing extraction, JSON parsing, UTF-16 string scanning, and hex-view byte retention.
-  - **Text decoding cap:** `16 MiB` (reports partial prefix inspection when exceeded).
-  - **Total extraction & engine caps:** Archive total extraction `128 MiB`; engine max file `128 MiB`, total extracted `512 MiB`, recursion depth `12`, artifacts `512`, decode chain `10`, time budget `240s`.
-  - **Archive & decompression bomb safety:** Max `256` entries per archive; compression bomb ratio guard stops `>= 100x` expansion for outputs `>= 1 MiB` across GZIP, Zlib, Deflate, ZIP, BZIP2, XZ, Zstd, 7z, PDF FlateDecode, PNG zTXt/iTXt/IDAT, and PPT OLE streams, producing a `HIGH` finding and `DANGEROUS` verdict.
-  - **Directory scan cap:** Capped at `64` files per invocation (prints a note when exceeded).
-  - **Bounded decompression:** Streams exceeding size or ratio caps are stopped cleanly and recorded in `unresolved` / `limits_hit`.
-  - **Depth limits:** Reaching the decode chain or recursion depth limit records a `limit_hit` unresolved entry and yields `INCOMPLETE CHECK`.
-- **Format gaps vs `SPEC.md`:** **RAR** is header-only (proprietary; no safe pure-Rust unrar crate). Dedicated analyzers for **RAW** images, **RTF**, **Markdown**, **YAML**, **CSV**, and **JAR** manifests are not yet implemented (falls back to generic text/ZIP/binary inspection).
-- **TUI:** `ratatui`/`crossterm` sends DSR `\x1b[6n` on startup and expects a terminal emulator that responds with `\x1b[row;colR`.
+## License
 
-## Status
-Under active development (see [docs/PROGRESS.md](docs/PROGRESS.md), [docs/CAPABILITIES.md](docs/CAPABILITIES.md), and [docs/ISSUES.md](docs/ISSUES.md)).
+Dual-licensed under **MIT OR Apache-2.0**.

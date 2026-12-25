@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="VIEWPOINT icon">
+  <title>VIEWPOINT</title>
+  <rect x="4" y="4" width="120" height="120" rx="24" fill="#0d0d12" stroke="#C0303A" stroke-width="6"/>
+  <g stroke="#C0303A" stroke-width="10" stroke-linecap="round">
+    <line x1="30" y1="30" x2="98" y2="98"/>
+    <line x1="98" y1="30" x2="30" y2="98"/>
+  </g>
+  <polygon points="64,40 88,64 64,88 40,64" fill="#0d0d12" stroke="#F4A7B9" stroke-width="5" stroke-linejoin="round"/>
+  <circle cx="64" cy="64" r="9" fill="#F4A7B9"/>
+</svg>

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=VIEWPOINT
+GenericName=Forensic Artifact Inspector
+Comment=THE OMNISCIENT EYE. Local, offline, pure-Rust forensic investigation engine.
+Exec=viewpoint
+Icon=viewpoint
+Terminal=true
+Categories=Security;Utility;System;
+Keywords=forensics;security;malware;hex;strings;archive;ctf;
+StartupNotify=false
