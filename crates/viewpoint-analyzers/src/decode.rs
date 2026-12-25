@@ -229,11 +229,7 @@ impl Analyzer for DecodeAnalyzer {
                     out.findings.push(FindingDraft {
                         title: format!("Decoded {method} payload"),
                         category: "decode".to_string(),
-                        severity: if contains_flag_or_secret(&preview) {
-                            Severity::High
-                        } else {
-                            Severity::Info
-                        },
+                        severity: Severity::Info,
                         confidence: conf,
                         status,
                         description: format!(
@@ -273,11 +269,7 @@ impl Analyzer for DecodeAnalyzer {
                 out.findings.push(FindingDraft {
                     title: "Candidate ROT13 decoding".to_string(),
                     category: "decode".to_string(),
-                    severity: if contains_flag_or_secret(&preview) {
-                        Severity::High
-                    } else {
-                        Severity::Low
-                    },
+                    severity: Severity::Info,
                     confidence: Confidence::Medium,
                     status: EvidenceStatus::Probable,
                     description: format!(
@@ -323,7 +315,7 @@ impl Analyzer for DecodeAnalyzer {
                     out.findings.push(FindingDraft {
                         title: format!("Candidate Caesar shift (-{shift})"),
                         category: "decode".to_string(),
-                        severity: Severity::Low,
+                        severity: Severity::Info,
                         confidence: Confidence::Low,
                         status: EvidenceStatus::Heuristic,
                         description: format!(
@@ -357,7 +349,7 @@ impl Analyzer for DecodeAnalyzer {
                         out.findings.push(FindingDraft {
                             title: "Candidate ROT47 decoding".to_string(),
                             category: "decode".to_string(),
-                            severity: Severity::Low,
+                            severity: Severity::Info,
                             confidence: Confidence::Low,
                             status: EvidenceStatus::Heuristic,
                             description: format!(
@@ -401,11 +393,7 @@ impl Analyzer for DecodeAnalyzer {
                         out.findings.push(FindingDraft {
                             title: "Embedded Base64 token decoded".to_string(),
                             category: "decode".to_string(),
-                            severity: if contains_flag_or_secret(&preview) {
-                                Severity::High
-                            } else {
-                                Severity::Info
-                            },
+                            severity: Severity::Info,
                             confidence: Confidence::Medium,
                             status: EvidenceStatus::Decoded,
                             description: format!(
@@ -1160,6 +1148,71 @@ mod tests {
         assert!(
             !out.unresolved.iter().any(|u| u.limit_hit),
             "inflate validation failure must not report limit_hit=true"
+        );
+    }
+
+    #[test]
+    fn decoded_flag_payloads_are_info_severity_for_every_method() {
+        // Base64-encoded flag{...}
+        let b64 = STANDARD.encode(b"flag{harmless_b64_test}");
+        let out_b64 = run_decode(b64.as_bytes(), InvestigationMode::Default);
+        let f_b64 = out_b64
+            .findings
+            .iter()
+            .find(|f| f.title == "Decoded base64 payload")
+            .expect("base64 finding");
+        assert_eq!(f_b64.severity, Severity::Info);
+        assert!(
+            out_b64
+                .findings
+                .iter()
+                .all(|f| f.severity == Severity::Info),
+            "all decode findings must be Info: {:?}",
+            out_b64.findings
+        );
+
+        // ROT13-encoded FLAG{...}
+        let out_rot13 = run_decode(b"SYNT{ebg13_jbexf_tbbq}", InvestigationMode::Default);
+        assert!(
+            out_rot13
+                .findings
+                .iter()
+                .all(|f| f.severity == Severity::Info),
+            "ROT13 decode findings must be Info: {:?}",
+            out_rot13.findings
+        );
+
+        // Embedded Base64 token containing FLAG{...}
+        let embedded = format!(
+            "note: {} end of note here.",
+            STANDARD.encode(b"FLAG{embedded_ok}")
+        );
+        let out_emb = run_decode(embedded.as_bytes(), InvestigationMode::Default);
+        assert!(
+            out_emb
+                .findings
+                .iter()
+                .any(|f| f.title == "Embedded Base64 token decoded")
+        );
+        assert!(
+            out_emb
+                .findings
+                .iter()
+                .all(|f| f.severity == Severity::Info),
+            "embedded base64 decode findings must be Info: {:?}",
+            out_emb.findings
+        );
+
+        // Deep mode Caesar / ROT47 candidates must also be Info
+        let rot47_flag = apply_rot47("FLAG{rot47_info_only!}");
+        let out_r47 = run_decode(rot47_flag.as_bytes(), InvestigationMode::Deep);
+        assert!(
+            out_r47
+                .findings
+                .iter()
+                .all(|f| f.severity == Severity::Info),
+            "deep decode findings must be Info: {:?}",
+            out_r47.findings
         );
     }
 }

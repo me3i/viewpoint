@@ -76,6 +76,7 @@ struct QueuedItem {
     data: Vec<u8>,
     depth: usize,
     decode_depth: usize,
+    from_decode: bool,
     chain: Vec<TransformationStep>,
 }
 
@@ -177,6 +178,7 @@ impl Engine {
             data,
             depth: 0,
             decode_depth: 0,
+            from_decode: false,
             chain: Vec::new(),
         });
 
@@ -315,6 +317,34 @@ impl Engine {
                     confidence: Confidence::High,
                     status: EvidenceStatus::Confirmed,
                     description: mismatch.clone(),
+                    evidence: identification.primary.evidence.clone(),
+                    offset: Some(0),
+                    extraction_ref: None,
+                    analyzer: "identify".to_string(),
+                });
+                next_finding_num += 1;
+            }
+            if item.from_decode && identification.primary.category == FormatCategory::Executable {
+                let method = item
+                    .chain
+                    .last()
+                    .map(|s| s.method.as_str())
+                    .unwrap_or("decode");
+                findings.push(Finding {
+                    id: format!("F{:04}", next_finding_num),
+                    artifact_id: item.id.clone(),
+                    title: format!(
+                        "Decoded payload is an executable ({})",
+                        identification.primary.label
+                    ),
+                    category: "identity".to_string(),
+                    severity: Severity::High,
+                    confidence: Confidence::High,
+                    status: EvidenceStatus::Confirmed,
+                    description: format!(
+                        "Decoding via {method} revealed an executable format ({}).",
+                        identification.primary.label
+                    ),
                     evidence: identification.primary.evidence.clone(),
                     offset: Some(0),
                     extraction_ref: None,
@@ -548,6 +578,7 @@ impl Engine {
                         data: child.data,
                         depth: next_depth,
                         decode_depth: next_decode,
+                        from_decode: child.is_decode_step,
                         chain,
                     });
                     extracted_count += 1;

@@ -343,7 +343,7 @@ pub fn explain_finding(finding: &Finding) -> (String, String) {
         (
             "Encoded or compressed data was automatically unpacked into a readable child artifact."
                 .to_string(),
-            "Inspect the unpacked child artifact in the 'What is inside?' tree.".to_string(),
+            "Inspect the unpacked child artifact in the INSIDE section.".to_string(),
         )
     } else if t.contains("entropy") {
         (
@@ -664,6 +664,27 @@ mod tests {
             v.reasons
                 .iter()
                 .any(|reason| reason == "Malicious script in comment field")
+        );
+    }
+
+    #[test]
+    fn decoded_explanation_references_inside_section() {
+        let mut r = base_report("note.txt", b"hello");
+        push_finding(
+            &mut r,
+            "Decoded base64 payload",
+            Severity::Info,
+            "Decoded 24 bytes -> 16 bytes using base64.",
+            "flag{ok}",
+        );
+        let (_plain, next) = explain_finding(&r.findings[0]);
+        assert!(
+            next.contains("INSIDE"),
+            "expected Next text to mention INSIDE section, got: {next}"
+        );
+        assert!(
+            !next.contains("What is inside?"),
+            "Next text must not reference 'What is inside?', got: {next}"
         );
     }
 }
