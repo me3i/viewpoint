@@ -249,6 +249,7 @@ impl Analyzer for DecodeAnalyzer {
                 },
             ),
             ("morse", decode_morse(trimmed)),
+            ("octal", decode_octal(trimmed)),
         ];
 
         for (method, decoded_opt) in candidates {
@@ -296,6 +297,81 @@ impl Analyzer for DecodeAnalyzer {
                         },
                         is_decode_step: true,
                     });
+                }
+            }
+        }
+
+        // 2b. Per-line encoded payloads (e.g., `hex: ...`, `bin: ...`, `oct: ...`, `morse: ...`)
+        if trimmed.contains('\n') && emitted < max_candidates {
+            let mut offset = 0usize;
+            for raw_line in text.split('\n').take(32) {
+                if emitted >= max_candidates {
+                    break;
+                }
+                let line = raw_line.trim();
+                let line_off = offset;
+                offset = offset.saturating_add(raw_line.len() + 1);
+                if line.len() < 6 {
+                    continue;
+                }
+                let payload = if let Some((label, rest)) = line.split_once(':') {
+                    let lbl = label.trim();
+                    if lbl.len() <= 16
+                        && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        rest.trim()
+                    } else {
+                        line
+                    }
+                } else {
+                    line
+                };
+                if payload.len() < 6 || payload == trimmed {
+                    continue;
+                }
+                for (method, decoded_opt) in [
+                    ("hex", decode_hex(payload)),
+                    ("binary", decode_binary_bits(payload)),
+                    ("octal", decode_octal(payload)),
+                    ("morse", decode_morse(payload)),
+                ] {
+                    if emitted >= max_candidates {
+                        break;
+                    }
+                    if let Some(decoded) = decoded_opt
+                        && !decoded.is_empty()
+                        && (score_decoded(&decoded, method) >= 40
+                            || (method == "morse" && decoded.len() >= 2))
+                    {
+                        emitted += 1;
+                        let name = format!("{}.{method}_line_{line_off}", ctx.name);
+                        let preview = preview_text(&decoded);
+                        out.findings.push(FindingDraft {
+                            title: format!("Decoded {method} payload"),
+                            category: "decode".to_string(),
+                            severity: Severity::Info,
+                            confidence: Confidence::High,
+                            status: EvidenceStatus::Decoded,
+                            description: format!(
+                                "Decoded inline {method} line at offset {line_off} -> {} bytes.",
+                                decoded.len()
+                            ),
+                            evidence: preview,
+                            offset: Some(line_off as u64),
+                            extraction_hint: Some(name.clone()),
+                        });
+                        out.extracted.push(ExtractedArtifact {
+                            name,
+                            data: decoded,
+                            step: TransformationStep {
+                                method: method.to_string(),
+                                detail: format!("Inline {method} decode at offset {line_off}"),
+                                offset: Some(line_off as u64),
+                                length: Some(payload.len() as u64),
+                            },
+                            is_decode_step: true,
+                        });
+                    }
                 }
             }
         }
@@ -887,6 +963,25 @@ fn decode_escapes(input: &str) -> Option<Vec<u8>> {
         out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
     }
     if replaced >= 2 { Some(out) } else { None }
+}
+
+fn decode_octal(input: &str) -> Option<Vec<u8>> {
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    if tokens.len() < 3 || tokens.len() > 4096 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if !(2..=3).contains(&tok.len()) || !tok.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        let byte = u8::from_str_radix(tok, 8).ok()?;
+        if !matches!(byte, 0x09 | 0x0A | 0x0D | 0x20..=0x7E) {
+            return None;
+        }
+        out.push(byte);
+    }
+    Some(out)
 }
 
 fn decode_morse(input: &str) -> Option<Vec<u8>> {
