@@ -162,8 +162,8 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     CapabilityEntry {
         group: CapabilityGroup::Documents,
         format: "Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB)",
-        level: SupportLevel::Full,
-        notes: "Metadata, text preview, external links, and VBA macro extraction with auto-run + launch/download warnings.",
+        level: SupportLevel::Partial,
+        notes: "Metadata, text preview, external links, and basic OOXML/OLE parsing; PowerPoint VBA macro extraction unproven on oletools sample_with_vba.ppt.",
     },
     CapabilityEntry {
         group: CapabilityGroup::Documents,
@@ -230,8 +230,8 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     CapabilityEntry {
         group: CapabilityGroup::Archives,
         format: "7z",
-        level: SupportLevel::Full,
-        notes: "Bounded decompression, entry listing, and encryption detection.",
+        level: SupportLevel::Partial,
+        notes: "Bounded extraction (Copy/LZMA/LZMA2/Deflate) and encryption detection; BZIP2/encrypted/PPMd/BCJ2 streams not extracted.",
     },
     CapabilityEntry {
         group: CapabilityGroup::Archives,
@@ -249,8 +249,8 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     CapabilityEntry {
         group: CapabilityGroup::Programs,
         format: "ELF (32/64)",
-        level: SupportLevel::Full,
-        notes: "Headers, sections, RWX segments, and entropy.",
+        level: SupportLevel::Partial,
+        notes: "Headers, sections, RWX segments, and entropy; ELF64 proven on real system binary, ELF32 not yet verified on an external sample.",
     },
     CapabilityEntry {
         group: CapabilityGroup::Programs,
@@ -305,8 +305,8 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     CapabilityEntry {
         group: CapabilityGroup::Media,
         format: "WAV / AVI",
-        level: SupportLevel::Full,
-        notes: "RIFF chunks and trailing data extraction.",
+        level: SupportLevel::Partial,
+        notes: "RIFF chunks and trailing data extraction; WAV proven on Tika sample, AVI not yet verified on an external sample.",
     },
     CapabilityEntry {
         group: CapabilityGroup::Media,

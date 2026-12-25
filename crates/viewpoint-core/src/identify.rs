@@ -24,6 +24,26 @@ pub fn identify(data: &[u8], name: &str) -> Identification {
 
     let mut detections = Vec::new();
     detect_magic(data, &mut detections);
+    // EPUB files with a deflated `mimetype` entry won't expose the raw
+    // `mimetypeapplication/epub+zip` string in the ZIP header window.
+    if extension_lower(name) == "epub"
+        && detections.iter().any(|d| d.id == "zip")
+        && !detections.iter().any(|d| d.id == "epub")
+        && memmem(
+            &data[..data.len().min(512 * 1024)],
+            b"META-INF/container.xml",
+        )
+    {
+        push(
+            &mut detections,
+            "epub",
+            "EPUB e-book",
+            "application/epub+zip",
+            FormatCategory::Document,
+            96,
+            "ZIP with .epub extension and META-INF/container.xml",
+        );
+    }
     detect_text_and_code(data, name, &mut detections);
 
     if detections.is_empty() {
@@ -703,10 +723,16 @@ fn detect_text_and_code(data: &[u8], name: &str, out: &mut Vec<FormatDetection>)
     }
     let text = String::from_utf8_lossy(sample);
     let trimmed = text.trim_start();
-    let lower = trimmed.to_ascii_lowercase();
+    let markup_trimmed = strip_leading_markup_comments(trimmed);
+    let lower = markup_trimmed.to_ascii_lowercase();
     let ext = extension_lower(name);
 
-    if lower.starts_with("<?xml") {
+    if lower.starts_with("<?xml")
+        || (ext == "xml"
+            && lower.starts_with('<')
+            && !lower.starts_with("<!doctype html")
+            && !lower.starts_with("<html"))
+    {
         push(
             out,
             "xml",
@@ -714,7 +740,7 @@ fn detect_text_and_code(data: &[u8], name: &str, out: &mut Vec<FormatDetection>)
             "application/xml",
             FormatCategory::Document,
             90,
-            "<?xml declaration",
+            "<?xml declaration or XML root element",
         );
     }
     if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
@@ -1176,6 +1202,20 @@ fn memmem(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+fn strip_leading_markup_comments(mut s: &str) -> &str {
+    for _ in 0..32 {
+        s = s.trim_start();
+        let Some(rest) = s.strip_prefix("<!--") else {
+            break;
+        };
+        let Some(end) = rest.find("-->") else {
+            break;
+        };
+        s = &rest[end + 3..];
+    }
+    s.trim_start()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1262,5 +1302,22 @@ mod tests {
         // Valid box_size and ASCII brand matches mp4.
         let good = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
         assert_eq!(identify(good, "x.mp4").primary.id, "mp4");
+    }
+
+    #[test]
+    fn detects_xml_html_with_leading_comments_and_deflated_epub() {
+        let xml = b"<!-- Apache License -->\n<assembly><id>src</id></assembly>\n";
+        assert_eq!(identify(xml, "assembly.xml").primary.id, "xml");
+
+        let html =
+            b"<!-- License header -->\n<!-- Second comment -->\n<html><body>Hi</body></html>";
+        assert_eq!(identify(html, "overview.html").primary.id, "html");
+
+        let unclosed = b"<!-- unclosed comment\n<html>";
+        assert_ne!(identify(unclosed, "broken.txt").primary.id, "html");
+
+        let mut epub = b"PK\x03\x04\x14\x00\x00\x00\x08\x00".to_vec();
+        epub.extend_from_slice(b"META-INF/container.xml");
+        assert_eq!(identify(&epub, "book.epub").primary.id, "epub");
     }
 }

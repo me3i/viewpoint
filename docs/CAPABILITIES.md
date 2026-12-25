@@ -28,7 +28,7 @@ Support levels:
 | Format | Support | Notes |
 |---|---|---|
 | PDF | `FULL` | Structure, FlateDecode streams, JS/OpenAction/AA, and embedded files. |
-| Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB) | `FULL` | Metadata, text preview, external links, and VBA macro extraction with auto-run + launch/download warnings. |
+| Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB) | `PARTIAL` | Metadata, text preview, external links, and basic OOXML/OLE parsing; PowerPoint VBA macro extraction unproven on oletools sample_with_vba.ppt. |
 | JSON / XML / HTML | `FULL` | Structural parsing and embedded content inspection. |
 | SQLite 3 | `PARTIAL` | Header metadata only; table rows are not dumped. |
 | RTF / Markdown / YAML / CSV | `IDENTIFY ONLY` | Generic text fallback only. |
@@ -49,7 +49,7 @@ Support levels:
 | BZIP2 | `FULL` | Bounded decompression with CRC32 and bomb guard. |
 | XZ | `FULL` | Bounded decompression with CRC32 and bomb guard. |
 | Zstandard (Zstd) | `FULL` | Bounded decompression with checksum and bomb guard. |
-| 7z | `FULL` | Bounded decompression, entry listing, and encryption detection. |
+| 7z | `PARTIAL` | Bounded extraction (Copy/LZMA/LZMA2/Deflate) and encryption detection; BZIP2/encrypted/PPMd/BCJ2 streams not extracted. |
 | CAB | `FULL` | Bounded extraction (MSZIP/LZX/None) and traversal checks. |
 | RAR (RAR4/RAR5) | `IDENTIFY ONLY` | Signature only; proprietary format has no pure-Rust decoder. |
 
@@ -57,7 +57,7 @@ Support levels:
 
 | Format | Support | Notes |
 |---|---|---|
-| ELF (32/64) | `FULL` | Headers, sections, RWX segments, and entropy. |
+| ELF (32/64) | `PARTIAL` | Headers, sections, RWX segments, and entropy; ELF64 proven on real system binary, ELF32 not yet verified on an external sample. |
 | PE / COFF | `FULL` | Headers, sections, RWX, entropy, and overlay extraction. |
 | Mach-O (thin & fat 32/64) | `PARTIAL` | Load commands, segments, dylibs, UUID, and signature presence; no disassembly. |
 | WebAssembly (WASM) | `PARTIAL` | Sections, imports, exports, and custom sections; no disassembly. |
@@ -76,7 +76,7 @@ Support levels:
 
 | Format | Support | Notes |
 |---|---|---|
-| WAV / AVI | `FULL` | RIFF chunks and trailing data extraction. |
+| WAV / AVI | `PARTIAL` | RIFF chunks and trailing data extraction; WAV proven on Tika sample, AVI not yet verified on an external sample. |
 | FLAC / OGG / MP3 | `PARTIAL` | Headers, ID3/Vorbis metadata, and framing; no audio decoding. |
 | MP4 / MOV / M4A | `PARTIAL` | ISOBMFF boxes and trailing data; no video or audio decoding. |
 | MKV / WebM | `PARTIAL` | EBML container structure; no video or audio decoding. |

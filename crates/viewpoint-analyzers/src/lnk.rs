@@ -24,6 +24,9 @@ const HAS_ICON_LOCATION: u32 = 1 << 6;
 const IS_UNICODE: u32 = 1 << 7;
 
 const MAX_STRING_CHARS: usize = 16_384;
+// Windows ShellLink caps working_dir at MAX_PATH (260); adversarial shortcuts
+// set a larger CountCharacters to make naive parsers swallow command-line arguments.
+const MAX_WORKING_DIR_CHARS: usize = 260;
 
 const LOLBINS: &[&str] = &[
     "powershell",
@@ -119,8 +122,13 @@ impl Analyzer for LnkAnalyzer {
             relative_path = s;
             pos = next;
         }
+        let mut working_dir_overflow = false;
         if (flags & HAS_WORKING_DIR) != 0 {
-            let (s, next) = read_string_data(data, pos, is_unicode);
+            let (s, next, declared) =
+                read_string_data_capped(data, pos, is_unicode, MAX_WORKING_DIR_CHARS);
+            if declared > MAX_WORKING_DIR_CHARS {
+                working_dir_overflow = true;
+            }
             working_dir = s;
             pos = next;
         }
@@ -192,6 +200,26 @@ impl Analyzer for LnkAnalyzer {
             value: file_size.to_string(),
             offset: Some(52),
         });
+
+        if working_dir_overflow {
+            out.findings.push(FindingDraft {
+                title: "Windows shortcut working_dir length exceeds MAX_PATH (260)".to_string(),
+                category: "obfuscation".to_string(),
+                severity: Severity::Medium,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Confirmed,
+                description: "The shortcut's working directory declared more than 260 characters, a known evasion technique used to hide command-line arguments from parsers.".to_string(),
+                evidence: working_dir
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_end()
+                    .chars()
+                    .take(120)
+                    .collect(),
+                offset: None,
+                extraction_hint: None,
+            });
+        }
 
         // 4. Risk assessment on target + arguments.
         let target_lc = effective_target
@@ -315,29 +343,40 @@ fn read_nul_utf16le(buf: &[u8], off: usize) -> Option<String> {
 }
 
 fn read_string_data(data: &[u8], pos: usize, is_unicode: bool) -> (Option<String>, usize) {
+    let (s, next, _declared) = read_string_data_capped(data, pos, is_unicode, MAX_STRING_CHARS);
+    (s, next)
+}
+
+fn read_string_data_capped(
+    data: &[u8],
+    pos: usize,
+    is_unicode: bool,
+    max_chars: usize,
+) -> (Option<String>, usize, usize) {
     let Some(len_bytes) = data.get(pos..pos + 2) else {
-        return (None, data.len());
+        return (None, data.len(), 0);
     };
     let declared_count = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
-    let capped_count = declared_count.min(MAX_STRING_CHARS);
+    let capped_count = declared_count.min(max_chars).min(MAX_STRING_CHARS);
     let start = pos + 2;
     let unit_bytes = if is_unicode { 2usize } else { 1usize };
     let next_pos = start
-        .saturating_add(declared_count.saturating_mul(unit_bytes))
+        .saturating_add(capped_count.saturating_mul(unit_bytes))
         .min(data.len());
     let read_bytes = capped_count.saturating_mul(unit_bytes);
     let Some(slice) = data.get(start..start.saturating_add(read_bytes)) else {
-        return (None, next_pos);
+        return (None, next_pos, declared_count);
     };
-    if is_unicode {
+    let decoded = if is_unicode {
         let units: Vec<u16> = slice
             .chunks_exact(2)
             .map(|p| u16::from_le_bytes([p[0], p[1]]))
             .collect();
-        (Some(String::from_utf16_lossy(&units)), next_pos)
+        String::from_utf16_lossy(&units)
     } else {
-        (Some(String::from_utf8_lossy(slice).into_owned()), next_pos)
-    }
+        String::from_utf8_lossy(slice).into_owned()
+    };
+    (Some(decoded), next_pos, declared_count)
 }
 
 #[cfg(test)]
@@ -428,5 +467,44 @@ mod tests {
                 .metadata
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn recovers_arguments_when_working_dir_exceeds_max_path() {
+        let mut buf = vec![0u8; LNK_HEADER_LEN];
+        buf[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        buf[4..20].copy_from_slice(&LNK_CLSID);
+        let flags = HAS_WORKING_DIR | HAS_ARGUMENTS | IS_UNICODE;
+        buf[20..24].copy_from_slice(&flags.to_le_bytes());
+        buf[60..64].copy_from_slice(&7u32.to_le_bytes());
+
+        // Adversarial working_dir: declares 280 chars covering 260 padded chars + args len + args.
+        let wd = format!("{:<260}", "C:\\Windows\\System32");
+        let args = "/c echo hello";
+        let args_u16: Vec<u16> = args.encode_utf16().collect();
+        let inflated_count = (260 + 1 + args_u16.len()) as u16;
+        buf.extend_from_slice(&inflated_count.to_le_bytes());
+        for u in wd.encode_utf16() {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        buf.extend_from_slice(&(args_u16.len() as u16).to_le_bytes());
+        for u in args_u16 {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+
+        let out = run_lnk("padded.lnk", &buf);
+        assert!(
+            out.metadata
+                .iter()
+                .any(|m| m.key == "arguments" && m.value == args),
+            "expected arguments to be recovered despite oversized working_dir count"
+        );
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.title.contains("MAX_PATH (260)")),
+            "expected finding for oversized working_dir count"
+        );
+        assert_eq!(out.extracted.len(), 1);
     }
 }
