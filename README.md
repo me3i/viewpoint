@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/viewpoint-banner.jpg" alt="VIEWPOINT — THE OMNISCIENT EYE" width="730">
+  <img src="assets/viewpoint-logo.jpg" alt="VIEWPOINT — THE OMNISCIENT EYE" width="730">
 </p>
 
 <p align="center">
