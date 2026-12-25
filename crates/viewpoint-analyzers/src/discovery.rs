@@ -162,8 +162,8 @@ impl Analyzer for DiscoveryAnalyzer {
             if spec.id == "zip" {
                 continue;
             }
-            // PNG images inside an ICO container are standard (Windows Vista+).
-            if spec.id == "png" && ctx.identification.primary.id == "ico" {
+            // PNG images inside ICO (Windows Vista+) and PSD (preview/XMP) containers are standard.
+            if spec.id == "png" && matches!(ctx.identification.primary.id.as_str(), "ico" | "psd") {
                 continue;
             }
             if carved >= max_carves {
@@ -707,6 +707,35 @@ mod tests {
         assert!(
             out_real.findings.iter().any(|f| f.title.contains("ZIP")),
             "real embedded ZIP inside OLE must still be flagged"
+        );
+    }
+
+    #[test]
+    fn skips_png_preview_inside_psd() {
+        let mut psd = b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03".to_vec();
+        psd.extend_from_slice(&[0u8; 32]);
+        psd.extend_from_slice(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+        psd.extend_from_slice(&[0u8; 13]);
+        psd.extend_from_slice(b"\x00\x00\x00\x00IEND\xaeB`\x82");
+
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&psd, "image.psd");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "image.psd",
+            data: &psd,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = DiscoveryAnalyzer.analyze(&ctx);
+        assert!(
+            !out.findings.iter().any(|f| f.title.contains("PNG")),
+            "PSD embedded PNG preview should not be flagged as suspicious: {:?}",
+            out.findings
         );
     }
 }
