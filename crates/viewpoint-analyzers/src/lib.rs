@@ -19,6 +19,7 @@ pub mod network;
 pub mod office_vba;
 pub mod pdf;
 pub mod png;
+pub mod puzzle;
 pub mod script;
 pub mod sqlite;
 
@@ -43,6 +44,7 @@ pub fn default_registry() -> AnalyzerRegistry {
     registry.register(sqlite::SqliteAnalyzer);
     registry.register(script::ScriptAnalyzer);
     registry.register(crypto::CryptoAnalyzer);
+    registry.register(puzzle::PuzzleAnalyzer);
     registry.register(discovery::DiscoveryAnalyzer);
     registry.register(decode::DecodeAnalyzer);
     registry

@@ -1257,6 +1257,11 @@ fn analyze_7z(
             offset: Some(abs_off as u64),
             extraction_hint: None,
         });
+        out.unresolved.push(UnresolvedDraft {
+            reason: "Encrypted 7z archive (password required; no password guessing)".to_string(),
+            offset: Some(abs_off as u64),
+            limit_hit: false,
+        });
     }
 
     if let Some(&prop_id) = next_hdr.first() {

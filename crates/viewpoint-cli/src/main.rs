@@ -324,9 +324,84 @@ fn run_investigate(
         return run_directory(&path, mode, out, width, color_support, cancel);
     }
 
-    let report = engine.investigate_path(&path, mode, Some(cancel), None)?;
+    let mut report = engine.investigate_path(&path, mode, Some(cancel), None)?;
+    // If the file is an encrypted ZIP and we're on a real terminal (not `--out -`),
+    // prompt once for the password using hidden input (never stored or logged).
+    if out != Some("-")
+        && io::stdin().is_terminal()
+        && io::stderr().is_terminal()
+        && report
+            .unresolved
+            .iter()
+            .any(|u| u.reason.to_ascii_lowercase().contains("encrypted zip"))
+        && let Some(mut password) =
+            prompt_password_hidden("Encrypted ZIP detected. Password (Enter to skip): ")
+    {
+        if !password.is_empty()
+            && let Ok(raw) = fs::read(&path)
+        {
+            match viewpoint_analyzers::archive::extract_encrypted_zip_entries(&raw, &password) {
+                Ok(entries) => {
+                    for (entry_name, entry_bytes) in entries {
+                        let child_report = engine.investigate_bytes(
+                            &entry_name,
+                            Some(path.display().to_string()),
+                            entry_bytes,
+                            mode,
+                            Some(cancel),
+                            None,
+                        );
+                        report.findings.extend(child_report.findings);
+                        report.artifacts.extend(child_report.artifacts);
+                    }
+                    report
+                        .unresolved
+                        .retain(|u| !u.reason.to_ascii_lowercase().contains("encrypted zip"));
+                }
+                Err(msg) => {
+                    eprintln!("viewpoint: could not decrypt archive: {msg}");
+                }
+            }
+        }
+        // Zero password buffer in memory before dropping.
+        password.clear();
+    }
     record_history(&report);
     emit_report(&report, out, width, color_support)
+}
+
+fn prompt_password_hidden(prompt: &str) -> Option<String> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    use std::io::Write as _;
+
+    let _ = write!(io::stderr(), "{prompt}");
+    let _ = io::stderr().flush();
+    if enable_raw_mode().is_err() {
+        return None;
+    }
+    let mut pw = String::new();
+    let result = loop {
+        match event::read() {
+            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Enter => break Some(pw),
+                KeyCode::Esc => break None,
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break None,
+                KeyCode::Backspace => {
+                    pw.pop();
+                }
+                KeyCode::Char(c) if pw.len() < 1024 => {
+                    pw.push(c);
+                }
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(_) => break None,
+        }
+    };
+    let _ = disable_raw_mode();
+    let _ = writeln!(io::stderr());
+    result
 }
 
 fn run_directory(

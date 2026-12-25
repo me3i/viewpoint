@@ -650,6 +650,50 @@ fn read_cstr(slice: &[u8]) -> String {
     String::from_utf8_lossy(&slice[..end]).into_owned()
 }
 
+/// Attempt bounded decryption of encrypted ZIP entries using a user-supplied password.
+/// Never logs or stores the password.
+pub fn extract_encrypted_zip_entries(
+    data: &[u8],
+    password: &str,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    const MAX_ENTRY: usize = 8 * 1024 * 1024;
+    const MAX_TOTAL: usize = 32 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 256;
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(data))
+        .map_err(|e| format!("failed to open ZIP archive: {e}"))?;
+    let mut results = Vec::new();
+    let mut total = 0usize;
+    let count = archive.len().min(MAX_ENTRIES);
+    for i in 0..count {
+        let Ok(file) = archive.by_index_decrypt(i, password.as_bytes()) else {
+            return Err("incorrect password or unsupported encryption method".to_string());
+        };
+        if file.is_dir() {
+            continue;
+        }
+        let raw_name = file
+            .name()
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| format!("entry_{i}"));
+        let name = sanitize_entry(&raw_name);
+        let mut buf = Vec::new();
+        let cap = (MAX_ENTRY as u64).saturating_add(1);
+        file.take(cap)
+            .read_to_end(&mut buf)
+            .map_err(|_| "incorrect password or corrupt encrypted entry".to_string())?;
+        if buf.len() > MAX_ENTRY {
+            continue;
+        }
+        total = total.saturating_add(buf.len());
+        if total > MAX_TOTAL {
+            break;
+        }
+        results.push((name, buf));
+    }
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
