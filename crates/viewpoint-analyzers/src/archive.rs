@@ -213,32 +213,58 @@ fn analyze_zip_central_dir(
                     offset: Some(header_off),
                     limit_hit: true,
                 });
-            } else if let Ok(entry) = archive.by_index(i) {
-                let mut buf = Vec::new();
-                let cap = (max_entry as u64).saturating_add(1);
-                if entry.take(cap).read_to_end(&mut buf).is_ok() {
-                    if buf.len() > max_entry {
+            } else {
+                match archive.by_index(i) {
+                    Ok(entry) => {
+                        let mut buf = Vec::new();
+                        let cap = (max_entry as u64).saturating_add(1);
+                        match entry.take(cap).read_to_end(&mut buf) {
+                            Ok(_) => {
+                                if buf.len() > max_entry {
+                                    out.unresolved.push(UnresolvedDraft {
+                                        reason: format!(
+                                            "ZIP entry '{entry_name}' exceeded {} MiB extraction limit{deep_hint}",
+                                            max_entry / (1024 * 1024)
+                                        ),
+                                        offset: Some(header_off),
+                                        limit_hit: true,
+                                    });
+                                } else {
+                                    total_extracted = total_extracted.saturating_add(buf.len());
+                                    let safe_name = sanitize_entry(&entry_name);
+                                    out.extracted.push(ExtractedArtifact {
+                                        name: format!("{root_name}.{safe_name}"),
+                                        data: buf,
+                                        step: TransformationStep {
+                                            method: format!("zip_extract_{method}"),
+                                            detail: format!(
+                                                "ZIP entry '{entry_name}' (central directory)"
+                                            ),
+                                            offset: Some(header_off),
+                                            length: Some(comp_size),
+                                        },
+                                        is_decode_step: false,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                out.unresolved.push(UnresolvedDraft {
+                                    reason: format!(
+                                        "ZIP entry '{entry_name}' ({method}) could not be decompressed: {e}"
+                                    ),
+                                    offset: Some(header_off),
+                                    limit_hit: false,
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
                         out.unresolved.push(UnresolvedDraft {
                             reason: format!(
-                                "ZIP entry '{entry_name}' exceeded {} MiB extraction limit{deep_hint}",
-                                max_entry / (1024 * 1024)
+                                "ZIP entry '{entry_name}' ({method}) could not be extracted: {e}"
                             ),
                             offset: Some(header_off),
-                            limit_hit: true,
-                        });
-                    } else {
-                        total_extracted = total_extracted.saturating_add(buf.len());
-                        let safe_name = sanitize_entry(&entry_name);
-                        out.extracted.push(ExtractedArtifact {
-                            name: format!("{root_name}.{safe_name}"),
-                            data: buf,
-                            step: TransformationStep {
-                                method: format!("zip_extract_{method}"),
-                                detail: format!("ZIP entry '{entry_name}' (central directory)"),
-                                offset: Some(header_off),
-                                length: Some(comp_size),
-                            },
-                            is_decode_step: false,
+                            limit_hit: false,
                         });
                     }
                 }
@@ -812,5 +838,80 @@ mod tests {
         assert!(is_traversal_path("D:/evil.txt"));
         assert!(is_traversal_path("c:relative.txt"));
         assert!(!is_traversal_path("subdir/file.txt"));
+    }
+
+    #[test]
+    fn unsupported_zip_compression_method_emits_unresolved() {
+        // Construct a minimal ZIP with central directory declaring method=14 (LZMA).
+        let entry_name = b"inner.bin";
+        let payload = b"not-real-lzma";
+        let mut z = Vec::new();
+        // Local file header
+        z.extend_from_slice(b"PK\x03\x04");
+        z.extend_from_slice(&63u16.to_le_bytes()); // version needed
+        z.extend_from_slice(&0u16.to_le_bytes()); // flags
+        z.extend_from_slice(&14u16.to_le_bytes()); // method = LZMA
+        z.extend_from_slice(&0u16.to_le_bytes()); // time
+        z.extend_from_slice(&0u16.to_le_bytes()); // date
+        z.extend_from_slice(&0u32.to_le_bytes()); // crc
+        z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        z.extend_from_slice(&100u32.to_le_bytes());
+        z.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(entry_name);
+        z.extend_from_slice(payload);
+        let cd_offset = z.len() as u32;
+        // Central directory header
+        z.extend_from_slice(b"PK\x01\x02");
+        z.extend_from_slice(&63u16.to_le_bytes());
+        z.extend_from_slice(&63u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&14u16.to_le_bytes()); // method = LZMA
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        z.extend_from_slice(&100u32.to_le_bytes());
+        z.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(entry_name);
+        let cd_size = (z.len() as u32) - cd_offset;
+        // EOCD
+        z.extend_from_slice(b"PK\x05\x06");
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&cd_size.to_le_bytes());
+        z.extend_from_slice(&cd_offset.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&z, "lzma.zip");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "lzma.zip",
+            data: &z,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = ArchiveAnalyzer.analyze(&ctx);
+        assert!(out.extracted.is_empty());
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|u| u.reason.contains("inner.bin") && u.reason.contains("14")),
+            "expected unresolved item mentioning unsupported method 14, got: {:?}",
+            out.unresolved
+        );
     }
 }
