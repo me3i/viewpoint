@@ -10,8 +10,180 @@ ASSET="viewpoint-x86_64-unknown-linux-musl.tar.gz"
 CHECKSUM_ASSET="${ASSET}.sha256"
 RELEASE_BASE_URL="https://github.com/${OWNER}/${REPO}/releases/latest/download"
 
-info() { printf '[viewpoint] %s\n' "$*"; }
-err()  { printf '[viewpoint] error: %s\n' "$*" >&2; }
+# --- Styling & terminal detection ---
+IS_TTY=0
+if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+    IS_TTY=1
+fi
+
+USE_COLOR=0
+if [ "$IS_TTY" = "1" ] && [ -z "${NO_COLOR:-}" ]; then
+    USE_COLOR=1
+fi
+
+if [ "$USE_COLOR" = "1" ]; then
+    if [ "${COLORTERM:-}" = "truecolor" ] || [ "${COLORTERM:-}" = "24bit" ]; then
+        C_RED=$'\033[38;2;192;48;58m'
+        C_RED_BOLD=$'\033[1;38;2;192;48;58m'
+        C_PINK=$'\033[38;2;244;167;185m'
+        C_DIM=$'\033[38;2;130;130;145m'
+        C_TRACK=$'\033[38;2;65;65;78m'
+        C_OK=$'\033[1;38;2;130;210;150m'
+    else
+        C_RED=$'\033[31m'
+        C_RED_BOLD=$'\033[1;31m'
+        C_PINK=$'\033[38;5;217m'
+        C_DIM=$'\033[2m'
+        C_TRACK=$'\033[90m'
+        C_OK=$'\033[1;32m'
+    fi
+    C_BOLD=$'\033[1m'
+    C_RESET=$'\033[0m'
+else
+    C_RED=''
+    C_RED_BOLD=''
+    C_PINK=''
+    C_DIM=''
+    C_TRACK=''
+    C_OK=''
+    C_BOLD=''
+    C_RESET=''
+fi
+
+TMP_DIR=""
+CURSOR_HIDDEN=0
+
+cleanup() {
+    if [ "$CURSOR_HIDDEN" = "1" ]; then
+        printf '\033[?25h'
+        CURSOR_HIDDEN=0
+    fi
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT
+
+clear_bar_line() {
+    if [ "$IS_TTY" = "1" ]; then
+        printf '\r\033[2K'
+    fi
+}
+
+err() {
+    clear_bar_line
+    printf '%s[viewpoint] error:%s %s\n' "$C_RED_BOLD" "$C_RESET" "$*" >&2
+}
+
+print_banner() {
+    if [ "$IS_TTY" = "1" ]; then
+        printf '\033[?25l'
+        CURSOR_HIDDEN=1
+    fi
+    printf '\n'
+    printf '%s  ██╗   ██╗██╗███████╗██╗    ██╗██████╗  ██████╗ ██╗███╗   ██╗████████╗%s\n' "$C_RED_BOLD" "$C_RESET"
+    printf '%s  ██║   ██║██║██╔════╝██║    ██║██╔══██╗██╔═══██╗██║████╗  ██║╚══██╔══╝%s\n' "$C_RED_BOLD" "$C_RESET"
+    printf '%s  ██║   ██║██║█████╗  ██║ █╗ ██║██████╔╝██║   ██║██║██╔██╗ ██║   ██║%s\n' "$C_RED" "$C_RESET"
+    printf '%s  ╚██╗ ██╔╝██║██╔══╝  ██║███╗██║██╔═══╝ ██║   ██║██║██║╚██╗██║   ██║%s\n' "$C_RED" "$C_RESET"
+    printf '%s   ╚████╔╝ ██║███████╗╚███╔███╔╝██║     ╚██████╔╝██║██║ ╚████║   ██║%s\n' "$C_RED" "$C_RESET"
+    printf '%s    ╚═══╝  ╚═╝╚══════╝ ╚══╝╚══╝ ╚═╝      ╚═════╝ ╚═╝╚═╝  ╚═══╝   ╚═╝%s\n' "$C_RED" "$C_RESET"
+    printf '%s                                                            by %s%sme3i%s\n' "$C_DIM" "$C_RESET" "$C_PINK" "$C_RESET"
+    printf '\n'
+}
+
+render_bar() {
+    local pct="$1"
+    local label="$2"
+    local width=30
+    local filled=$(( pct * width / 100 ))
+    local empty=$(( width - filled ))
+    local bar_fill=""
+    local bar_empty=""
+    local i
+
+    if [ "$IS_TTY" != "1" ]; then
+        printf '[viewpoint] %3d%%  %s\n' "$pct" "$label"
+        return 0
+    fi
+
+    for ((i = 0; i < filled; i++)); do
+        bar_fill="${bar_fill}█"
+    done
+    for ((i = 0; i < empty; i++)); do
+        bar_empty="${bar_empty}░"
+    done
+
+    printf '\r\033[2K  %s[%s%s%s%s%s]%s %s%3d%%%s  %s%s%s' \
+        "$C_DIM" \
+        "$C_RED_BOLD" "$bar_fill" \
+        "$C_TRACK" "$bar_empty" \
+        "$C_DIM" "$C_RESET" \
+        "$C_BOLD" "$pct" "$C_RESET" \
+        "$C_PINK" "$label" "$C_RESET"
+}
+
+step_to() {
+    local current="$1"
+    local target="$2"
+    local label="$3"
+    if [ "$IS_TTY" = "1" ]; then
+        local p="$current"
+        while [ "$p" -le "$target" ]; do
+            render_bar "$p" "$label"
+            if [ "$p" -lt "$target" ]; then
+                sleep 0.015
+            fi
+            p=$(( p + 2 ))
+        done
+        if [ $(( (p - 2) )) -ne "$target" ]; then
+            render_bar "$target" "$label"
+        fi
+    else
+        render_bar "$target" "$label"
+    fi
+}
+
+download_with_progress() {
+    local url="$1"
+    local dest="$2"
+    local start_pct="$3"
+    local end_pct="$4"
+    local label="$5"
+
+    if [ "$IS_TTY" != "1" ]; then
+        render_bar "$start_pct" "$label"
+        curl -fsSL --proto '=https' --tlsv1.2 -o "$dest" "$url"
+        return $?
+    fi
+
+    local curl_err="${TMP_DIR}/curl.err"
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$dest" "$url" 2>"$curl_err" &
+    local pid=$!
+    local pct="$start_pct"
+
+    while kill -0 "$pid" 2>/dev/null; do
+        render_bar "$pct" "$label"
+        if [ "$pct" -lt "$end_pct" ]; then
+            pct=$(( pct + 1 ))
+        fi
+        sleep 0.12
+    done
+
+    local rc=0
+    wait "$pid" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ -s "$curl_err" ]; then
+            clear_bar_line
+            cat "$curl_err" >&2
+        fi
+        return "$rc"
+    fi
+    return 0
+}
+
+# --- Main ---
+print_banner
+step_to 0 10 "Checking system..."
 
 # 1. Check platform compatibility.
 OS="$(uname -s 2>/dev/null || printf 'unknown')"
@@ -66,7 +238,6 @@ fi
 
 # 3. Prepare a temporary workspace cleaned up on exit.
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
 
 ARCHIVE_PATH="${TMP_DIR}/${ASSET}"
 CHECKSUM_PATH="${TMP_DIR}/${CHECKSUM_ASSET}"
@@ -78,17 +249,16 @@ if [ -n "${VIEWPOINT_RELEASE_DIR:-}" ]; then
         err "Expected ${ASSET} and ${CHECKSUM_ASSET}."
         exit 1
     fi
-    info "Using local release files from ${VIEWPOINT_RELEASE_DIR}"
+    step_to 12 54 "Loading local release files..."
     cp "${VIEWPOINT_RELEASE_DIR}/${ASSET}" "$ARCHIVE_PATH"
     cp "${VIEWPOINT_RELEASE_DIR}/${CHECKSUM_ASSET}" "$CHECKSUM_PATH"
 else
-    info "Downloading latest VIEWPOINT release from GitHub..."
-    if ! curl -fsSL --proto '=https' --tlsv1.2 -o "$ARCHIVE_PATH" "${RELEASE_BASE_URL}/${ASSET}"; then
+    if ! download_with_progress "${RELEASE_BASE_URL}/${ASSET}" "$ARCHIVE_PATH" 12 54 "Downloading latest release..."; then
         err "Failed to download ${RELEASE_BASE_URL}/${ASSET}."
         err "Check your internet connection and verify a release exists at https://github.com/${OWNER}/${REPO}/releases/latest."
         exit 1
     fi
-    if ! curl -fsSL --proto '=https' --tlsv1.2 -o "$CHECKSUM_PATH" "${RELEASE_BASE_URL}/${CHECKSUM_ASSET}"; then
+    if ! download_with_progress "${RELEASE_BASE_URL}/${CHECKSUM_ASSET}" "$CHECKSUM_PATH" 56 64 "Downloading SHA-256 checksum..."; then
         err "Failed to download ${RELEASE_BASE_URL}/${CHECKSUM_ASSET}."
         err "Refusing to install without a verified SHA-256 checksum."
         exit 1
@@ -96,6 +266,7 @@ else
 fi
 
 # 5. Verify SHA-256 checksum before extracting anything.
+step_to 66 72 "Verifying SHA-256 checksum..."
 EXPECTED_HASH="$(awk '{print $1; exit}' "$CHECKSUM_PATH" | tr '[:upper:]' '[:lower:]')"
 if ! printf '%s' "$EXPECTED_HASH" | grep -qE '^[0-9a-f]{64}$'; then
     err "Invalid SHA-256 checksum format in ${CHECKSUM_ASSET}."
@@ -116,9 +287,9 @@ if [ "$EXPECTED_HASH" != "$ACTUAL_HASH" ]; then
     err "Aborting installation."
     exit 1
 fi
-info "Checksum verified (SHA-256)."
 
 # 6. Extract archive safely and validate expected contents.
+step_to 74 80 "Extracting archive..."
 EXTRACT_DIR="${TMP_DIR}/extract"
 mkdir -p "$EXTRACT_DIR"
 if ! tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"; then
@@ -132,6 +303,7 @@ if [ ! -f "${EXTRACT_DIR}/viewpoint" ]; then
 fi
 
 # 7. Install binary to ~/.local/bin (atomic replace for safe updates).
+step_to 82 88 "Installing to ~/.local/bin..."
 BIN_DIR="${HOME}/.local/bin"
 BIN_PATH="${BIN_DIR}/viewpoint"
 mkdir -p "$BIN_DIR"
@@ -147,6 +319,7 @@ if [ ! -x "$BIN_PATH" ]; then
 fi
 
 # 8. Prepare XDG directories and manifest so uninstall.sh removes only what we added.
+step_to 90 94 "Configuring PATH (bash, zsh, fish)..."
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 MANIFEST_DIR="${DATA_HOME}/viewpoint"
@@ -216,6 +389,7 @@ EOF
 record_manifest "file:${FISH_CONF_FILE}"
 
 # 9. Install desktop entry and SVG icon for Linux app launchers.
+step_to 95 98 "Adding app launcher..."
 APPS_DIR="${DATA_HOME}/applications"
 ICONS_DIR="${DATA_HOME}/icons/hicolor/scalable/apps"
 DESKTOP_DEST="${APPS_DIR}/viewpoint.desktop"
@@ -260,10 +434,12 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 VER="$("$BIN_PATH" --version 2>/dev/null || printf 'viewpoint')"
-info "Installed ${VER} to ${BIN_PATH}"
-info "Desktop entry: ${DESKTOP_DEST}"
-if [ -f "$ICON_DEST" ]; then
-    info "Icon:          ${ICON_DEST}"
-fi
-info "Shell PATH configured for bash, zsh, and fish."
-info "Open a new terminal (or run: export PATH=\"${BIN_DIR}:\$PATH\") and run: viewpoint"
+step_to 99 100 "Done!"
+printf '\n\n'
+printf '  %s✓%s  %s%s installed%s\n' "$C_OK" "$C_RESET" "$C_BOLD" "$VER" "$C_RESET"
+printf '     %sBinary%s    %s\n' "$C_DIM" "$C_RESET" "$BIN_PATH"
+printf '     %sLauncher%s  %s\n' "$C_DIM" "$C_RESET" "$DESKTOP_DEST"
+printf '     %sShells%s    bash · zsh · fish\n' "$C_DIM" "$C_RESET"
+printf '\n'
+printf '  %sOpen a new terminal (or run: %sexport PATH="%s:$PATH"%s%s) and type %sviewpoint%s\n\n' \
+    "$C_DIM" "$C_PINK" "$BIN_DIR" "$C_RESET" "$C_DIM" "$C_RED_BOLD" "$C_RESET"
