@@ -16,6 +16,8 @@ const MAX_TEXT_DECODE_DEFAULT: usize = 4 * 1024 * 1024;
 const MAX_TEXT_DECODE_DEEP: usize = 16 * 1024 * 1024;
 const MAX_CANDIDATES_DEFAULT: usize = 8;
 const MAX_CANDIDATES_DEEP: usize = 24;
+const MAX_BOMB_RATIO: u64 = 100;
+const MAX_BOMB_MIN_OUTPUT: usize = 1024 * 1024;
 
 /// Automatic recursive decoder (encodings, escapes, classical ciphers, compression).
 pub struct DecodeAnalyzer;
@@ -51,48 +53,90 @@ impl Analyzer for DecodeAnalyzer {
         let mut emitted = 0usize;
 
         // 1. Decompression for raw gzip/zlib streams (whole artifact)
-        if ctx.data.starts_with(&[0x1F, 0x8B, 0x08])
-            && let Some(decompressed) = bounded_gzip(ctx.data, max_decompress_out)
-            && !decompressed.is_empty()
-            && emitted < max_candidates
-        {
-            emitted += 1;
-            let name = format!("{}.gunzip", strip_ext(ctx.name));
-            out.findings.push(FindingDraft {
-                title: "GZIP stream decompressed".to_string(),
-                category: "decode".to_string(),
-                severity: Severity::Info,
-                confidence: Confidence::Confirmed,
-                status: EvidenceStatus::Decoded,
-                description: format!(
-                    "Decompressed {} bytes to {} bytes via GZIP.",
-                    ctx.data.len(),
-                    decompressed.len()
-                ),
-                evidence: format!("GZIP header 1F 8B 08 -> {} bytes", decompressed.len()),
-                offset: Some(0),
-                extraction_hint: Some(name.clone()),
-            });
-            out.extracted.push(ExtractedArtifact {
-                name,
-                data: decompressed,
-                step: TransformationStep {
-                    method: "gzip_decompress".to_string(),
-                    detail: "GZIP stream decompression".to_string(),
-                    offset: Some(0),
-                    length: Some(ctx.data.len() as u64),
-                },
-                is_decode_step: true,
-            });
-        } else if ctx.data.starts_with(&[0x1F, 0x8B, 0x08]) {
-            out.unresolved.push(UnresolvedDraft {
-                reason: format!(
-                    "GZIP stream failed validation or exceeded {} MiB decompression limit{deep_hint}",
-                    max_decompress_out / (1024 * 1024)
-                ),
-                offset: Some(0),
-                limit_hit: true,
-            });
+        if ctx.data.starts_with(&[0x1F, 0x8B, 0x08]) {
+            match bounded_gzip_checked(ctx.data, max_decompress_out) {
+                GzipResult::Ok(decompressed) => {
+                    if !decompressed.is_empty() && emitted < max_candidates {
+                        emitted += 1;
+                        let name = format!("{}.gunzip", strip_ext(ctx.name));
+                        out.findings.push(FindingDraft {
+                            title: "GZIP stream decompressed".to_string(),
+                            category: "decode".to_string(),
+                            severity: Severity::Info,
+                            confidence: Confidence::Confirmed,
+                            status: EvidenceStatus::Decoded,
+                            description: format!(
+                                "Decompressed {} bytes to {} bytes via GZIP.",
+                                ctx.data.len(),
+                                decompressed.len()
+                            ),
+                            evidence: format!(
+                                "GZIP header 1F 8B 08 -> {} bytes",
+                                decompressed.len()
+                            ),
+                            offset: Some(0),
+                            extraction_hint: Some(name.clone()),
+                        });
+                        out.extracted.push(ExtractedArtifact {
+                            name,
+                            data: decompressed,
+                            step: TransformationStep {
+                                method: "gzip_decompress".to_string(),
+                                detail: "GZIP stream decompression".to_string(),
+                                offset: Some(0),
+                                length: Some(ctx.data.len() as u64),
+                            },
+                            is_decode_step: true,
+                        });
+                    }
+                }
+                GzipResult::BombRatio {
+                    expanded,
+                    compressed,
+                    ratio,
+                } => {
+                    out.findings.push(FindingDraft {
+                        title: "Potential GZIP decompression bomb".to_string(),
+                        category: "archive_security".to_string(),
+                        severity: Severity::High,
+                        confidence: Confidence::Confirmed,
+                        status: EvidenceStatus::Confirmed,
+                        description: format!(
+                            "Decompression stopped after expanding {compressed} bytes to {expanded} bytes (ratio {ratio}x >= {MAX_BOMB_RATIO}x)."
+                        ),
+                        evidence: format!(
+                            "compressed={compressed}, expanded={expanded}, ratio={ratio}x"
+                        ),
+                        offset: Some(0),
+                        extraction_hint: None,
+                    });
+                    out.unresolved.push(UnresolvedDraft {
+                        reason: format!(
+                            "GZIP decompression stopped at bomb ratio limit ({ratio}x)."
+                        ),
+                        offset: Some(0),
+                        limit_hit: true,
+                    });
+                }
+                GzipResult::LimitHit => {
+                    out.unresolved.push(UnresolvedDraft {
+                        reason: format!(
+                            "GZIP stream exceeded {} MiB decompression limit{deep_hint}",
+                            max_decompress_out / (1024 * 1024)
+                        ),
+                        offset: Some(0),
+                        limit_hit: true,
+                    });
+                }
+                GzipResult::Invalid => {
+                    out.unresolved.push(UnresolvedDraft {
+                        reason: "GZIP stream failed validation or is truncated/corrupted"
+                            .to_string(),
+                        offset: Some(0),
+                        limit_hit: false,
+                    });
+                }
+            }
         }
 
         if looks_like_zlib(ctx.data) {
@@ -443,14 +487,51 @@ fn bounded_zlib_checked(data: &[u8], max_out: usize) -> DecompressResult {
     DecompressResult::Ok(out)
 }
 
-pub fn bounded_gzip(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    let mut decoder = GzDecoder::new(data).take(max_out.saturating_add(1) as u64);
+enum GzipResult {
+    Ok(Vec<u8>),
+    BombRatio {
+        expanded: usize,
+        compressed: usize,
+        ratio: u64,
+    },
+    LimitHit,
+    Invalid,
+}
+
+fn bounded_gzip_checked(data: &[u8], max_out: usize) -> GzipResult {
+    let mut decoder = GzDecoder::new(data);
     let mut out = Vec::new();
-    decoder.read_to_end(&mut out).ok()?;
-    if out.len() > max_out {
-        return None;
+    let mut buf = [0u8; 32 * 1024];
+    let compressed_len = data.len().max(1);
+    loop {
+        let n = match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return GzipResult::Invalid,
+        };
+        if out.len().saturating_add(n) > max_out {
+            return GzipResult::LimitHit;
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() >= MAX_BOMB_MIN_OUTPUT {
+            let ratio = (out.len() as u64) / (compressed_len as u64);
+            if ratio >= MAX_BOMB_RATIO {
+                return GzipResult::BombRatio {
+                    expanded: out.len(),
+                    compressed: data.len(),
+                    ratio,
+                };
+            }
+        }
     }
-    Some(out)
+    GzipResult::Ok(out)
+}
+
+pub fn bounded_gzip(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    match bounded_gzip_checked(data, max_out) {
+        GzipResult::Ok(out) => Some(out),
+        GzipResult::BombRatio { .. } | GzipResult::LimitHit | GzipResult::Invalid => None,
+    }
 }
 
 pub fn bounded_zlib(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
@@ -1213,6 +1294,34 @@ mod tests {
                 .all(|f| f.severity == Severity::Info),
             "deep decode findings must be Info: {:?}",
             out_r47.findings
+        );
+    }
+
+    #[test]
+    fn gzip_decompression_bomb_is_flagged_high_and_stopped_early() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![0u8; 2 * 1024 * 1024]).unwrap();
+        let bomb = enc.finish().unwrap();
+
+        let out = run_decode(&bomb, InvestigationMode::Default);
+        assert!(
+            out.extracted.is_empty(),
+            "gzip bomb should not be extracted as a full child artifact"
+        );
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.severity >= Severity::High && f.title.to_ascii_lowercase().contains("bomb")),
+            "expected HIGH bomb finding, got: {:?}",
+            out.findings
+        );
+        assert!(
+            out.unresolved.iter().any(|u| u.limit_hit),
+            "expected limit_hit unresolved item for gzip bomb"
         );
     }
 }
