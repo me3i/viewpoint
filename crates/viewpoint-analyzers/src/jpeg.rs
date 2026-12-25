@@ -272,43 +272,68 @@ impl Analyzer for JpegAnalyzer {
 
         if saw_eoi && off < data.len() {
             let trail = &data[off..];
-            let child_name = format!("{}.trailing_at_{off}", ctx.name);
-            out.findings.push(FindingDraft {
-                title: "Trailing data appended after JPEG EOI".to_string(),
-                category: "steganography".to_string(),
-                severity: Severity::High,
-                confidence: Confidence::Confirmed,
-                status: EvidenceStatus::Extracted,
-                description: format!(
-                    "Found {} bytes appended after JPEG EOI marker at offset {off}.",
-                    trail.len()
-                ),
-                evidence: format!(
-                    "First bytes: {}",
-                    viewpoint_core::hash::to_hex(&trail[..trail.len().min(16)])
-                ),
-                offset: Some(off as u64),
-                extraction_hint: Some(child_name.clone()),
-            });
-            out.structure.push(StructureNode {
-                name: "Trailing Data".to_string(),
-                offset: off as u64,
-                size: trail.len() as u64,
-                detail: "Appended data past JPEG EOI".to_string(),
-                status: Some("suspicious".to_string()),
-                children: Vec::new(),
-            });
-            out.extracted.push(ExtractedArtifact {
-                name: child_name,
-                data: trail.to_vec(),
-                step: TransformationStep {
-                    method: "jpeg_trailing_data".to_string(),
-                    detail: format!("Bytes after JPEG EOI at offset {off}"),
+            if trail.iter().all(|&b| b == 0) {
+                out.structure.push(StructureNode {
+                    name: "Trailing Zero Padding".to_string(),
+                    offset: off as u64,
+                    size: trail.len() as u64,
+                    detail: "All-zero padding after JPEG EOI".to_string(),
+                    status: Some("valid".to_string()),
+                    children: Vec::new(),
+                });
+                out.findings.push(FindingDraft {
+                    title: "Zero-padding after JPEG EOI".to_string(),
+                    category: "structure".to_string(),
+                    severity: Severity::Info,
+                    confidence: Confidence::Confirmed,
+                    status: EvidenceStatus::Confirmed,
+                    description: format!(
+                        "Found {} bytes of all-zero padding after JPEG EOI marker at offset {off}.",
+                        trail.len()
+                    ),
+                    evidence: format!("{} zero bytes", trail.len()),
                     offset: Some(off as u64),
-                    length: Some(trail.len() as u64),
-                },
-                is_decode_step: false,
-            });
+                    extraction_hint: None,
+                });
+            } else {
+                let child_name = format!("{}.trailing_at_{off}", ctx.name);
+                out.findings.push(FindingDraft {
+                    title: "Trailing data appended after JPEG EOI".to_string(),
+                    category: "steganography".to_string(),
+                    severity: Severity::High,
+                    confidence: Confidence::Confirmed,
+                    status: EvidenceStatus::Extracted,
+                    description: format!(
+                        "Found {} bytes appended after JPEG EOI marker at offset {off}.",
+                        trail.len()
+                    ),
+                    evidence: format!(
+                        "First bytes: {}",
+                        viewpoint_core::hash::to_hex(&trail[..trail.len().min(16)])
+                    ),
+                    offset: Some(off as u64),
+                    extraction_hint: Some(child_name.clone()),
+                });
+                out.structure.push(StructureNode {
+                    name: "Trailing Data".to_string(),
+                    offset: off as u64,
+                    size: trail.len() as u64,
+                    detail: "Appended data past JPEG EOI".to_string(),
+                    status: Some("suspicious".to_string()),
+                    children: Vec::new(),
+                });
+                out.extracted.push(ExtractedArtifact {
+                    name: child_name,
+                    data: trail.to_vec(),
+                    step: TransformationStep {
+                        method: "jpeg_trailing_data".to_string(),
+                        detail: format!("Bytes after JPEG EOI at offset {off}"),
+                        offset: Some(off as u64),
+                        length: Some(trail.len() as u64),
+                    },
+                    is_decode_step: false,
+                });
+            }
         }
 
         out
@@ -602,5 +627,34 @@ mod tests {
         let mut out = AnalyzerOutput::default();
         let got = parse_ifd(&tiff, ifd_off, true, "exif", 0, &mut out);
         assert_eq!(got, Some(next_ifd_val as usize));
+    }
+
+    #[test]
+    fn all_zero_trailing_padding_after_eoi_is_info_not_high() {
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0xFF, 0xD9];
+        jpg.extend_from_slice(&[0u8; 256]);
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&jpg, "thumb.jpg");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "thumb.jpg",
+            data: &jpg,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = JpegAnalyzer.analyze(&ctx);
+        assert!(
+            out.extracted.is_empty(),
+            "all-zero padding should not be extracted as trailing payload"
+        );
+        assert!(
+            out.findings.iter().all(|f| f.severity == Severity::Info),
+            "all-zero padding must not produce HIGH/MEDIUM findings: {:?}",
+            out.findings
+        );
     }
 }
