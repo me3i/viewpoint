@@ -49,15 +49,15 @@ jobs:
           docker run --rm \
             -v "$PWD:/work" \
             -w /work \
-            -e RUSTFLAGS='-C target-feature=+crt-static' \
+            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C target-feature=+crt-static' \
             -e SQLITE3_STATIC=1 \
             -e SQLITE3_LIB_DIR=/usr/lib \
             -e SQLITE3_INCLUDE_DIR=/usr/include \
             -e PKG_CONFIG=/bin/false \
             rust:alpine sh -eu -c '
               apk add --no-cache musl-dev gcc make sqlite-dev sqlite-static file
-              cargo build --release --locked -p viewpoint-cli
-              BIN="target/release/viewpoint"
+              cargo build --release --locked --target x86_64-unknown-linux-musl -p viewpoint-cli
+              BIN="target/x86_64-unknown-linux-musl/release/viewpoint"
               echo "=== Binary info ==="
               file "$BIN"
               if ldd "$BIN" 2>&1 | grep -q "=>"; then
@@ -68,7 +68,7 @@ jobs:
               strip "$BIN" || true
               "$BIN" --version
               "$BIN" doctor >/dev/null
-              chown -R "'"$(id -u):$(id -g)"'" target/release/viewpoint
+              chown "'"$(id -u):$(id -g)"'" "$BIN"
             '
 
       - name: Package release archive and SHA-256 checksum
@@ -78,7 +78,7 @@ jobs:
           trap 'rm -rf "$STAGE"' EXIT
 
           mkdir -p "$STAGE/assets" dist
-          cp target/release/viewpoint "$STAGE/viewpoint"
+          cp target/x86_64-unknown-linux-musl/release/viewpoint "$STAGE/viewpoint"
           chmod 755 "$STAGE/viewpoint"
           cp assets/viewpoint.desktop "$STAGE/assets/viewpoint.desktop"
           cp assets/viewpoint.svg "$STAGE/assets/viewpoint.svg"
