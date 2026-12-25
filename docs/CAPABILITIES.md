@@ -28,7 +28,7 @@ Support levels:
 | Format | Support | Notes |
 |---|---|---|
 | PDF | `FULL` | Structure, FlateDecode streams, JS/OpenAction/AA, and embedded files. |
-| Office (DOCX, XLSX, PPTX, ODT, EPUB) | `PARTIAL` | ZIP structure, metadata, text preview, and external links; VBA macro extraction not yet added. |
+| Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB) | `FULL` | Metadata, text preview, external links, and VBA macro extraction with auto-run + launch/download warnings. |
 | JSON / XML / HTML | `FULL` | Structural parsing and embedded content inspection. |
 | SQLite 3 | `PARTIAL` | Header metadata only; table rows are not dumped. |
 | RTF / Markdown / YAML / CSV | `IDENTIFY ONLY` | Generic text fallback only. |
@@ -37,7 +37,7 @@ Support levels:
 
 | Format | Support | Notes |
 |---|---|---|
-| EML | `IDENTIFY ONLY` | Header, link, and attachment scanning not yet added. |
+| EML | `FULL` | Headers, Reply-To mismatch, URLs, mismatched link text, and recursive attachment scanning. |
 
 ## Archives
 
@@ -63,7 +63,7 @@ Support levels:
 | WebAssembly (WASM) | `PARTIAL` | Sections, imports, exports, and custom sections; no disassembly. |
 | Java .class | `PARTIAL` | Version, JDK mapping, and constant pool count; no bytecode disassembly. |
 | JAR | `PARTIAL` | Scanned as ZIP archive; no manifest parser. |
-| Windows .lnk | `IDENTIFY ONLY` | Shortcut target and argument parsing not yet added. |
+| Windows .lnk | `FULL` | Parses shortcut target, working dir, window state, and arguments; recursively analyzes arguments. |
 
 ## Network captures
 

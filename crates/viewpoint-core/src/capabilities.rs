@@ -161,9 +161,9 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         group: CapabilityGroup::Documents,
-        format: "Office (DOCX, XLSX, PPTX, ODT, EPUB)",
-        level: SupportLevel::Partial,
-        notes: "ZIP structure, metadata, text preview, and external links; VBA macro extraction not yet added.",
+        format: "Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB)",
+        level: SupportLevel::Full,
+        notes: "Metadata, text preview, external links, and VBA macro extraction with auto-run + launch/download warnings.",
     },
     CapabilityEntry {
         group: CapabilityGroup::Documents,
@@ -187,8 +187,8 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     CapabilityEntry {
         group: CapabilityGroup::Email,
         format: "EML",
-        level: SupportLevel::IdentifyOnly,
-        notes: "Header, link, and attachment scanning not yet added.",
+        level: SupportLevel::Full,
+        notes: "Headers, Reply-To mismatch, URLs, mismatched link text, and recursive attachment scanning.",
     },
     // Archives
     CapabilityEntry {
@@ -285,8 +285,8 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     CapabilityEntry {
         group: CapabilityGroup::Programs,
         format: "Windows .lnk",
-        level: SupportLevel::IdentifyOnly,
-        notes: "Shortcut target and argument parsing not yet added.",
+        level: SupportLevel::Full,
+        notes: "Parses shortcut target, working dir, window state, and arguments; recursively analyzes arguments.",
     },
     // Network captures
     CapabilityEntry {

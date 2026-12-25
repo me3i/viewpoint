@@ -209,6 +209,26 @@ fn analyze_office(data: &[u8], kind: &str, out: &mut AnalyzerOutput) {
         });
     }
 
+    if has_macros {
+        // Inspect any embedded vbaProject.bin streams for actual VBA source & auto-run + launch/download.
+        let vba_parts: Vec<String> = part_names
+            .iter()
+            .filter(|n| n.to_ascii_lowercase().ends_with("vbaproject.bin"))
+            .cloned()
+            .collect();
+        for vba_name in vba_parts.iter().take(4) {
+            if let Ok(file) = archive.by_name(vba_name) {
+                let mut vba_bytes = Vec::new();
+                let cap = (4 * 1024 * 1024u64).saturating_add(1);
+                if file.take(cap).read_to_end(&mut vba_bytes).is_ok()
+                    && vba_bytes.len() <= 4 * 1024 * 1024
+                {
+                    crate::office_vba::inspect_ole_vba(&vba_bytes, vba_name, out);
+                }
+            }
+        }
+    }
+
     // Core & App metadata (OOXML)
     if let Some(core_xml) = read_zip_part(&mut archive, "docProps/core.xml") {
         for (tag, key) in [

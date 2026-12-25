@@ -1,0 +1,721 @@
+//! Bounded, pure-Rust OLE2/CFBF reader and MS-OVBA macro source extractor.
+//!
+//! Works for both legacy binary Office files (`.doc`, `.xls`, `.ppt`) and OOXML
+//! `vbaProject.bin` streams extracted from `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`.
+
+use std::collections::HashSet;
+
+use viewpoint_core::{
+    Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
+    FindingDraft, MetadataEntry, Severity, TransformationStep,
+};
+
+const OLE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+const ENDOFCHAIN: u32 = 0xFFFFFFFE;
+const FREESECT: u32 = 0xFFFFFFFF;
+const MAX_SECTORS: usize = 65_536;
+const MAX_DIR_ENTRIES: usize = 1_024;
+const MAX_STREAM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_VBA_OUT_BYTES: usize = 2 * 1024 * 1024;
+
+const AUTORUN_TRIGGERS: &[&str] = &[
+    "autoopen",
+    "auto_open",
+    "autoexec",
+    "autoclose",
+    "document_open",
+    "document_close",
+    "workbook_open",
+    "workbook_activate",
+    "worksheet_activate",
+    "presentation_open",
+];
+
+const LAUNCH_OR_DOWNLOAD_APIS: &[&str] = &[
+    "shell(",
+    "shell ",
+    "wscript.shell",
+    "createobject(",
+    "urldownloadtofile",
+    "xmlhttp",
+    "winhttp",
+    "internetopen",
+    "msxml2.",
+    "powershell",
+    "cmd.exe",
+    "downloadfile",
+    "downloadstring",
+    "invoke-expression",
+    "http://",
+    "https://",
+];
+
+/// Static-only analyzer for legacy OLE2/CFBF Office files (`.doc`, `.xls`, `.ppt`).
+pub struct OleOfficeAnalyzer;
+
+impl Analyzer for OleOfficeAnalyzer {
+    fn name(&self) -> &'static str {
+        "ole_office"
+    }
+
+    fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
+        ctx.identification.primary.id == "ole"
+    }
+
+    fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
+        let mut out = AnalyzerOutput::default();
+        inspect_ole_vba(ctx.data, ctx.name, &mut out);
+        out
+    }
+}
+
+/// Inspect raw OLE2/CFBF bytes (either a legacy Office document or an extracted `vbaProject.bin`).
+/// Extracts any VBA macro source streams into `out.extracted` and emits findings when auto-run
+/// triggers are combined with program launch or download indicators.
+pub fn inspect_ole_vba(data: &[u8], parent_name: &str, out: &mut AnalyzerOutput) {
+    let Some(streams) = read_ole_streams(data) else {
+        return;
+    };
+
+    out.metadata.push(MetadataEntry {
+        group: "office".to_string(),
+        key: "ole_stream_count".to_string(),
+        value: streams.len().to_string(),
+        offset: Some(0),
+    });
+
+    let mut macro_count = 0usize;
+    let mut combined_source = String::new();
+
+    for (stream_name, bytes) in streams {
+        let lower_name = stream_name.to_ascii_lowercase();
+        // Skip CFBF metadata streams that never hold VBA module source.
+        if matches!(
+            lower_name.as_str(),
+            "dir"
+                | "_vba_project"
+                | "project"
+                | "projectwm"
+                | "worddocument"
+                | "1table"
+                | "0table"
+                | "workbook"
+                | "summaryinformation"
+                | "documentsummaryinformation"
+        ) || lower_name.contains("compobj")
+        {
+            continue;
+        }
+
+        let source_opt = extract_vba_module_source(&bytes);
+        let Some(source) = source_opt else {
+            continue;
+        };
+
+        macro_count += 1;
+        if combined_source.len() < MAX_VBA_OUT_BYTES {
+            combined_source.push_str(&source);
+            combined_source.push('\n');
+        }
+
+        let safe_mod: String = stream_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(40)
+            .collect();
+        let child_name = format!(
+            "{parent_name}__{}.bas",
+            if safe_mod.is_empty() {
+                "macro"
+            } else {
+                &safe_mod
+            }
+        );
+
+        out.extracted.push(ExtractedArtifact {
+            name: child_name,
+            data: source.into_bytes(),
+            step: TransformationStep {
+                method: "vba_extract".to_string(),
+                detail: format!("VBA macro source extracted from OLE stream '{stream_name}'"),
+                offset: None,
+                length: None,
+            },
+            is_decode_step: true,
+        });
+    }
+
+    if macro_count == 0 {
+        return;
+    }
+
+    out.metadata.push(MetadataEntry {
+        group: "office".to_string(),
+        key: "vba_modules_extracted".to_string(),
+        value: macro_count.to_string(),
+        offset: None,
+    });
+
+    analyze_vba_source(&combined_source, macro_count, out);
+}
+
+fn analyze_vba_source(source: &str, module_count: usize, out: &mut AnalyzerOutput) {
+    let lc = source.to_ascii_lowercase();
+    let matched_trigger = AUTORUN_TRIGGERS.iter().copied().find(|t| lc.contains(t));
+    let matched_action = LAUNCH_OR_DOWNLOAD_APIS
+        .iter()
+        .copied()
+        .find(|a| lc.contains(a));
+
+    match (matched_trigger, matched_action) {
+        (Some(trigger), Some(action)) => {
+            out.findings.push(FindingDraft {
+                title: "Office macro auto-run with program launch/download".to_string(),
+                category: "document_security".to_string(),
+                severity: Severity::Critical,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Confirmed,
+                description: format!(
+                    "Extracted VBA source ({module_count} module(s)) combines auto-run trigger '{trigger}' with launch/download API '{action}'."
+                ),
+                evidence: format!("trigger={trigger}, action={action}"),
+                offset: None,
+                extraction_hint: None,
+            });
+        }
+        (Some(trigger), None) => {
+            out.findings.push(FindingDraft {
+                title: "Office macro contains auto-run trigger".to_string(),
+                category: "document_security".to_string(),
+                severity: Severity::High,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Confirmed,
+                description: format!(
+                    "Extracted VBA source ({module_count} module(s)) defines auto-run trigger '{trigger}'."
+                ),
+                evidence: format!("trigger={trigger}"),
+                offset: None,
+                extraction_hint: None,
+            });
+        }
+        (None, Some(action)) => {
+            out.findings.push(FindingDraft {
+                title: "Office macro contains program launch/download indicator".to_string(),
+                category: "document_security".to_string(),
+                severity: Severity::Medium,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Heuristic,
+                description: format!(
+                    "Extracted VBA source ({module_count} module(s)) references '{action}'."
+                ),
+                evidence: format!("action={action}"),
+                offset: None,
+                extraction_hint: None,
+            });
+        }
+        (None, None) => {
+            out.findings.push(FindingDraft {
+                title: format!("Office VBA macro source extracted ({module_count} module(s))"),
+                category: "document".to_string(),
+                severity: Severity::Info,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Decoded,
+                description: "Macro source was statically extracted (never executed). No auto-run or launch/download trigger detected.".to_string(),
+                evidence: format!("{module_count} VBA module(s)"),
+                offset: None,
+                extraction_hint: None,
+            });
+        }
+    }
+}
+
+/// Try to decompress a VBA stream using MS-OVBA RLE (either from offset 0 or after a
+/// standard VBA module header containing `0x01` followed by a compressed chunk header).
+/// Falls back to detecting plain uncompressed VBA source text.
+fn extract_vba_module_source(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    // 1. Try direct MS-OVBA compressed container at offset 0.
+    if bytes[0] == 0x01
+        && let Some(dec) = decompress_ms_ovba_to_string(bytes)
+        && looks_like_vba_source(&dec)
+    {
+        return Some(dec);
+    }
+    // 2. Scan forward for MS-OVBA signature byte 0x01 with a valid chunk signature (0b011).
+    let scan_limit = bytes.len().min(64 * 1024);
+    for i in 1..scan_limit.saturating_sub(3) {
+        if bytes[i] == 0x01 {
+            let chunk_hdr = u16::from_le_bytes([bytes[i + 1], bytes[i + 2]]);
+            if (chunk_hdr >> 12) & 0x7 == 0x3
+                && let Some(dec) = decompress_ms_ovba_to_string(&bytes[i..])
+                && looks_like_vba_source(&dec)
+            {
+                return Some(dec);
+            }
+        }
+    }
+    // 3. Fallback: uncompressed ASCII/UTF-8 VBA source inside stream.
+    if bytes.len() <= MAX_VBA_OUT_BYTES
+        && let Ok(text) = std::str::from_utf8(bytes)
+        && looks_like_vba_source(text)
+    {
+        return Some(text.to_string());
+    }
+    None
+}
+
+fn looks_like_vba_source(text: &str) -> bool {
+    let lc = text.to_ascii_lowercase();
+    let has_vba_kw = lc.contains("sub ")
+        || lc.contains("function ")
+        || lc.contains("attribute vb_")
+        || lc.contains("dim ");
+    if !has_vba_kw {
+        return false;
+    }
+    let printable = text
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || c.is_ascii_whitespace())
+        .count();
+    printable * 10 >= text.chars().count().max(1) * 8
+}
+
+fn decompress_ms_ovba_to_string(src: &[u8]) -> Option<String> {
+    let out = decompress_ms_ovba_bytes(src)?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Public byte-level MS-OVBA RLE decompressor for direct unit & fuzz testing.
+pub fn decompress_ms_ovba_bytes(src: &[u8]) -> Option<Vec<u8>> {
+    if src.len() < 3 || src[0] != 0x01 {
+        return None;
+    }
+    let mut pos = 1usize;
+    let mut out = Vec::new();
+    while pos + 2 <= src.len() {
+        let header = u16::from_le_bytes([src[pos], src[pos + 1]]);
+        pos += 2;
+        let chunk_sig = (header >> 12) & 0x7;
+        if chunk_sig != 0x3 {
+            break;
+        }
+        let is_compressed = (header & 0x8000) != 0;
+        let chunk_data_size = ((header & 0x0FFF) as usize) + 1;
+        let chunk_end = pos.saturating_add(chunk_data_size).min(src.len());
+        let chunk_start_out = out.len();
+
+        if !is_compressed {
+            let take = chunk_end.saturating_sub(pos);
+            if out.len().saturating_add(take) > MAX_VBA_OUT_BYTES {
+                return None;
+            }
+            out.extend_from_slice(&src[pos..chunk_end]);
+            pos = chunk_end;
+            continue;
+        }
+
+        while pos < chunk_end {
+            let flag_byte = src[pos];
+            pos += 1;
+            for bit in 0..8 {
+                if pos >= chunk_end {
+                    break;
+                }
+                if (flag_byte & (1 << bit)) == 0 {
+                    if out.len() >= MAX_VBA_OUT_BYTES {
+                        return None;
+                    }
+                    out.push(src[pos]);
+                    pos += 1;
+                } else {
+                    if pos + 2 > chunk_end {
+                        pos = chunk_end;
+                        break;
+                    }
+                    let token = u16::from_le_bytes([src[pos], src[pos + 1]]);
+                    pos += 2;
+                    let diff = out.len().saturating_sub(chunk_start_out);
+                    let bit_count = if diff <= 16 {
+                        4usize
+                    } else {
+                        ((diff - 1).ilog2() as usize + 1).max(4)
+                    };
+                    if bit_count >= 16 {
+                        return None;
+                    }
+                    let length_mask = (1u16 << (16 - bit_count)) - 1;
+                    let offset_mask = !length_mask;
+                    let length = ((token & length_mask) as usize) + 3;
+                    let offset = (((token & offset_mask) >> (16 - bit_count)) as usize) + 1;
+                    if offset == 0 || offset > out.len() {
+                        return None;
+                    }
+                    if out.len().saturating_add(length) > MAX_VBA_OUT_BYTES {
+                        return None;
+                    }
+                    for _ in 0..length {
+                        let idx = out.len() - offset;
+                        let b = out[idx];
+                        out.push(b);
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Bounded OLE2/CFBF reader returning `(stream_name, stream_bytes)` pairs.
+fn read_ole_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    if data.len() < 512 || data[..8] != OLE_MAGIC {
+        return None;
+    }
+    let sector_shift = u16::from_le_bytes([data[0x1E], data[0x1F]]) as usize;
+    if !(9..=12).contains(&sector_shift) {
+        return None;
+    }
+    let sector_size = 1usize << sector_shift;
+    let mini_sector_shift = u16::from_le_bytes([data[0x20], data[0x21]]) as usize;
+    if !(4..=8).contains(&mini_sector_shift) {
+        return None;
+    }
+    let mini_sector_size = 1usize << mini_sector_shift;
+    let num_fat_sectors = read_u32_le(data, 0x2C)? as usize;
+    let first_dir_sector = read_u32_le(data, 0x30)?;
+    let mini_cutoff = read_u32_le(data, 0x38)? as usize;
+    let first_minifat_sector = read_u32_le(data, 0x3C)?;
+    let num_minifat_sectors = read_u32_le(data, 0x40)? as usize;
+    let mut first_difat_sector = read_u32_le(data, 0x44)?;
+    let num_difat_sectors = read_u32_le(data, 0x48)? as usize;
+
+    // Build DIFAT -> list of FAT sector indices.
+    let mut fat_sectors = Vec::with_capacity(num_fat_sectors.min(MAX_SECTORS));
+    for i in 0..109 {
+        if fat_sectors.len() >= num_fat_sectors || fat_sectors.len() >= MAX_SECTORS {
+            break;
+        }
+        let s = read_u32_le(data, 0x4C + i * 4)?;
+        if s != FREESECT && s != ENDOFCHAIN {
+            fat_sectors.push(s);
+        }
+    }
+    let mut difat_visited = HashSet::new();
+    for _ in 0..num_difat_sectors.min(128) {
+        if first_difat_sector == ENDOFCHAIN
+            || first_difat_sector == FREESECT
+            || !difat_visited.insert(first_difat_sector)
+        {
+            break;
+        }
+        let sec = sector_slice(data, first_difat_sector, sector_size)?;
+        let entries_per_sec = (sector_size / 4).saturating_sub(1);
+        for i in 0..entries_per_sec {
+            if fat_sectors.len() >= num_fat_sectors || fat_sectors.len() >= MAX_SECTORS {
+                break;
+            }
+            let s = read_u32_le(sec, i * 4)?;
+            if s != FREESECT && s != ENDOFCHAIN {
+                fat_sectors.push(s);
+            }
+        }
+        first_difat_sector = read_u32_le(sec, entries_per_sec * 4)?;
+    }
+
+    // Build FAT table.
+    let mut fat = Vec::new();
+    for sec_idx in fat_sectors {
+        let Some(sec) = sector_slice(data, sec_idx, sector_size) else {
+            break;
+        };
+        for chunk in sec.chunks_exact(4) {
+            if fat.len() >= MAX_SECTORS {
+                break;
+            }
+            fat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+    }
+
+    // Read Directory stream.
+    let dir_bytes = read_chain(
+        data,
+        &fat,
+        first_dir_sector,
+        sector_size,
+        MAX_DIR_ENTRIES * 128,
+    )?;
+
+    // Parse directory entries to find Root Entry (for mini-stream) and user streams.
+    struct DirEntry {
+        name: String,
+        obj_type: u8,
+        start_sector: u32,
+        size: usize,
+    }
+    let mut entries = Vec::new();
+    for chunk in dir_bytes.chunks_exact(128).take(MAX_DIR_ENTRIES) {
+        let obj_type = chunk[0x42];
+        if obj_type == 0 {
+            continue;
+        }
+        let name_len = (u16::from_le_bytes([chunk[0x40], chunk[0x41]]) as usize).min(64);
+        let name_bytes = &chunk[..name_len.saturating_sub(2)];
+        let name_u16: Vec<u16> = name_bytes
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        let name = String::from_utf16_lossy(&name_u16);
+        let start_sector = u32::from_le_bytes([chunk[0x74], chunk[0x75], chunk[0x76], chunk[0x77]]);
+        let size =
+            u32::from_le_bytes([chunk[0x78], chunk[0x79], chunk[0x7A], chunk[0x7B]]) as usize;
+        entries.push(DirEntry {
+            name,
+            obj_type,
+            start_sector,
+            size,
+        });
+    }
+
+    // Build mini-stream and mini-FAT if present.
+    let root_entry = entries.iter().find(|e| e.obj_type == 5);
+    let mini_stream = if let Some(root) = root_entry
+        && root.start_sector != ENDOFCHAIN
+        && root.start_sector != FREESECT
+    {
+        read_chain(
+            data,
+            &fat,
+            root.start_sector,
+            sector_size,
+            root.size.min(MAX_STREAM_BYTES),
+        )
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut minifat = Vec::new();
+    if num_minifat_sectors > 0
+        && first_minifat_sector != ENDOFCHAIN
+        && first_minifat_sector != FREESECT
+    {
+        if let Some(mf_bytes) = read_chain(
+            data,
+            &fat,
+            first_minifat_sector,
+            sector_size,
+            num_minifat_sectors
+                .saturating_mul(sector_size)
+                .min(MAX_STREAM_BYTES),
+        ) {
+            for chunk in mf_bytes.chunks_exact(4) {
+                if minifat.len() >= MAX_SECTORS {
+                    break;
+                }
+                minifat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+    }
+
+    let mut result = Vec::new();
+    for entry in entries {
+        if entry.obj_type != 2 || entry.size == 0 || entry.size > MAX_STREAM_BYTES {
+            continue;
+        }
+        let stream_bytes =
+            if entry.size < mini_cutoff && !mini_stream.is_empty() && !minifat.is_empty() {
+                read_mini_chain(
+                    &mini_stream,
+                    &minifat,
+                    entry.start_sector,
+                    mini_sector_size,
+                    entry.size,
+                )
+            } else {
+                read_chain(data, &fat, entry.start_sector, sector_size, entry.size)
+            };
+        if let Some(bytes) = stream_bytes {
+            result.push((entry.name, bytes));
+        }
+    }
+    Some(result)
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
+    let slice = data.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn sector_slice(data: &[u8], sector: u32, sector_size: usize) -> Option<&[u8]> {
+    let start = (sector as usize).checked_add(1)?.checked_mul(sector_size)?;
+    let end = start.checked_add(sector_size)?;
+    data.get(start..end)
+}
+
+fn read_chain(
+    data: &[u8],
+    fat: &[u32],
+    start: u32,
+    sector_size: usize,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if start == ENDOFCHAIN || start == FREESECT {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = start;
+    while cur != ENDOFCHAIN && cur != FREESECT && out.len() < max_bytes {
+        if !visited.insert(cur) || visited.len() > MAX_SECTORS {
+            break;
+        }
+        let sec = sector_slice(data, cur, sector_size)?;
+        let need = (max_bytes - out.len()).min(sec.len());
+        out.extend_from_slice(&sec[..need]);
+        cur = *fat.get(cur as usize)?;
+    }
+    Some(out)
+}
+
+fn read_mini_chain(
+    mini_stream: &[u8],
+    minifat: &[u32],
+    start: u32,
+    mini_sector_size: usize,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if start == ENDOFCHAIN || start == FREESECT {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = start;
+    while cur != ENDOFCHAIN && cur != FREESECT && out.len() < max_bytes {
+        if !visited.insert(cur) || visited.len() > MAX_SECTORS {
+            break;
+        }
+        let off = (cur as usize).checked_mul(mini_sector_size)?;
+        let end = off.checked_add(mini_sector_size)?;
+        let sec = mini_stream.get(off..end)?;
+        let need = (max_bytes - out.len()).min(sec.len());
+        out.extend_from_slice(&sec[..need]);
+        cur = *minifat.get(cur as usize)?;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal valid OLE2/CFBF container with a single named stream.
+    fn build_minimal_ole(stream_name: &str, stream_data: &[u8]) -> Vec<u8> {
+        let sector_size = 512usize;
+        let data_sectors = stream_data.len().div_ceil(sector_size);
+        let data_sectors = data_sectors.max(1);
+        // Layout: Header (512B), FAT (sec 0), Dir (sec 1), Stream (sec 2..).
+        let total_sectors = 2 + data_sectors;
+        let mut buf = vec![0u8; (1 + total_sectors) * sector_size];
+        buf[..8].copy_from_slice(&OLE_MAGIC);
+        buf[0x1C..0x1E].copy_from_slice(&0xFFFEu16.to_le_bytes()); // byte order
+        buf[0x1E..0x20].copy_from_slice(&9u16.to_le_bytes()); // sector_shift = 9 (512B)
+        buf[0x20..0x22].copy_from_slice(&6u16.to_le_bytes()); // mini_sector_shift = 6 (64B)
+        buf[0x2C..0x30].copy_from_slice(&1u32.to_le_bytes()); // 1 FAT sector
+        buf[0x30..0x34].copy_from_slice(&1u32.to_le_bytes()); // dir starts at sec 1
+        buf[0x38..0x3C].copy_from_slice(&0x1000u32.to_le_bytes()); // mini cutoff 4096
+        buf[0x3C..0x40].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+        buf[0x44..0x48].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+        for i in 0..109 {
+            let v = if i == 0 { 0u32 } else { FREESECT };
+            buf[0x4C + i * 4..0x4C + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+
+        // FAT at sector 0
+        let fat_off = sector_size;
+        for i in 0..(sector_size / 4) {
+            buf[fat_off + i * 4..fat_off + i * 4 + 4].copy_from_slice(&FREESECT.to_le_bytes());
+        }
+        buf[fat_off..fat_off + 4].copy_from_slice(&0xFFFFFFFDu32.to_le_bytes()); // FATSECT
+        buf[fat_off + 4..fat_off + 8].copy_from_slice(&ENDOFCHAIN.to_le_bytes()); // Dir
+        for i in 0..data_sectors {
+            let sec_idx = 2 + i;
+            let next = if i + 1 == data_sectors {
+                ENDOFCHAIN
+            } else {
+                (sec_idx + 1) as u32
+            };
+            buf[fat_off + sec_idx * 4..fat_off + sec_idx * 4 + 4]
+                .copy_from_slice(&next.to_le_bytes());
+        }
+
+        // Dir at sector 1: entry 0 = Root Entry, entry 1 = stream
+        let dir_off = 2 * sector_size;
+        let root_name: Vec<u16> = "Root Entry\0".encode_utf16().collect();
+        for (i, u) in root_name.iter().enumerate() {
+            buf[dir_off + i * 2..dir_off + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        buf[dir_off + 0x40..dir_off + 0x42]
+            .copy_from_slice(&((root_name.len() * 2) as u16).to_le_bytes());
+        buf[dir_off + 0x42] = 5; // Root Storage
+        buf[dir_off + 0x74..dir_off + 0x78].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+
+        let e_off = dir_off + 128;
+        let mut s_name: Vec<u16> = stream_name.encode_utf16().collect();
+        s_name.push(0);
+        for (i, u) in s_name.iter().enumerate() {
+            buf[e_off + i * 2..e_off + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        buf[e_off + 0x40..e_off + 0x42].copy_from_slice(&((s_name.len() * 2) as u16).to_le_bytes());
+        buf[e_off + 0x42] = 2; // Stream
+        buf[e_off + 0x74..e_off + 0x78].copy_from_slice(&2u32.to_le_bytes());
+        buf[e_off + 0x78..e_off + 0x7C].copy_from_slice(&(stream_data.len() as u32).to_le_bytes());
+
+        // Stream data at sector 2
+        let s_off = 3 * sector_size;
+        buf[s_off..s_off + stream_data.len()].copy_from_slice(stream_data);
+        buf
+    }
+
+    #[test]
+    fn extracts_uncompressed_vba_and_flags_autorun_plus_launch() {
+        let mut vba = b"Attribute VB_Name = \"Module1\"\r\n\
+Sub AutoOpen()\r\n\
+    Shell \"cmd.exe /c echo demo\", vbHide\r\n\
+End Sub\r\n"
+            .to_vec();
+        // Pad >= 4096 bytes so it uses regular FAT sectors.
+        vba.resize(4096, b' ');
+        let ole = build_minimal_ole("Module1", &vba);
+        let mut out = AnalyzerOutput::default();
+        inspect_ole_vba(&ole, "invoice.doc", &mut out);
+        assert_eq!(out.extracted.len(), 1);
+        assert!(
+            out.findings.iter().any(|f| {
+                f.title.contains("auto-run with program launch/download")
+                    && f.severity == Severity::Critical
+            }),
+            "expected critical auto-run+launch finding, got: {:?}",
+            out.findings
+        );
+    }
+
+    #[test]
+    fn decompresses_ms_ovba_uncompressed_chunk() {
+        let src = b"Sub Test()\r\nEnd Sub\r\n";
+        let mut container = vec![0x01u8];
+        let hdr: u16 = 0x3000 | ((src.len() as u16) - 1);
+        container.extend_from_slice(&hdr.to_le_bytes());
+        container.extend_from_slice(src);
+        let out = decompress_ms_ovba_bytes(&container).expect("decompress");
+        assert_eq!(out, src);
+    }
+
+    #[test]
+    fn handles_empty_and_malformed_ole_and_ovba() {
+        assert!(read_ole_streams(&[]).is_none());
+        assert!(read_ole_streams(&OLE_MAGIC).is_none());
+        assert!(decompress_ms_ovba_bytes(&[]).is_none());
+        assert!(decompress_ms_ovba_bytes(&[0x01, 0xFF, 0xFF]).is_none());
+    }
+}

@@ -604,6 +604,34 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
             "fLaC magic",
         );
     }
+    if data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        push(
+            out,
+            "ole",
+            "Legacy Office OLE/CFBF document",
+            "application/x-ole-storage",
+            FormatCategory::Document,
+            96,
+            "CFBF/OLE2 magic D0 CF 11 E0 A1 B1 1A E1",
+        );
+    }
+    if data.len() >= 20
+        && data[..20]
+            == [
+                0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+            ]
+    {
+        push(
+            out,
+            "lnk",
+            "Windows Shortcut (.lnk)",
+            "application/x-ms-shortcut",
+            FormatCategory::Binary,
+            98,
+            "Shell Link header 4C 00 00 00 + LinkCLSID",
+        );
+    }
     if data.starts_with(b"OggS") {
         push(
             out,
@@ -710,6 +738,43 @@ fn detect_text_and_code(data: &[u8], name: &str, out: &mut Vec<FormatDetection>)
             93,
             "<svg root element",
         );
+    }
+    // RFC 5322 email header detection (works even without `.eml` extension).
+    {
+        let header_block = trimmed
+            .split("\r\n\r\n")
+            .next()
+            .unwrap_or(trimmed)
+            .split("\n\n")
+            .next()
+            .unwrap_or(trimmed);
+        let mut has_from = false;
+        let mut other_headers = 0usize;
+        for line in header_block.lines().take(64) {
+            let l = line.to_ascii_lowercase();
+            if l.starts_with("from:") {
+                has_from = true;
+            } else if l.starts_with("to:")
+                || l.starts_with("subject:")
+                || l.starts_with("date:")
+                || l.starts_with("mime-version:")
+                || l.starts_with("message-id:")
+                || l.starts_with("return-path:")
+            {
+                other_headers += 1;
+            }
+        }
+        if has_from && other_headers >= 2 {
+            push(
+                out,
+                "eml",
+                "EML email message",
+                "message/rfc822",
+                FormatCategory::Document,
+                84,
+                "RFC 5322 email headers (From + standard headers)",
+            );
+        }
     }
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
         && (trimmed.contains(':') || trimmed.contains(','))
@@ -970,6 +1035,15 @@ fn detect_text_and_code(data: &[u8], name: &str, out: &mut Vec<FormatDetection>)
             FormatCategory::Code,
             76,
             ".lua extension + UTF-8 text",
+        ),
+        "eml" => push(
+            out,
+            "eml",
+            "EML email message",
+            "message/rfc822",
+            FormatCategory::Document,
+            90,
+            ".eml extension + UTF-8 text",
         ),
         "rb" => push(
             out,
