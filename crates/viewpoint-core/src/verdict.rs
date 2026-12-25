@@ -197,22 +197,24 @@ pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
         }
     }
 
-    // 3. Check unresolved items for bomb guards and uninspected macros / active content.
+    // 3. Fail closed: ANY unresolved item or hit limit prevents NO THREATS FOUND
+    //    unless a worse verdict (DANGEROUS or SUSPICIOUS) already applies.
     let mut uninspected_reasons: Vec<String> = Vec::new();
     for u in &report.unresolved {
         let r_lc = u.reason.to_ascii_lowercase();
-        if r_lc.contains("bomb") || r_lc.contains("ratio") && r_lc.contains("exceed") {
+        if r_lc.contains("bomb") || (r_lc.contains("ratio") && r_lc.contains("exceed")) {
             push_unique(
                 &mut danger_reasons,
                 "Decompression stopped by archive bomb protection".to_string(),
             );
         }
-        if is_uninspected_active_content_reason(&r_lc) {
-            push_unique(
-                &mut uninspected_reasons,
-                format!("Not checked: {}", u.reason),
-            );
-        }
+        push_unique(
+            &mut uninspected_reasons,
+            format!("Not checked: {}", u.reason),
+        );
+    }
+    for lim in &report.limits_hit {
+        push_unique(&mut uninspected_reasons, format!("Limit hit: {lim}"));
     }
 
     // 4. Encrypted/unreadable findings where inner active content could not be inspected.
@@ -263,31 +265,6 @@ pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
             disclaimer: NOT_AN_ANTIVIRUS.to_string(),
         }
     }
-}
-
-fn is_uninspected_active_content_reason(reason_lc: &str) -> bool {
-    const NEEDLES: &[&str] = &[
-        "macro",
-        "vba",
-        "exoleobjstg",
-        "ole2",
-        "ole ",
-        "active content",
-        "not inspected",
-        "could not be extracted",
-        "could not be decompressed",
-        "could not be parsed",
-        "could not open",
-        "encrypted",
-        "password",
-        "unsupported compression",
-        "unsupported codec",
-        "proprietary codec",
-        "unsupportedcompressionmethod",
-        "script",
-        "javascript",
-    ];
-    NEEDLES.iter().any(|n| reason_lc.contains(n))
 }
 
 fn is_benign_hidden_data_title(title_lc: &str) -> bool {
@@ -808,6 +785,52 @@ mod tests {
         let v_enc = compute_verdict(&r_enc);
         assert_eq!(v_enc.level, VerdictLevel::Incomplete);
         assert_ne!(v_enc.level, VerdictLevel::NoThreatsFound);
+    }
+
+    #[test]
+    fn verdict_fails_closed_on_any_unresolved_or_limit_hit() {
+        // Arbitrary unresolved reason without any special keywords must still yield Incomplete.
+        let mut r = base_report("opaque.rar", b"Rar!\x1a\x07\x00");
+        r.unresolved.push(crate::model::UnresolvedItem {
+            artifact_id: r.artifacts[0].id.clone(),
+            analyzer: "archive".to_string(),
+            reason: "format parser stopped at offset 42".to_string(),
+            offset: Some(42),
+            limit_hit: false,
+        });
+        let v = compute_verdict(&r);
+        assert_eq!(v.level, VerdictLevel::Incomplete);
+        assert!(
+            v.reasons.iter().any(|s| s.contains("offset 42")),
+            "expected unresolved reason in verdict, got: {:?}",
+            v.reasons
+        );
+
+        // limit_hit alone (even with empty unresolved) must yield Incomplete.
+        let mut r_lim = base_report("big.bin", b"hello");
+        r_lim
+            .limits_hit
+            .push("UTF-16 string scan limit (32 MiB) exceeded".to_string());
+        let v_lim = compute_verdict(&r_lim);
+        assert_eq!(v_lim.level, VerdictLevel::Incomplete);
+        assert!(
+            v_lim
+                .reasons
+                .iter()
+                .any(|s| s.contains("Limit hit:") && s.contains("32 MiB")),
+            "expected limit reason in verdict, got: {:?}",
+            v_lim.reasons
+        );
+
+        // A worse verdict (Dangerous) must still override Incomplete.
+        push_finding(
+            &mut r_lim,
+            "PDF /Launch action",
+            Severity::High,
+            "Launches external program",
+            "/Launch",
+        );
+        assert_eq!(compute_verdict(&r_lim).level, VerdictLevel::Dangerous);
     }
 
     #[test]
