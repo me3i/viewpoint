@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/version-1.5.8-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Version 1.5.8">
   <img src="https://img.shields.io/badge/Rust-1.85%2B-C0303A?style=flat-square&labelColor=0d0d12" alt="Rust 1.85+">
   <img src="https://img.shields.io/badge/offline-zero%20external%20tools-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Offline, zero external tools">
-  <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-C0303A?style=flat-square&labelColor=0d0d12" alt="License">
+  <img src="https://img.shields.io/badge/license-MIT-C0303A?style=flat-square&labelColor=0d0d12" alt="MIT License">
 </p>
 
 ---
@@ -135,4 +135,4 @@ bash tests/verify.sh
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0**.
+Licensed under the [MIT License](LICENSE).
