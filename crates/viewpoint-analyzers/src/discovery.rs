@@ -162,8 +162,13 @@ impl Analyzer for DiscoveryAnalyzer {
             if spec.id == "zip" {
                 continue;
             }
-            // PNG images inside ICO (Windows Vista+) and PSD (preview/XMP) containers are standard.
-            if spec.id == "png" && matches!(ctx.identification.primary.id.as_str(), "ico" | "psd") {
+            // PNG images inside ICO (Windows Vista+), PSD (preview/XMP), and FLAC (cover art) are standard.
+            if spec.id == "png"
+                && matches!(
+                    ctx.identification.primary.id.as_str(),
+                    "ico" | "psd" | "flac"
+                )
+            {
                 continue;
             }
             if carved >= max_carves {
