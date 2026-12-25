@@ -330,8 +330,8 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     CapabilityEntry {
         group: CapabilityGroup::Scripts,
         format: "Shell / Python / JavaScript / PowerShell",
-        level: SupportLevel::Partial,
-        notes: "Static pattern hints and generic decoding; full layered unmasking not yet added.",
+        level: SupportLevel::Full,
+        notes: "Static pattern hints, PowerShell/JS/shell unmasking into child artifacts, and download-and-run warnings.",
     },
 ];
 

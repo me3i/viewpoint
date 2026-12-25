@@ -85,4 +85,4 @@ Support levels:
 
 | Format | Support | Notes |
 |---|---|---|
-| Shell / Python / JavaScript / PowerShell | `PARTIAL` | Static pattern hints and generic decoding; full layered unmasking not yet added. |
+| Shell / Python / JavaScript / PowerShell | `FULL` | Static pattern hints, PowerShell/JS/shell unmasking into child artifacts, and download-and-run warnings. |
