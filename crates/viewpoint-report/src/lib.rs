@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
+use viewpoint_core::verdict::compute_verdict;
 use viewpoint_core::{ArtifactRecord, InvestigationReport, Severity};
 
 /// Errors produced when rendering or writing reports.
@@ -25,7 +26,11 @@ pub enum ReportError {
 
 /// Render the investigation report as pretty-printed JSON.
 pub fn render_json(report: &InvestigationReport) -> Result<String, ReportError> {
-    Ok(serde_json::to_string_pretty(report)?)
+    let mut val = serde_json::to_value(report)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("verdict".to_string(), serde_json::to_value(compute_verdict(report))?);
+    }
+    Ok(serde_json::to_string_pretty(&val)?)
 }
 
 /// Render the investigation report as clean, readable Markdown.
@@ -48,6 +53,23 @@ pub fn render_markdown(report: &InvestigationReport) -> String {
         report.findings.len(),
         report.unresolved.len()
     );
+    let _ = writeln!(out);
+
+    let verdict = compute_verdict(report);
+    let _ = writeln!(out, "## Verdict");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "**{} {}**",
+        verdict.level.symbol(),
+        verdict.level.label()
+    );
+    let _ = writeln!(out);
+    for reason in &verdict.reasons {
+        let _ = writeln!(out, "- {}", md_escape(reason));
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "*{}*", md_escape(&verdict.disclaimer));
     let _ = writeln!(out);
 
     let _ = writeln!(out, "## Summary");
@@ -205,6 +227,22 @@ ul{{margin:6px 0;padding-left:20px}}
         report.unresolved.len()
     );
     let _ = writeln!(out, "</header>");
+
+    let verdict = compute_verdict(report);
+    let _ = writeln!(out, "<section class=\"card\">");
+    let _ = writeln!(
+        out,
+        "<h2>Verdict: {} {}</h2>",
+        html_escape(verdict.level.symbol()),
+        html_escape(verdict.level.label())
+    );
+    let _ = writeln!(out, "<ul>");
+    for reason in &verdict.reasons {
+        let _ = writeln!(out, "<li>{}</li>", html_escape(reason));
+    }
+    let _ = writeln!(out, "</ul>");
+    let _ = writeln!(out, "<p><em>{}</em></p>", html_escape(&verdict.disclaimer));
+    let _ = writeln!(out, "</section>");
 
     let _ = writeln!(out, "<section class=\"grid\">");
     render_summary_card(
@@ -595,5 +633,31 @@ mod tests {
         let html_pos_gc = html.find("A0004").expect("A0004 in html");
         let html_pos_c2 = html.find("A0003").expect("A0003 in html");
         assert!(html_pos_c1 < html_pos_gc && html_pos_gc < html_pos_c2);
+    }
+
+    #[test]
+    fn json_markdown_and_html_reports_include_verdict() {
+        let engine = viewpoint_core::Engine::new(viewpoint_core::AnalyzerRegistry::new());
+        let report = engine.investigate_bytes(
+            "clean.txt",
+            None,
+            b"hello world\n".to_vec(),
+            viewpoint_core::InvestigationMode::Default,
+            None,
+            None,
+        );
+        let json_str = render_json(&report).expect("json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("parse json");
+        assert_eq!(parsed["verdict"]["level"], "no_threats_found");
+        assert!(parsed["verdict"]["reasons"].is_array());
+        assert!(parsed["verdict"]["disclaimer"].is_string());
+
+        let md = render_markdown(&report);
+        assert!(md.contains("## Verdict"));
+        assert!(md.contains("NO THREATS FOUND"));
+
+        let html = render_html(&report);
+        assert!(html.contains("Verdict:"));
+        assert!(html.contains("NO THREATS FOUND"));
     }
 }
