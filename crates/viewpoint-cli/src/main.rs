@@ -27,7 +27,7 @@ const MAX_STDIN_BYTES: usize = 64 * 1024 * 1024;
 #[command(
     name = "viewpoint",
     version,
-    about = "VIEWPOINT — GOD'S EYE. Nothing goes unseen.",
+    about = "VIEWPOINT — THE OMNISCIENT EYE. Nothing goes unseen.",
     long_about = "Local, offline, pure-Rust forensic investigation engine.\n\n\
 USAGE:\n\
   viewpoint                     Open the interactive terminal environment\n\
@@ -186,7 +186,7 @@ fn print_header(out: &mut String, width: usize, theme: ThemeAnsi) {
     } else if header == BANNER_PLAIN {
         let _ = writeln!(
             out,
-            "{}[X]{} {}VIEWPOINT{} {}// GOD'S EYE{}",
+            "{}[X]{} {}VIEWPOINT{} {}// THE OMNISCIENT EYE{}",
             theme.crimson, theme.reset, theme.accent_bold, theme.reset, theme.accent, theme.reset
         );
     } else {

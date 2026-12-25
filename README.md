@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="assets/viewpoint-banner.svg" alt="VIEWPOINT — GOD'S EYE" width="730">
+  <img src="assets/viewpoint-banner.svg" alt="VIEWPOINT — THE OMNISCIENT EYE" width="730">
 </p>
 
 <p align="center">
-  <strong>GOD'S EYE. Nothing goes unseen.</strong><br>
+  <strong>THE OMNISCIENT EYE. Nothing goes unseen.</strong><br>
   Local, offline, pure-Rust forensic investigation engine.
 </p>
 

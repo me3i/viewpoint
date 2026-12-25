@@ -36,7 +36,7 @@ pub const WORDMARK_GRADIENT_RGB: [(u8, u8, u8); 6] = [
 pub const WORDMARK_GRADIENT_256: [u8; 6] = [217, 218, 224, 225, 230, 231];
 
 /// Tagline displayed alongside the VIEWPOINT banner.
-pub const TAGLINE: &str = "GOD'S EYE";
+pub const TAGLINE: &str = "THE OMNISCIENT EYE";
 
 /// Concise disclaimer required alongside verdicts.
 pub const NOT_AN_ANTIVIRUS: &str = "Static check only, not an antivirus.";
@@ -194,9 +194,9 @@ impl ThemeAnsi {
 /// Banner layout tier selected from available terminal width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BannerTier {
-    /// Razor Diamond-Eye X mark + full block VIEWPOINT + GOD'S EYE (width >= 71).
+    /// Razor Diamond-Eye X mark + full block VIEWPOINT + THE OMNISCIENT EYE (width >= 71).
     Full,
-    /// Razor Diamond-Eye X mark + compact ASCII VIEWPOINT + GOD'S EYE (width 50..=70).
+    /// Razor Diamond-Eye X mark + compact ASCII VIEWPOINT + THE OMNISCIENT EYE (width 50..=70).
     Compact,
     /// Single-line branding (width < 50).
     Plain,
@@ -234,8 +234,8 @@ pub const BANNER_FULL_WORDMARK: [&str; 6] = [
     "  ╚═══╝  ╚═╝╚══════╝ ╚══╝╚══╝ ╚═╝      ╚═════╝ ╚═╝╚═╝  ╚═══╝   ╚═╝",
 ];
 
-/// Full tagline line.
-pub const BANNER_FULL_TAGLINE: &str = "                          G O D ' S   E Y E";
+/// Full tagline line (centered above/below 69-col wordmark).
+pub const BANNER_FULL_TAGLINE: &str = "                 T H E   O M N I S C I E N T   E Y E";
 
 /// Complete Full banner (13 lines, max line width 69 chars).
 pub const BANNER_FULL: [&str; 13] = [
@@ -271,8 +271,8 @@ pub const BANNER_COMPACT_WORDMARK: [&str; 4] = [
     r"  \_/ |___|___| \_/\_/ |_|  \___/___|_|\_| |_|",
 ];
 
-/// Compact tagline line.
-pub const BANNER_COMPACT_TAGLINE: &str = "               G O D ' S   E Y E";
+/// Compact tagline line (centered under 48-col wordmark).
+pub const BANNER_COMPACT_TAGLINE: &str = "      T H E   O M N I S C I E N T   E Y E";
 
 /// Complete Compact banner (11 lines, max line width 48 chars).
 pub const BANNER_COMPACT: [&str; 11] = [
@@ -290,7 +290,7 @@ pub const BANNER_COMPACT: [&str; 11] = [
 ];
 
 /// Single-line header branding used by CLI file scans and narrow terminals (< 50 cols).
-pub const BANNER_PLAIN: &str = "[X] VIEWPOINT // GOD'S EYE";
+pub const BANNER_PLAIN: &str = "[X] VIEWPOINT // THE OMNISCIENT EYE";
 
 /// Return banner lines appropriate for the given terminal column width.
 #[must_use]
@@ -543,7 +543,7 @@ mod tests {
             "╚██╗ ██╔╝██║██╔══╝  ██║███╗██║██╔═══╝ ██║   ██║██║██║╚██╗██║   ██║",
             " ╚████╔╝ ██║███████╗╚███╔███╔╝██║     ╚██████╔╝██║██║ ╚████║   ██║",
             "  ╚═══╝  ╚═╝╚══════╝ ╚══╝╚══╝ ╚═╝      ╚═════╝ ╚═╝╚═╝  ╚═══╝   ╚═╝",
-            "                          G O D ' S   E Y E",
+            "                 T H E   O M N I S C I E N T   E Y E",
         ];
         assert_eq!(banner_lines(80), expected_full);
 
@@ -558,10 +558,13 @@ mod tests {
             r"\ \ / /_ _| __\ \    / / _ \/ _ \_ _| \| |_   _|",
             r" \ V / | || _| \ \/\/ /|  _/ (_) | || .` | | |",
             r"  \_/ |___|___| \_/\_/ |_|  \___/___|_|\_| |_|",
-            "               G O D ' S   E Y E",
+            "      T H E   O M N I S C I E N T   E Y E",
         ];
         assert_eq!(banner_lines(60), expected_compact);
-        assert_eq!(banner_lines(40), vec!["[X] VIEWPOINT // GOD'S EYE"]);
+        assert_eq!(
+            banner_lines(40),
+            vec!["[X] VIEWPOINT // THE OMNISCIENT EYE"]
+        );
     }
 
     #[test]
@@ -603,11 +606,11 @@ mod tests {
     }
 
     #[test]
-    fn banner_contains_gods_eye_and_no_emoji() {
+    fn banner_contains_omniscient_eye_and_no_emoji() {
         for &w in &[200, 80, 60, 40] {
             let joined = banner_lines(w).join("\n");
             let compact_ws: String = joined.chars().filter(|c| !c.is_whitespace()).collect();
-            assert!(compact_ws.contains("GOD'SEYE"));
+            assert!(compact_ws.contains("THEOMNISCIENTEYE"));
             for ch in joined.chars() {
                 assert!(
                     !matches!(ch as u32, 0x1F300..=0x1FAFF | 0x2600..=0x27BF),

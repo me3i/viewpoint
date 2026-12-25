@@ -42,7 +42,7 @@ pub fn render_markdown(report: &InvestigationReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# VIEWPOINT Investigation Report");
     let _ = writeln!(out);
-    let _ = writeln!(out, "**GOD'S EYE. Nothing goes unseen.**");
+    let _ = writeln!(out, "**THE OMNISCIENT EYE. Nothing goes unseen.**");
     let _ = writeln!(out);
     let _ = writeln!(out, "- **Target:** `{}`", md_escape(&report.root_name));
     let _ = writeln!(out, "- **Mode:** `{}`", report.mode);
@@ -218,7 +218,10 @@ ul{{margin:6px 0;padding-left:20px}}
     );
 
     let _ = writeln!(out, "<header>");
-    let _ = writeln!(out, "<div class=\"tag\">VIEWPOINT // GOD'S EYE</div>");
+    let _ = writeln!(
+        out,
+        "<div class=\"tag\">VIEWPOINT // THE OMNISCIENT EYE</div>"
+    );
     let _ = writeln!(out, "<h1>{}</h1>", html_escape(&report.root_name));
     let _ = writeln!(
         out,

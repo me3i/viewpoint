@@ -1,5 +1,5 @@
 # VIEWPOINT: MASTER BUILD BRIEF
-**GOD'S EYE. Nothing goes unseen.**
+**THE OMNISCIENT EYE. Nothing goes unseen.**
 
 You are the lead engineer and orchestrator. This file is your complete context and it supersedes any older SPEC.md or AGENTS.md.
 
@@ -46,7 +46,7 @@ The ambition is machine-speed, expert-level investigation. The intelligence come
 
 ## 4. The interactive experience
 A polished Ratatui and Crossterm forensic environment.
-- Home: VIEWPOINT branding, GOD'S EYE, INSPECT, DISCOVER, DECODE, WORKSPACES, HISTORY, SETTINGS, recent investigations, quick inspect, system status.
+- Home: VIEWPOINT branding, THE OMNISCIENT EYE, INSPECT, DISCOVER, DECODE, WORKSPACES, HISTORY, SETTINGS, recent investigations, quick inspect, system status.
 - File browser: directories, hidden files, sizes, detected types, path entry.
 - Investigation: tabs OVERVIEW, STRUCTURE, METADATA, CONTENTS, DECODE, FINDINGS, HEX, REPORT; live progress; cancel; scrolling and search; open any finding to see its evidence and jump to the offset.
 - Artifact tree showing what came out of what.

@@ -874,7 +874,7 @@ impl App {
                 Line::from(vec![
                     Span::styled(" [X] ", self.border_style()),
                     Span::styled("VIEWPOINT ", self.accent_style()),
-                    Span::styled("// GOD'S EYE  ", self.dim_style()),
+                    Span::styled("// THE OMNISCIENT EYE  ", self.dim_style()),
                     Span::styled(format!("[{screen_label}]"), self.text_style()),
                 ])
             };
@@ -2035,8 +2035,9 @@ mod tests {
                 "missing inline browser on Home at {w}x{h}:\n{text}"
             );
             assert!(
-                text.contains("G O D ' S   E Y E") || text.contains("GOD'S EYE"),
-                "missing GOD'S EYE at {w}x{h}:\n{text}"
+                text.contains("T H E   O M N I S C I E N T   E Y E")
+                    || text.contains("THE OMNISCIENT EYE"),
+                "missing THE OMNISCIENT EYE at {w}x{h}:\n{text}"
             );
             assert!(
                 text.contains('╭') && text.contains('╯'),
