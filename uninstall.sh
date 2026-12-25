@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# VIEWPOINT uninstaller (no sudo; removes only what install.sh added).
+# VIEWPOINT uninstaller (no sudo; removes only what get.sh or install.sh added).
 
 info() { printf '[viewpoint] %s\n' "$*"; }
 
@@ -38,7 +38,7 @@ if [ -f "$MANIFEST" ]; then
             bin:*)
                 bin_path="${line#bin:}"
                 if [ -e "$bin_path" ]; then
-                    if command -v cargo >/dev/null 2>&1; then
+                    if [ "$bin_path" = "$CARGO_HOME_DIR/bin/viewpoint" ] && command -v cargo >/dev/null 2>&1; then
                         cargo uninstall viewpoint-cli >/dev/null 2>&1 || rm -f "$bin_path"
                     else
                         rm -f "$bin_path"
@@ -82,7 +82,12 @@ if [ -f "$MANIFEST" ]; then
     # Only remove manifest dir if empty (never delete user history.db).
     rmdir "$MANIFEST_DIR" >/dev/null 2>&1 || true
 else
-    # Fallback when no manifest exists: only remove standard install.sh paths if present.
+    # Fallback when no manifest exists: only remove standard get.sh / install.sh paths if present.
+    if [ -e "$HOME/.local/bin/viewpoint" ]; then
+        rm -f "$HOME/.local/bin/viewpoint"
+        info "Removed binary $HOME/.local/bin/viewpoint"
+        removed_any="1"
+    fi
     if [ -e "$CARGO_HOME_DIR/bin/viewpoint" ]; then
         if command -v cargo >/dev/null 2>&1; then
             cargo uninstall viewpoint-cli >/dev/null 2>&1 || rm -f "$CARGO_HOME_DIR/bin/viewpoint"
@@ -120,5 +125,5 @@ fi
 if [ "$removed_any" = "1" ]; then
     info "Uninstall complete. User data (such as history.db and YARA rules) was left untouched."
 else
-    info "Nothing from install.sh was found to remove."
+    info "Nothing from get.sh or install.sh was found to remove."
 fi

@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev pkg-config
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+  build-linux-x86_64:
+    name: Build Linux x86_64 (static musl)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build static musl binary in Alpine container
+        run: |
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            -e RUSTFLAGS='-C target-feature=+crt-static' \
+            -e SQLITE3_STATIC=1 \
+            -e SQLITE3_LIB_DIR=/usr/lib \
+            -e SQLITE3_INCLUDE_DIR=/usr/include \
+            -e PKG_CONFIG=/bin/false \
+            rust:alpine sh -eu -c '
+              apk add --no-cache musl-dev gcc make sqlite-dev sqlite-static file
+              cargo build --release --locked -p viewpoint-cli
+              BIN="target/release/viewpoint"
+              echo "=== Binary info ==="
+              file "$BIN"
+              if ldd "$BIN" 2>&1 | grep -q "=>"; then
+                echo "ERROR: Expected a statically linked binary, but found dynamic links:"
+                ldd "$BIN"
+                exit 1
+              fi
+              strip "$BIN" || true
+              "$BIN" --version
+              "$BIN" doctor >/dev/null
+              chown -R "'"$(id -u):$(id -g)"'" target/release/viewpoint
+            '
+
+      - name: Package release archive and SHA-256 checksum
+        run: |
+          ASSET="viewpoint-x86_64-unknown-linux-musl.tar.gz"
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+
+          mkdir -p "$STAGE/assets" dist
+          cp target/release/viewpoint "$STAGE/viewpoint"
+          chmod 755 "$STAGE/viewpoint"
+          cp assets/viewpoint.desktop "$STAGE/assets/viewpoint.desktop"
+          cp assets/viewpoint.svg "$STAGE/assets/viewpoint.svg"
+          cp LICENSE "$STAGE/LICENSE"
+          cp README.md "$STAGE/README.md"
+
+          tar -C "$STAGE" -czf "dist/$ASSET" \
+            viewpoint \
+            assets/viewpoint.desktop \
+            assets/viewpoint.svg \
+            LICENSE \
+            README.md
+
+          (cd dist && sha256sum "$ASSET" > "$ASSET.sha256")
+          ls -lh dist/
+          cat "dist/$ASSET.sha256"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/viewpoint-x86_64-unknown-linux-musl.tar.gz
+            dist/viewpoint-x86_64-unknown-linux-musl.tar.gz.sha256

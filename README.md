@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.5.8-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Version 1.5.8">
+  <img src="https://img.shields.io/badge/version-1.6.0-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Version 1.6.0">
   <img src="https://img.shields.io/badge/Rust-1.85%2B-C0303A?style=flat-square&labelColor=0d0d12" alt="Rust 1.85+">
   <img src="https://img.shields.io/badge/offline-zero%20external%20tools-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Offline, zero external tools">
   <img src="https://img.shields.io/badge/license-MIT-C0303A?style=flat-square&labelColor=0d0d12" alt="MIT License">
@@ -18,7 +18,17 @@
 
 **VIEWPOINT** takes any digital artifact and automatically identifies, analyzes, extracts, decodes recursively, correlates evidence, and explains what is inside — without requiring you to guess which tool or flag to run. Originals are never modified, nothing analyzed is ever executed, and all processing runs locally with zero network use or telemetry.
 
-## Quick Install (Linux)
+## Quick Install (Linux x86_64)
+
+One command — no `sudo`, no Rust required:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/me3i/viewpoint/main/get.sh | bash
+```
+
+`get.sh` downloads the latest GitHub Release over HTTPS, verifies its SHA-256 checksum, installs `viewpoint` to `~/.local/bin`, configures `PATH` for **bash**, **zsh**, and **fish**, adds the desktop launcher entry and icon, and records what it added in `~/.local/share/viewpoint/install-manifest`. Re-run the same command at any time to update.
+
+### Manual Install (Build from Source)
 
 ```bash
 git clone https://github.com/me3i/viewpoint.git
@@ -36,12 +46,7 @@ viewpoint
 
 ### Update
 
-Pull the latest changes and re-run `./install.sh`:
-
-```bash
-git pull
-./install.sh
-```
+Re-run the one-line installer (or, if installed from source, run `git pull && ./install.sh`).
 
 ### Uninstall
 
@@ -49,7 +54,7 @@ git pull
 ./uninstall.sh
 ```
 
-`uninstall.sh` removes only the binary, desktop entry, icon, and shell PATH entries added by `install.sh`. Your history database (`~/.local/share/viewpoint/history.db`) and custom YARA rules (`~/.config/viewpoint/rules/`) are left untouched.
+`uninstall.sh` removes only the binary, desktop entry, icon, and shell PATH entries added by `get.sh` or `install.sh`. Your history database (`~/.local/share/viewpoint/history.db`) and custom YARA rules (`~/.config/viewpoint/rules/`) are left untouched.
 
 ---
 
