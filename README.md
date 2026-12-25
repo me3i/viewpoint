@@ -1,8 +1,15 @@
-# VIEWPOINT
+<p align="center">
+  <img src="assets/viewpoint-banner.svg" alt="VIEWPOINT — GOD'S EYE" width="730">
+</p>
 
-**GOD'S EYE. Nothing goes unseen.**
+<p align="center">
+  <strong>GOD'S EYE. Nothing goes unseen.</strong><br>
+  Local, offline, pure-Rust forensic investigation engine.
+</p>
 
-Local, offline, pure-Rust forensic investigation engine. Takes any digital artifact and automatically identifies, analyzes, extracts, decodes recursively, correlates evidence, and explains what is inside — without requiring the analyst to guess which tool or flag to run.
+---
+
+Takes any digital artifact and automatically identifies, analyzes, extracts, decodes recursively, correlates evidence, and explains what is inside — without requiring the analyst to guess which tool or flag to run.
 
 ## Usage
 
