@@ -23,6 +23,7 @@ pub mod puzzle;
 pub mod script;
 pub mod sqlite;
 pub mod yara_rules;
+mod zip_aes;
 
 use viewpoint_core::{AnalyzerRegistry, Engine};
 

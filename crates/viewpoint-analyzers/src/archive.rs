@@ -692,30 +692,62 @@ pub fn extract_encrypted_zip_entries(
     let mut total = 0usize;
     let count = archive.len().min(MAX_ENTRIES);
     for i in 0..count {
-        let Ok(file) = archive.by_index_decrypt(i, password.as_bytes()) else {
-            return Err("incorrect password or unsupported encryption method".to_string());
-        };
-        if file.is_dir() {
-            continue;
+        let mut decrypted: Option<(String, Vec<u8>)> = None;
+        let mut try_aes = false;
+        if let Ok(file) = archive.by_index_decrypt(i, password.as_bytes()) {
+            if file.is_dir() {
+                continue;
+            }
+            let raw_name = file
+                .name()
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|_| format!("entry_{i}"));
+            let name = sanitize_entry(&raw_name);
+            let mut buf = Vec::new();
+            let cap = (MAX_ENTRY as u64).saturating_add(1);
+            file.take(cap)
+                .read_to_end(&mut buf)
+                .map_err(|_| "incorrect password or corrupt encrypted entry".to_string())?;
+            if buf.len() > MAX_ENTRY {
+                continue;
+            }
+            decrypted = Some((name, buf));
+        } else {
+            try_aes = true;
         }
-        let raw_name = file
-            .name()
-            .map(|s| s.into_owned())
-            .unwrap_or_else(|_| format!("entry_{i}"));
-        let name = sanitize_entry(&raw_name);
-        let mut buf = Vec::new();
-        let cap = (MAX_ENTRY as u64).saturating_add(1);
-        file.take(cap)
-            .read_to_end(&mut buf)
-            .map_err(|_| "incorrect password or corrupt encrypted entry".to_string())?;
-        if buf.len() > MAX_ENTRY {
-            continue;
+        if try_aes {
+            // Fall back to pure-Rust WinZip AES decryption (AE-1 / AE-2) when `zip` crate
+            // reports unsupported encryption method (AES-128/192/256).
+            let Ok(raw) = archive.by_index_raw(i) else {
+                return Err("failed to read encrypted ZIP entry".to_string());
+            };
+            if raw.is_dir() {
+                continue;
+            }
+            let header_off = raw.header_start();
+            let comp_size = raw.compressed_size();
+            let raw_name = raw
+                .name()
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|_| format!("entry_{i}"));
+            let name = sanitize_entry(&raw_name);
+            drop(raw);
+            let buf = crate::zip_aes::decrypt_winzip_aes_entry(
+                data,
+                header_off,
+                comp_size,
+                password,
+                MAX_ENTRY,
+            )?;
+            decrypted = Some((name, buf));
         }
-        total = total.saturating_add(buf.len());
-        if total > MAX_TOTAL {
-            break;
+        if let Some((name, buf)) = decrypted {
+            total = total.saturating_add(buf.len());
+            if total > MAX_TOTAL {
+                break;
+            }
+            results.push((name, buf));
         }
-        results.push((name, buf));
     }
     Ok(results)
 }
