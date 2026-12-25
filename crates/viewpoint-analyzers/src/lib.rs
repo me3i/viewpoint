@@ -1,5 +1,7 @@
 //! Format, decoding, discovery, and forensic analyzers for VIEWPOINT.
 
+#![forbid(unsafe_code)]
+
 pub mod archive;
 pub mod archive_ext;
 pub mod binary;

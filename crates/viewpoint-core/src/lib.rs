@@ -1,6 +1,9 @@
 //! Core data models, hashing, entropy, strings, universal identification, and engine loop.
 
+#![forbid(unsafe_code)]
+
 pub mod brand;
+pub mod capabilities;
 pub mod engine;
 pub mod entropy;
 pub mod error;

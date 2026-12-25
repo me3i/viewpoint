@@ -1,0 +1,439 @@
+//! Single source of truth for what VIEWPOINT can scan.
+//!
+//! Used by `viewpoint doctor`, the TUI `CAN SCAN` screen, and `docs/CAPABILITIES.md`.
+
+use std::fmt::Write as _;
+
+/// Plain-language format groups displayed to users.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityGroup {
+    Images,
+    Documents,
+    Email,
+    Archives,
+    Programs,
+    NetworkCaptures,
+    Media,
+    Scripts,
+}
+
+impl CapabilityGroup {
+    pub const ALL: [Self; 8] = [
+        Self::Images,
+        Self::Documents,
+        Self::Email,
+        Self::Archives,
+        Self::Programs,
+        Self::NetworkCaptures,
+        Self::Media,
+        Self::Scripts,
+    ];
+
+    /// Plain-language lowercase label for this group.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Images => "images",
+            Self::Documents => "documents",
+            Self::Email => "email",
+            Self::Archives => "archives",
+            Self::Programs => "programs",
+            Self::NetworkCaptures => "network captures",
+            Self::Media => "media",
+            Self::Scripts => "scripts",
+        }
+    }
+
+    /// Title-cased heading for display.
+    #[must_use]
+    pub const fn heading(self) -> &'static str {
+        match self {
+            Self::Images => "Images",
+            Self::Documents => "Documents",
+            Self::Email => "Email",
+            Self::Archives => "Archives",
+            Self::Programs => "Programs",
+            Self::NetworkCaptures => "Network captures",
+            Self::Media => "Media",
+            Self::Scripts => "Scripts",
+        }
+    }
+}
+
+/// Honest support level for each format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupportLevel {
+    Full,
+    Partial,
+    IdentifyOnly,
+}
+
+impl SupportLevel {
+    /// Short badge label shown in CLI, TUI, and docs.
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Full => "FULL",
+            Self::Partial => "PARTIAL",
+            Self::IdentifyOnly => "IDENTIFY ONLY",
+        }
+    }
+}
+
+/// One entry in the capability registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilityEntry {
+    pub group: CapabilityGroup,
+    pub format: &'static str,
+    pub level: SupportLevel,
+    pub notes: &'static str,
+}
+
+/// Complete, ordered list of formats VIEWPOINT knows about.
+pub const CAPABILITIES: &[CapabilityEntry] = &[
+    // Images
+    CapabilityEntry {
+        group: CapabilityGroup::Images,
+        format: "PNG",
+        level: SupportLevel::Full,
+        notes: "Chunks, metadata, zlib text, ICC/EXIF, CRC checks, and LSB extraction.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Images,
+        format: "JPEG",
+        level: SupportLevel::Full,
+        notes: "Segments, EXIF, XMP, comments, scan framing, and trailing data.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Images,
+        format: "GIF",
+        level: SupportLevel::Full,
+        notes: "Header, comments, and trailing data carving.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Images,
+        format: "BMP",
+        level: SupportLevel::Full,
+        notes: "Header, LSB extraction, and trailing data.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Images,
+        format: "TIFF",
+        level: SupportLevel::Full,
+        notes: "Header, byte order, and LSB extraction.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Images,
+        format: "WebP",
+        level: SupportLevel::Full,
+        notes: "RIFF/WebP chunks and trailing data.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Images,
+        format: "AVIF / HEIC",
+        level: SupportLevel::Partial,
+        notes: "Container boxes and trailing data; no pixel decoding.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Images,
+        format: "ICO / PSD",
+        level: SupportLevel::Partial,
+        notes: "Header and icon entries only; no image or layer decoding.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Images,
+        format: "SVG",
+        level: SupportLevel::Partial,
+        notes: "Scanned as XML/script text; no rendering.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Images,
+        format: "RAW",
+        level: SupportLevel::IdentifyOnly,
+        notes: "Camera RAW decoding is not implemented.",
+    },
+    // Documents
+    CapabilityEntry {
+        group: CapabilityGroup::Documents,
+        format: "PDF",
+        level: SupportLevel::Full,
+        notes: "Structure, FlateDecode streams, JS/OpenAction/AA, and embedded files.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Documents,
+        format: "Office (DOCX, XLSX, PPTX, ODT, EPUB)",
+        level: SupportLevel::Partial,
+        notes: "ZIP structure, metadata, text preview, and external links; VBA macro extraction not yet added.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Documents,
+        format: "JSON / XML / HTML",
+        level: SupportLevel::Full,
+        notes: "Structural parsing and embedded content inspection.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Documents,
+        format: "SQLite 3",
+        level: SupportLevel::Partial,
+        notes: "Header metadata only; table rows are not dumped.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Documents,
+        format: "RTF / Markdown / YAML / CSV",
+        level: SupportLevel::IdentifyOnly,
+        notes: "Generic text fallback only.",
+    },
+    // Email
+    CapabilityEntry {
+        group: CapabilityGroup::Email,
+        format: "EML",
+        level: SupportLevel::IdentifyOnly,
+        notes: "Header, link, and attachment scanning not yet added.",
+    },
+    // Archives
+    CapabilityEntry {
+        group: CapabilityGroup::Archives,
+        format: "ZIP",
+        level: SupportLevel::Full,
+        notes: "Central directory, data descriptors, bounded extraction, and recursive scanning.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Archives,
+        format: "TAR",
+        level: SupportLevel::Full,
+        notes: "Bounded entry extraction and recursive scanning.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Archives,
+        format: "GZIP",
+        level: SupportLevel::Full,
+        notes: "Bounded decompression and recursive scanning.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Archives,
+        format: "BZIP2",
+        level: SupportLevel::Full,
+        notes: "Bounded decompression with CRC32 and bomb guard.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Archives,
+        format: "XZ",
+        level: SupportLevel::Full,
+        notes: "Bounded decompression with CRC32 and bomb guard.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Archives,
+        format: "Zstandard (Zstd)",
+        level: SupportLevel::Full,
+        notes: "Bounded decompression with checksum and bomb guard.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Archives,
+        format: "7z",
+        level: SupportLevel::Full,
+        notes: "Bounded decompression, entry listing, and encryption detection.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Archives,
+        format: "CAB",
+        level: SupportLevel::Full,
+        notes: "Bounded extraction (MSZIP/LZX/None) and traversal checks.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Archives,
+        format: "RAR (RAR4/RAR5)",
+        level: SupportLevel::IdentifyOnly,
+        notes: "Signature only; proprietary format has no pure-Rust decoder.",
+    },
+    // Programs
+    CapabilityEntry {
+        group: CapabilityGroup::Programs,
+        format: "ELF (32/64)",
+        level: SupportLevel::Full,
+        notes: "Headers, sections, RWX segments, and entropy.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Programs,
+        format: "PE / COFF",
+        level: SupportLevel::Full,
+        notes: "Headers, sections, RWX, entropy, and overlay extraction.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Programs,
+        format: "Mach-O (thin & fat 32/64)",
+        level: SupportLevel::Partial,
+        notes: "Load commands, segments, dylibs, UUID, and signature presence; no disassembly.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Programs,
+        format: "WebAssembly (WASM)",
+        level: SupportLevel::Partial,
+        notes: "Sections, imports, exports, and custom sections; no disassembly.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Programs,
+        format: "Java .class",
+        level: SupportLevel::Partial,
+        notes: "Version, JDK mapping, and constant pool count; no bytecode disassembly.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Programs,
+        format: "JAR",
+        level: SupportLevel::Partial,
+        notes: "Scanned as ZIP archive; no manifest parser.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Programs,
+        format: "Windows .lnk",
+        level: SupportLevel::IdentifyOnly,
+        notes: "Shortcut target and argument parsing not yet added.",
+    },
+    // Network captures
+    CapabilityEntry {
+        group: CapabilityGroup::NetworkCaptures,
+        format: "PCAP",
+        level: SupportLevel::Full,
+        notes: "L2-L4 parsing, TCP reassembly, DNS, HTTP/1.x, TLS metadata, and credential hints.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::NetworkCaptures,
+        format: "PCAPNG",
+        level: SupportLevel::Full,
+        notes: "Block parsing, TCP reassembly, DNS, HTTP/1.x, TLS metadata, and credential hints.",
+    },
+    // Media
+    CapabilityEntry {
+        group: CapabilityGroup::Media,
+        format: "WAV / AVI",
+        level: SupportLevel::Full,
+        notes: "RIFF chunks and trailing data extraction.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Media,
+        format: "FLAC / OGG / MP3",
+        level: SupportLevel::Partial,
+        notes: "Headers, ID3/Vorbis metadata, and framing; no audio decoding.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Media,
+        format: "MP4 / MOV / M4A",
+        level: SupportLevel::Partial,
+        notes: "ISOBMFF boxes and trailing data; no video or audio decoding.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Media,
+        format: "MKV / WebM",
+        level: SupportLevel::Partial,
+        notes: "EBML container structure; no video or audio decoding.",
+    },
+    // Scripts
+    CapabilityEntry {
+        group: CapabilityGroup::Scripts,
+        format: "Shell / Python / JavaScript / PowerShell",
+        level: SupportLevel::Partial,
+        notes: "Static pattern hints and generic decoding; full layered unmasking not yet added.",
+    },
+];
+
+/// Iterate capability entries belonging to a single group.
+pub fn entries_in_group(group: CapabilityGroup) -> impl Iterator<Item = &'static CapabilityEntry> {
+    CAPABILITIES.iter().filter(move |e| e.group == group)
+}
+
+/// Render the full capability registry as Markdown for `docs/CAPABILITIES.md`.
+#[must_use]
+pub fn render_capabilities_markdown() -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# What VIEWPOINT Can Scan");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Generated from the single capability registry in `crates/viewpoint-core/src/capabilities.rs`."
+    );
+    let _ = writeln!(
+        out,
+        "VIEWPOINT runs on Linux only and scans files made on any system, completely offline."
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Support levels:");
+    let _ = writeln!(
+        out,
+        "- `FULL` — full static analysis and safe extraction for this format."
+    );
+    let _ = writeln!(
+        out,
+        "- `PARTIAL` — useful static inspection with noted limitations."
+    );
+    let _ = writeln!(
+        out,
+        "- `IDENTIFY ONLY` — recognized by signature or extension; deep parsing is not implemented."
+    );
+    let _ = writeln!(out);
+
+    for group in CapabilityGroup::ALL {
+        let _ = writeln!(out, "## {}", group.heading());
+        let _ = writeln!(out);
+        let _ = writeln!(out, "| Format | Support | Notes |");
+        let _ = writeln!(out, "|---|---|---|");
+        for entry in entries_in_group(group) {
+            let _ = writeln!(
+                out,
+                "| {} | `{}` | {} |",
+                entry.format,
+                entry.level.badge(),
+                entry.notes
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn all_groups_have_entries() {
+        for group in CapabilityGroup::ALL {
+            assert!(
+                entries_in_group(group).next().is_some(),
+                "group {} should have at least one entry",
+                group.label()
+            );
+        }
+    }
+
+    #[test]
+    fn partial_entries_explain_what_is_missing() {
+        for entry in CAPABILITIES {
+            if entry.level == SupportLevel::Partial {
+                assert!(
+                    entry.notes.contains(';') || entry.notes.to_lowercase().contains("no "),
+                    "PARTIAL entry '{}' must explain what is missing: {}",
+                    entry.format,
+                    entry.notes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn docs_capabilities_md_matches_registry() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let docs_path = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("docs/CAPABILITIES.md"))
+            .expect("workspace root");
+        let actual = std::fs::read_to_string(&docs_path).expect("read docs/CAPABILITIES.md");
+        let expected = render_capabilities_markdown();
+        assert_eq!(
+            actual.trim_end(),
+            expected.trim_end(),
+            "docs/CAPABILITIES.md is out of sync with crates/viewpoint-core/src/capabilities.rs"
+        );
+    }
+}

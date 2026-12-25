@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashSet;
 use std::env;
 use std::fmt::Write as _;
@@ -258,6 +260,36 @@ fn print_doctor(width: usize, color_support: ColorSupport) {
         max_lim.max_decode_chain,
         max_lim.max_time_ms / 1000
     );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{}What VIEWPOINT Can Scan:{}",
+        theme.accent_bold, theme.reset
+    );
+    for group in viewpoint_core::capabilities::CapabilityGroup::ALL {
+        let _ = writeln!(
+            out,
+            "  {}{}{}",
+            theme.accent_bold,
+            group.heading(),
+            theme.reset
+        );
+        for entry in viewpoint_core::capabilities::entries_in_group(group) {
+            let badge_color = match entry.level {
+                viewpoint_core::capabilities::SupportLevel::Full => theme.green,
+                viewpoint_core::capabilities::SupportLevel::Partial => theme.yellow,
+                viewpoint_core::capabilities::SupportLevel::IdentifyOnly => theme.dim,
+            };
+            let _ = writeln!(
+                out,
+                "    {badge_color}[{}]{} {} — {}",
+                entry.level.badge(),
+                theme.reset,
+                entry.format,
+                entry.notes
+            );
+        }
+    }
     print!("{out}");
 }
 

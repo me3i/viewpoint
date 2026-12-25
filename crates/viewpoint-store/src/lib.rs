@@ -1,5 +1,7 @@
 //! Safe, parameterized SQLite workspace and investigation history store via `rusqlite`.
 
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};

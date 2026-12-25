@@ -51,7 +51,7 @@ viewpoint-store = { path = "crates/viewpoint-store" }
 viewpoint-tui = { path = "crates/viewpoint-tui" }
 
 [workspace.lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"

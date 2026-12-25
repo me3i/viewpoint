@@ -1,5 +1,7 @@
 //! Interactive terminal environment for VIEWPOINT built on `ratatui` + `crossterm`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -36,6 +38,7 @@ pub enum Screen {
     Investigation,
     Workspaces,
     History,
+    CanScan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,6 +421,10 @@ impl App {
                 self.reload_history();
                 self.screen = Screen::History;
             }
+            KeyCode::Char('c') => {
+                self.scroll = 0;
+                self.screen = Screen::CanScan;
+            }
             KeyCode::Char('/') if self.screen == Screen::Investigation => {
                 self.search_active = true;
                 self.search_query.clear();
@@ -428,6 +435,7 @@ impl App {
                 Screen::Browser => self.handle_browser_key(key.code),
                 Screen::Investigation => self.handle_inv_key(key.code),
                 Screen::Workspaces | Screen::History => self.handle_history_key(key.code),
+                Screen::CanScan => self.handle_can_scan_key(key.code),
             },
         }
     }
@@ -474,6 +482,18 @@ impl App {
                 }
             }
             KeyCode::Esc => self.screen = Screen::Home,
+            _ => {}
+        }
+    }
+
+    fn handle_can_scan_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => self.screen = Screen::Home,
+            KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll = self.scroll.saturating_add(1),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10),
+            KeyCode::Home => self.scroll = 0,
             _ => {}
         }
     }
@@ -842,6 +862,7 @@ impl App {
                 Screen::Investigation => "INVESTIGATION",
                 Screen::Workspaces => "WORKSPACES",
                 Screen::History => "HISTORY",
+                Screen::CanScan => "CAN SCAN",
             };
             let header_line = if w < 46 {
                 Line::from(vec![
@@ -866,6 +887,7 @@ impl App {
                 Screen::Investigation => self.render_investigation(frame, chunks[1]),
                 Screen::Workspaces => self.render_workspaces(frame, chunks[1]),
                 Screen::History => self.render_history(frame, chunks[1]),
+                Screen::CanScan => self.render_can_scan(frame, chunks[1]),
             }
 
             let footer = Paragraph::new(Span::styled(clip_plain(&footer_text, w), footer_style));
@@ -883,11 +905,11 @@ impl App {
         match self.screen {
             Screen::Home | Screen::Browser => {
                 if width < 55 {
-                    " Enter open  . hidden  ? help  q quit"
+                    " Enter open  c can scan  ? help  q quit"
                 } else if width < 78 {
-                    " Up/Down move  Enter open  . hidden  y hist  ? help  q quit"
+                    " Enter open  c can scan  y hist  ? help  q quit"
                 } else {
-                    " Up/Down move   Enter open   . hidden   w workspaces   y history   ? help   q quit"
+                    " Enter open  c can scan  . hidden  w workspaces  y history  ? help  q quit"
                 }
             }
             Screen::Investigation => {
@@ -899,16 +921,23 @@ impl App {
             }
             Screen::Workspaces => {
                 if width < 50 {
-                    " b browse  y hist  h home  ? help  q"
+                    " b browse  c can scan  h home  ? help"
                 } else {
-                    " b browse   y history   h home   ? help   q quit"
+                    " b browse   c can scan   y history   h home   ? help   q quit"
                 }
             }
             Screen::History => {
                 if width < 50 {
-                    " Enter open  h home  ? help  q quit"
+                    " Enter open  c can scan  h home  q quit"
                 } else {
-                    " Up/Down move   Enter open   h home   ? help   q quit"
+                    " Up/Down move   Enter open   c can scan   h home   ? help   q quit"
+                }
+            }
+            Screen::CanScan => {
+                if width < 50 {
+                    " Up/Down scroll  h home  q quit"
+                } else {
+                    " Up/Down/PgUp/PgDn scroll   h home   b browse   ? help   q quit"
                 }
             }
         }
@@ -959,6 +988,46 @@ impl App {
         let banner = Paragraph::new(banner_lines);
         frame.render_widget(banner, chunks[0]);
         self.render_browser(frame, chunks[1]);
+    }
+
+    fn render_can_scan(&self, frame: &mut Frame<'_>, area: Rect) {
+        use viewpoint_core::capabilities::{CapabilityGroup, SupportLevel, entries_in_group};
+
+        let mut lines = Vec::new();
+        lines.push(Line::from(Span::styled(
+            "  Offline static analysis — runs on Linux, scans files made on any system.",
+            self.dim_style(),
+        )));
+        lines.push(Line::from(""));
+        for group in CapabilityGroup::ALL {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", group.heading()),
+                self.accent_style(),
+            )));
+            for entry in entries_in_group(group) {
+                let badge_style = match entry.level {
+                    SupportLevel::Full => self.green_style(),
+                    SupportLevel::Partial => self.yellow_style(),
+                    SupportLevel::IdentifyOnly => self.dim_style(),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("    [{:<13}] ", entry.level.badge()), badge_style),
+                    Span::styled(entry.format, self.text_style()),
+                    Span::styled(" — ", self.dim_style()),
+                    Span::styled(entry.notes, self.dim_style()),
+                ]));
+            }
+            lines.push(Line::from(""));
+        }
+
+        let inner_h = area.height.saturating_sub(2) as usize;
+        let max_scroll = lines.len().saturating_sub(inner_h);
+        let scroll = self.scroll.min(max_scroll) as u16;
+        let widget = Paragraph::new(lines)
+            .block(self.rounded_block(" CAN SCAN "))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0));
+        frame.render_widget(widget, area);
     }
 
     fn render_workspaces(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -2064,6 +2133,28 @@ mod tests {
         assert!(hist_text.contains("sample_hist.bin"));
 
         let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn can_scan_screen_opens_from_home_and_renders_groups() {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::new(None, InvestigationMode::Default);
+
+        terminal.draw(|f| app.render(f)).expect("draw home");
+        let home_text = buffer_text(&terminal);
+        assert!(
+            home_text.to_lowercase().contains("can scan"),
+            "home screen should advertise CAN SCAN entry: {home_text}"
+        );
+
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('c')));
+        assert_eq!(app.screen, Screen::CanScan);
+        terminal.draw(|f| app.render(f)).expect("draw can scan");
+        let text = buffer_text(&terminal);
+        assert!(text.contains("CAN SCAN"));
+        assert!(text.contains("Images"));
+        assert!(text.contains("FULL"));
     }
 
     #[test]

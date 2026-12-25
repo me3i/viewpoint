@@ -1,5 +1,7 @@
 //! Report generators (JSON, Markdown, self-contained HTML) and safe artifact exporter.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;

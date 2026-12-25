@@ -1,46 +1,88 @@
-# VIEWPOINT Capabilities Matrix
+# What VIEWPOINT Can Scan
 
-Legend: `yes` = implemented & directly tested, `partial` = subset implemented or only partially tested, `header` = header/structure/CRC parsed (decompression requires an offline codec crate not in cache), `no` = not implemented.
+Generated from the single capability registry in `crates/viewpoint-core/src/capabilities.rs`.
+VIEWPOINT runs on Linux only and scans files made on any system, completely offline.
 
-*Audited against source code, `SPEC.md`, and live binary/tests (2026-12-24).*
+Support levels:
+- `FULL` — full static analysis and safe extraction for this format.
+- `PARTIAL` — useful static inspection with noted limitations.
+- `IDENTIFY ONLY` — recognized by signature or extension; deep parsing is not implemented.
 
-| Category | Format | Identify | Parse | Extract | Decode | Stage |
-|---|---|---|---|---|---|---|
-| Core | Hashes (CRC32, MD5, SHA-1, SHA-256, SHA-512, SHA3-256, BLAKE2b-256, BLAKE3, HMAC-SHA256) | yes | n/a | n/a | n/a | 1–2 |
-| Core | Entropy & entropy profile | n/a | yes | n/a | n/a | 1 |
-| Core | Strings (ASCII, UTF-16LE/BE, odd-aligned; 8 MiB / 32 MiB `--deep`) & indicators | n/a | yes | yes | n/a | 1 |
-| Core | Recursive engine loop, dedup, SHA-256 cycle detection | n/a | n/a | yes | yes | 1 |
-| Image | PNG | yes | yes (zTXt/iTXt/pHYs/tIME/CRC) | yes (iCCP/eXIf/LSB plane 0) | yes (zlib) | 1 |
-| Image | JPEG | yes | yes (SOF/SOS byte-stuffing/RST/EXIF/XMP/COM) | yes (trailing/COM/XMP) | n/a | 1 |
-| Image | GIF, BMP, TIFF, WebP | yes | yes | yes (comments, trailing 8 MiB/32 MiB `--deep`, BMP/TIFF LSB) | n/a | 3 |
-| Image | ICO, PSD | yes | yes (icon entries/dimensions, PSD header) | n/a | n/a | 3 |
-| Image | AVIF, HEIC | yes | yes (ISOBMFF box structure via `media`) | yes (trailing) | n/a | 3 |
-| Image | SVG | yes | yes (via XML/script analyzers) | n/a | n/a | 3 |
-| Image | RAW | no | no | no | no | 3 |
-| Decode | Base64, Base64URL, Base32, Hex, Binary, URL, HTML, Unicode/UTF-8 escapes, ROT13, ROT47, Caesar, Morse, Zlib/Deflate/Gzip (8 MiB/32 MiB `--deep`; text 4 MiB/16 MiB `--deep`) | n/a | yes | yes | yes | 1 |
-| Discovery | Embedded signature carving (PNG, PDF, ZIP, GZIP, ELF, SQLite, GIF, 7z, XZ; 8 MiB/32 MiB `--deep`) | yes | n/a | yes (bounded end markers) | n/a | 1 |
-| Archive | ZIP | yes | yes (Central Directory, data descriptors, fallback) | yes (bounded 8 MiB/32 MiB `--deep`) | yes | 2 |
-| Archive | TAR, GZIP | yes | yes | yes (bounded 8 MiB/32 MiB `--deep`) | yes | 2 |
-| Archive | Zstandard (Zstd) | yes | yes (frames/blocks/dict/checksum) | yes (bounded, 8 MiB/32 MiB `--deep`, 16 MiB window, 100x ratio) | yes (`ruzstd` + Raw/RLE) | 3 |
-| Archive | BZIP2 | yes | yes (block size, block/EOS magic, CRC32) | yes (bounded, 8 MiB/32 MiB `--deep`, 100x ratio) | yes (`bzip2-rs`) | 3 |
-| Archive | XZ | yes | yes (header/footer CRC32, flags, index) | yes (bounded, 8 MiB/32 MiB `--deep`, 100x ratio) | yes (`lzma-rs`) | 3 |
-| Archive | 7z | yes | yes (start/next CRC32, 7zAES flag, UTF-16LE names) | yes (bounded, 8 MiB/32 MiB `--deep`, 64 MiB mem, 256 entries, traversal check) | yes (`sevenz-rust2`) | 3 |
-| Archive | CAB | yes | yes (version/folders/files/flags) | yes (bounded, 8 MiB/32 MiB `--deep`, 256 entries, traversal check) | yes (`cab`, MSZIP/LZX/None) | 3 |
-| Archive | RAR | yes | header (RAR4/5 sig) | no | no (proprietary; no safe pure-Rust unrar crate) | 3 |
-| Binary | ELF32 / ELF64, PE/COFF | yes | yes (sections, RWX, entropy) | yes (PE overlay) | n/a | 2 |
-| Binary | Mach-O (thin 32/64 LE/BE & fat/universal 32/64) | yes | yes (load commands, segments, RWX, dylibs, UUID, code sig, FairPlay) | n/a | n/a | 3 |
-| Binary | WebAssembly (WASM) | yes | yes (sections, imports, exports, custom, LEB128) | n/a | n/a | 3 |
-| Binary | Java `.class` | yes | yes (version, JDK mapping, constant pool count) | n/a | n/a | 3 |
-| Binary | JAR | partial (as ZIP) | partial (via ZIP analyzer; no manifest parser) | yes (ZIP entries) | n/a | 3 |
-| Document | PDF | yes | yes (`/FlateDecode`, `/OpenAction`, `/AA`, `/JS`) | yes | yes (zlib) | 2 |
-| Document | Office (DOCX, XLSX, PPTX, ODT), EPUB | yes | yes (metadata, macros, external rels, manifest) | yes (ZIP entries, text preview) | n/a | 3 |
-| Document | JSON (8 MiB/32 MiB `--deep`), XML, HTML | yes | yes | n/a | n/a | 3 |
-| Document | RTF, Markdown, YAML, CSV | no | no (generic text fallback only) | n/a | n/a | 3 |
-| Crypto | Hash ID, JWT, PEM key, single & repeating-key XOR (`--deep`) | n/a | yes | yes | yes | 2 |
-| Network | PCAP, PCAPNG | yes | yes (L2-L4, TCP reassembly, DNS, HTTP/1.x, TLS, creds) | yes (HTTP/multipart) | n/a | 3 |
-| Media | WAV, AVI, FLAC, OGG, MP3, MP4, MOV, M4A, MKV, WebM | yes | yes (chunks/boxes/headers/ID3/Vorbis/EBML) | yes (RIFF/ISOBMFF trailing) | n/a | 3 |
-| Data | SQLite 3 | yes | yes (header metadata, 64k page size) | n/a | n/a | 3 |
-| Code | Static script analysis (shebangs, exec/eval/shell/PS hints) | yes | yes (static only) | n/a | n/a | 3 |
-| Storage | SQLite workspaces & history (`viewpoint-store`) | n/a | yes | yes | n/a | 2 |
-| Reports | JSON, Markdown, self-contained HTML | n/a | n/a | yes | n/a | 1 |
-| TUI | Home, Browser, Overview, Structure, Metadata, Contents, Decode, Findings, Hex, Report, Workspaces, History | n/a | yes (ratatui+crossterm, 80×24 PTY verified) | n/a | n/a | 1–2 |
+## Images
+
+| Format | Support | Notes |
+|---|---|---|
+| PNG | `FULL` | Chunks, metadata, zlib text, ICC/EXIF, CRC checks, and LSB extraction. |
+| JPEG | `FULL` | Segments, EXIF, XMP, comments, scan framing, and trailing data. |
+| GIF | `FULL` | Header, comments, and trailing data carving. |
+| BMP | `FULL` | Header, LSB extraction, and trailing data. |
+| TIFF | `FULL` | Header, byte order, and LSB extraction. |
+| WebP | `FULL` | RIFF/WebP chunks and trailing data. |
+| AVIF / HEIC | `PARTIAL` | Container boxes and trailing data; no pixel decoding. |
+| ICO / PSD | `PARTIAL` | Header and icon entries only; no image or layer decoding. |
+| SVG | `PARTIAL` | Scanned as XML/script text; no rendering. |
+| RAW | `IDENTIFY ONLY` | Camera RAW decoding is not implemented. |
+
+## Documents
+
+| Format | Support | Notes |
+|---|---|---|
+| PDF | `FULL` | Structure, FlateDecode streams, JS/OpenAction/AA, and embedded files. |
+| Office (DOCX, XLSX, PPTX, ODT, EPUB) | `PARTIAL` | ZIP structure, metadata, text preview, and external links; VBA macro extraction not yet added. |
+| JSON / XML / HTML | `FULL` | Structural parsing and embedded content inspection. |
+| SQLite 3 | `PARTIAL` | Header metadata only; table rows are not dumped. |
+| RTF / Markdown / YAML / CSV | `IDENTIFY ONLY` | Generic text fallback only. |
+
+## Email
+
+| Format | Support | Notes |
+|---|---|---|
+| EML | `IDENTIFY ONLY` | Header, link, and attachment scanning not yet added. |
+
+## Archives
+
+| Format | Support | Notes |
+|---|---|---|
+| ZIP | `FULL` | Central directory, data descriptors, bounded extraction, and recursive scanning. |
+| TAR | `FULL` | Bounded entry extraction and recursive scanning. |
+| GZIP | `FULL` | Bounded decompression and recursive scanning. |
+| BZIP2 | `FULL` | Bounded decompression with CRC32 and bomb guard. |
+| XZ | `FULL` | Bounded decompression with CRC32 and bomb guard. |
+| Zstandard (Zstd) | `FULL` | Bounded decompression with checksum and bomb guard. |
+| 7z | `FULL` | Bounded decompression, entry listing, and encryption detection. |
+| CAB | `FULL` | Bounded extraction (MSZIP/LZX/None) and traversal checks. |
+| RAR (RAR4/RAR5) | `IDENTIFY ONLY` | Signature only; proprietary format has no pure-Rust decoder. |
+
+## Programs
+
+| Format | Support | Notes |
+|---|---|---|
+| ELF (32/64) | `FULL` | Headers, sections, RWX segments, and entropy. |
+| PE / COFF | `FULL` | Headers, sections, RWX, entropy, and overlay extraction. |
+| Mach-O (thin & fat 32/64) | `PARTIAL` | Load commands, segments, dylibs, UUID, and signature presence; no disassembly. |
+| WebAssembly (WASM) | `PARTIAL` | Sections, imports, exports, and custom sections; no disassembly. |
+| Java .class | `PARTIAL` | Version, JDK mapping, and constant pool count; no bytecode disassembly. |
+| JAR | `PARTIAL` | Scanned as ZIP archive; no manifest parser. |
+| Windows .lnk | `IDENTIFY ONLY` | Shortcut target and argument parsing not yet added. |
+
+## Network captures
+
+| Format | Support | Notes |
+|---|---|---|
+| PCAP | `FULL` | L2-L4 parsing, TCP reassembly, DNS, HTTP/1.x, TLS metadata, and credential hints. |
+| PCAPNG | `FULL` | Block parsing, TCP reassembly, DNS, HTTP/1.x, TLS metadata, and credential hints. |
+
+## Media
+
+| Format | Support | Notes |
+|---|---|---|
+| WAV / AVI | `FULL` | RIFF chunks and trailing data extraction. |
+| FLAC / OGG / MP3 | `PARTIAL` | Headers, ID3/Vorbis metadata, and framing; no audio decoding. |
+| MP4 / MOV / M4A | `PARTIAL` | ISOBMFF boxes and trailing data; no video or audio decoding. |
+| MKV / WebM | `PARTIAL` | EBML container structure; no video or audio decoding. |
+
+## Scripts
+
+| Format | Support | Notes |
+|---|---|---|
+| Shell / Python / JavaScript / PowerShell | `PARTIAL` | Static pattern hints and generic decoding; full layered unmasking not yet added. |
