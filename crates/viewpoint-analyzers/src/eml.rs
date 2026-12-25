@@ -89,7 +89,7 @@ impl Analyzer for EmlAnalyzer {
         let from_domain = get_header(&headers, "from").and_then(extract_email_domain);
         let reply_domain = get_header(&headers, "reply-to").and_then(extract_email_domain);
         if let (Some(fd), Some(rd)) = (&from_domain, &reply_domain)
-            && fd != rd
+            && !same_org_domain(fd, rd)
         {
             out.findings.push(FindingDraft {
                 title: "Email Reply-To domain differs from From domain".to_string(),
@@ -193,6 +193,20 @@ fn extract_param(header_val: &str, param: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn same_org_domain(a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('.').to_ascii_lowercase();
+    let b = b.trim_end_matches('.').to_ascii_lowercase();
+    if a == b {
+        return true;
+    }
+    let a_labels: Vec<&str> = a.split('.').collect();
+    let b_labels: Vec<&str> = b.split('.').collect();
+    if a_labels.len() >= 2 && b_labels.len() >= 2 {
+        return a_labels[a_labels.len() - 2..] == b_labels[b_labels.len() - 2..];
+    }
+    false
 }
 
 fn extract_email_domain(header_val: &str) -> Option<String> {
