@@ -1445,6 +1445,75 @@ fn analyze_7z(
     }
 }
 
+/// Decrypt and extract entries from a password-protected 7z archive using a caller-supplied
+/// password. Enforces entry count, path traversal, bomb ratio, and size limits.
+pub fn extract_encrypted_7z_entries(
+    data: &[u8],
+    password: &str,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let pw = sevenz_rust2::Password::from(password);
+    let mut reader =
+        sevenz_rust2::ArchiveReader::new_with_memory_limit(Cursor::new(data), pw, MAX_7Z_MEMORY_KB)
+            .map_err(|e| format!("failed to open 7z archive: {e}"))?;
+    let mut out = Vec::new();
+    let mut total_extracted = 0usize;
+    let mut entry_count = 0usize;
+    let mut err_msg: Option<String> = None;
+    let res = reader.for_each_entries(|entry, r| {
+        if entry.is_directory() {
+            return Ok(true);
+        }
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            err_msg = Some(format!("7z entry limit reached ({MAX_ARCHIVE_ENTRIES})."));
+            return Ok(false);
+        }
+        let entry_name = entry.name().to_string();
+        if is_traversal_path(&entry_name) {
+            return Ok(true);
+        }
+        if total_extracted >= MAX_TOTAL_EXTRACT_DEEP {
+            err_msg = Some(format!(
+                "7z total extraction limit reached ({MAX_TOTAL_EXTRACT_DEEP} bytes)."
+            ));
+            return Ok(false);
+        }
+        let max_this = MAX_DECOMPRESS_DEEP.min(MAX_TOTAL_EXTRACT_DEEP - total_extracted);
+        match read_bounded(r, data.len(), max_this) {
+            Ok(bytes) => {
+                total_extracted = total_extracted.saturating_add(bytes.len());
+                let safe_leaf = entry_name.rsplit(['/', '\\']).next().unwrap_or("entry");
+                out.push((safe_leaf.to_string(), bytes));
+            }
+            Err(BoundedError::SizeLimit(limit)) => {
+                err_msg = Some(format!("7z entry exceeded {limit}-byte safety limit."));
+                return Ok(false);
+            }
+            Err(BoundedError::BombRatio { ratio, .. }) => {
+                err_msg = Some(format!(
+                    "7z entry stopped at bomb ratio limit ({ratio}x >= {MAX_BOMB_RATIO}x)."
+                ));
+                return Ok(false);
+            }
+            Err(BoundedError::Io(msg)) => {
+                err_msg = Some(format!("failed to decrypt/extract '{entry_name}': {msg}"));
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    });
+    if let Some(msg) = err_msg {
+        return Err(msg);
+    }
+    if let Err(e) = res {
+        return Err(format!("7z decryption failed: {e}"));
+    }
+    if out.is_empty() {
+        return Err("no files extracted (wrong password or empty archive)".to_string());
+    }
+    Ok(out)
+}
+
 fn extract_7z_names(hdr: &[u8], base_off: u64, out: &mut AnalyzerOutput) {
     // Only scan inside a kFilesInfo (0x05) section after the kHeader (0x01) marker
     // to avoid false hits from arbitrary 0x11 bytes in unrelated header fields.
@@ -1715,5 +1784,11 @@ mod tests {
                 .iter()
                 .any(|f| f.severity >= Severity::High)
         );
+    }
+
+    #[test]
+    fn encrypted_7z_extractor_rejects_empty_and_bad_data() {
+        assert!(extract_encrypted_7z_entries(&[], "pw").is_err());
+        assert!(extract_encrypted_7z_entries(b"not a 7z file", "pw").is_err());
     }
 }

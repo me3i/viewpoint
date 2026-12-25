@@ -376,8 +376,29 @@ fn find_best_single_byte_xor(data: &[u8]) -> Option<(u8, i32, Vec<u8>)> {
         }
         let decoded: Vec<u8> = data.iter().map(|&b| b ^ key).collect();
         let upper = String::from_utf8_lossy(&decoded).to_ascii_uppercase();
+        let has_flag = contains_known_flag_prefix(&upper);
+        if data.len() >= 24 && !has_flag {
+            let mut counts = [0usize; 128];
+            let mut distinct = 0usize;
+            let mut max_count = 0usize;
+            for &b in &decoded {
+                if b < 128 {
+                    let c = &mut counts[b as usize];
+                    if *c == 0 {
+                        distinct += 1;
+                    }
+                    *c += 1;
+                    if *c > max_count {
+                        max_count = *c;
+                    }
+                }
+            }
+            if distinct < 8 || max_count * 2 > decoded.len() {
+                continue;
+            }
+        }
         let mut score = (printable * 100 / data.len()) as i32 + (spaces.min(20) as i32 * 2);
-        if contains_known_flag_prefix(&upper) {
+        if has_flag {
             score += 40;
         } else if upper.contains("HTTP") {
             score += 5;
@@ -649,6 +670,39 @@ mod tests {
         assert!(
             !out.extracted.iter().any(|e| e.name.contains(".xor_0x")),
             "clean PDF must not trigger xor_0x extraction"
+        );
+    }
+
+    #[test]
+    fn zlib_zero_bomb_does_not_trigger_xor_false_positive() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![0u8; 10 * 1024 * 1024]).unwrap();
+        let bomb = enc.finish().unwrap();
+
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&bomb, "zlib_bomb_10mib.bin");
+        let limits = Limits::for_mode(InvestigationMode::Deep);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "zlib_bomb_10mib.bin",
+            data: &bomb,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Deep,
+            limits: &limits,
+        };
+        let out = CryptoAnalyzer.analyze(&ctx);
+        assert!(
+            !out.findings
+                .iter()
+                .any(|f| f.title.to_ascii_lowercase().contains("xor")),
+            "zlib zero bomb must not trigger false XOR candidate: {:?}",
+            out.findings
         );
     }
 

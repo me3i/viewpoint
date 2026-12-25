@@ -461,6 +461,12 @@ fn decompress_ppt_ole_stg(payload: &[u8]) -> Result<Vec<u8>, &'static str> {
             }
             Ok(n) => {
                 out.extend_from_slice(&buf[..n]);
+                if out.len() >= 1024 * 1024 {
+                    let comp_len = payload[4..].len().max(1) as u64;
+                    if (out.len() as u64) / comp_len >= crate::decode::MAX_DECOMPRESS_BOMB_RATIO {
+                        return Err("decompression bomb ratio exceeded");
+                    }
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 if out.len() >= declared_len && declared_len >= 512 && out.starts_with(&OLE_MAGIC) {
@@ -709,12 +715,14 @@ fn parse_ole10_native(stream: &[u8]) -> Option<(String, Vec<u8>)> {
         return None;
     }
     pos += 4; // flags2 (typically 0x00000002)
-    let temp_len = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
+    let temp_len =
+        u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
     pos = pos.checked_add(4)?.checked_add(temp_len)?;
     if pos + 4 > body.len() {
         return None;
     }
-    let data_len = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
+    let data_len =
+        u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
     pos += 4;
     let payload = body.get(pos..pos.checked_add(data_len)?)?;
     if payload.is_empty() || payload.len() > MAX_VBA_OUT_BYTES * 8 {

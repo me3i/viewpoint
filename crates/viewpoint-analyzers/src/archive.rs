@@ -7,7 +7,7 @@ use viewpoint_core::{
 };
 
 use crate::archive_ext;
-use crate::decode::bounded_deflate;
+use crate::decode::{DecompressResult, bounded_deflate_checked, bounded_read_checked};
 
 const MAX_ARCHIVE_ENTRIES: usize = 256;
 const MAX_ENTRY_EXTRACT_DEFAULT: usize = 8 * 1024 * 1024;
@@ -215,49 +215,68 @@ fn analyze_zip_central_dir(
                 });
             } else {
                 match archive.by_index(i) {
-                    Ok(entry) => {
-                        let mut buf = Vec::new();
-                        let cap = (max_entry as u64).saturating_add(1);
-                        match entry.take(cap).read_to_end(&mut buf) {
-                            Ok(_) => {
-                                if buf.len() > max_entry {
-                                    out.unresolved.push(UnresolvedDraft {
-                                        reason: format!(
-                                            "ZIP entry '{entry_name}' exceeded {} MiB extraction limit{deep_hint}",
-                                            max_entry / (1024 * 1024)
-                                        ),
-                                        offset: Some(header_off),
-                                        limit_hit: true,
-                                    });
-                                } else {
-                                    total_extracted = total_extracted.saturating_add(buf.len());
-                                    let safe_name = sanitize_entry(&entry_name);
-                                    out.extracted.push(ExtractedArtifact {
-                                        name: format!("{root_name}.{safe_name}"),
-                                        data: buf,
-                                        step: TransformationStep {
-                                            method: format!("zip_extract_{method}"),
-                                            detail: format!(
-                                                "ZIP entry '{entry_name}' (central directory)"
-                                            ),
-                                            offset: Some(header_off),
-                                            length: Some(comp_size),
-                                        },
-                                        is_decode_step: false,
-                                    });
-                                }
-                            }
-                            Err(e) => {
-                                out.unresolved.push(UnresolvedDraft {
+                    Ok(entry) => match bounded_read_checked(entry, comp_size as usize, max_entry) {
+                        DecompressResult::Ok(buf) => {
+                            total_extracted = total_extracted.saturating_add(buf.len());
+                            let safe_name = sanitize_entry(&entry_name);
+                            out.extracted.push(ExtractedArtifact {
+                                name: format!("{root_name}.{safe_name}"),
+                                data: buf,
+                                step: TransformationStep {
+                                    method: format!("zip_extract_{method}"),
+                                    detail: format!("ZIP entry '{entry_name}' (central directory)"),
+                                    offset: Some(header_off),
+                                    length: Some(comp_size),
+                                },
+                                is_decode_step: false,
+                            });
+                        }
+                        DecompressResult::BombRatio {
+                            expanded,
+                            compressed,
+                            ratio,
+                        } => {
+                            out.findings.push(FindingDraft {
+                                    title: "Potential ZIP decompression bomb".to_string(),
+                                    category: "archive_security".to_string(),
+                                    severity: Severity::High,
+                                    confidence: Confidence::Confirmed,
+                                    status: EvidenceStatus::Confirmed,
+                                    description: format!(
+                                        "Entry '{entry_name}' stopped after expanding {compressed} bytes to {expanded} bytes (ratio {ratio}x >= {MAX_BOMB_RATIO}x)."
+                                    ),
+                                    evidence: format!("ratio={ratio}:1"),
+                                    offset: Some(header_off),
+                                    extraction_hint: None,
+                                });
+                            out.unresolved.push(UnresolvedDraft {
                                     reason: format!(
-                                        "ZIP entry '{entry_name}' ({method}) could not be decompressed: {e}"
+                                        "ZIP entry '{entry_name}' stopped at bomb ratio limit ({ratio}x)."
                                     ),
                                     offset: Some(header_off),
-                                    limit_hit: false,
+                                    limit_hit: true,
                                 });
-                            }
                         }
-                    }
+                        DecompressResult::LimitHit => {
+                            out.unresolved.push(UnresolvedDraft {
+                                    reason: format!(
+                                        "ZIP entry '{entry_name}' exceeded {} MiB extraction limit{deep_hint}",
+                                        max_entry / (1024 * 1024)
+                                    ),
+                                    offset: Some(header_off),
+                                    limit_hit: true,
+                                });
+                        }
+                        DecompressResult::Invalid => {
+                            out.unresolved.push(UnresolvedDraft {
+                                reason: format!(
+                                    "ZIP entry '{entry_name}' ({method}) could not be decompressed"
+                                ),
+                                offset: Some(header_off),
+                                limit_hit: false,
+                            });
+                        }
+                    },
                     Err(e) => {
                         out.unresolved.push(UnresolvedDraft {
                             reason: format!(
@@ -478,26 +497,65 @@ fn analyze_zip_local_headers(
                     limit_hit: true,
                 });
             } else {
-                let extracted_opt = match method {
-                    0 => Some(payload.to_vec()),
-                    8 => bounded_deflate(payload, max_entry),
-                    _ => None,
+                let extracted_res = match method {
+                    0 => DecompressResult::Ok(payload.to_vec()),
+                    8 => bounded_deflate_checked(payload, max_entry),
+                    _ => DecompressResult::Invalid,
                 };
-                if let Some(bytes) = extracted_opt {
-                    total_extracted = total_extracted.saturating_add(bytes.len());
-                    let safe_name = sanitize_entry(&entry_name);
-                    let child_name = format!("{root_name}.{safe_name}");
-                    out.extracted.push(ExtractedArtifact {
-                        name: child_name,
-                        data: bytes,
-                        step: TransformationStep {
-                            method: format!("zip_extract_m{method}"),
-                            detail: format!("ZIP entry '{entry_name}'"),
+                match extracted_res {
+                    DecompressResult::Ok(bytes) => {
+                        total_extracted = total_extracted.saturating_add(bytes.len());
+                        let safe_name = sanitize_entry(&entry_name);
+                        let child_name = format!("{root_name}.{safe_name}");
+                        out.extracted.push(ExtractedArtifact {
+                            name: child_name,
+                            data: bytes,
+                            step: TransformationStep {
+                                method: format!("zip_extract_m{method}"),
+                                detail: format!("ZIP entry '{entry_name}'"),
+                                offset: Some(off as u64),
+                                length: Some(comp_size as u64),
+                            },
+                            is_decode_step: false,
+                        });
+                    }
+                    DecompressResult::BombRatio {
+                        expanded,
+                        compressed,
+                        ratio,
+                    } => {
+                        out.findings.push(FindingDraft {
+                            title: "Potential ZIP decompression bomb".to_string(),
+                            category: "archive_security".to_string(),
+                            severity: Severity::High,
+                            confidence: Confidence::Confirmed,
+                            status: EvidenceStatus::Confirmed,
+                            description: format!(
+                                "Entry '{entry_name}' stopped after expanding {compressed} bytes to {expanded} bytes (ratio {ratio}x >= {MAX_BOMB_RATIO}x)."
+                            ),
+                            evidence: format!("ratio={ratio}:1"),
                             offset: Some(off as u64),
-                            length: Some(comp_size as u64),
-                        },
-                        is_decode_step: false,
-                    });
+                            extraction_hint: None,
+                        });
+                        out.unresolved.push(UnresolvedDraft {
+                            reason: format!(
+                                "ZIP entry '{entry_name}' stopped at bomb ratio limit ({ratio}x)."
+                            ),
+                            offset: Some(off as u64),
+                            limit_hit: true,
+                        });
+                    }
+                    DecompressResult::LimitHit => {
+                        out.unresolved.push(UnresolvedDraft {
+                            reason: format!(
+                                "ZIP entry '{entry_name}' exceeded {} MiB extraction limit{deep_hint}",
+                                max_entry / (1024 * 1024)
+                            ),
+                            offset: Some(off as u64),
+                            limit_hit: true,
+                        });
+                    }
+                    DecompressResult::Invalid => {}
                 }
             }
         }

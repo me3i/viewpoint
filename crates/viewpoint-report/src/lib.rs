@@ -28,7 +28,10 @@ pub enum ReportError {
 pub fn render_json(report: &InvestigationReport) -> Result<String, ReportError> {
     let mut val = serde_json::to_value(report)?;
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("verdict".to_string(), serde_json::to_value(compute_verdict(report))?);
+        obj.insert(
+            "verdict".to_string(),
+            serde_json::to_value(compute_verdict(report))?,
+        );
     }
     Ok(serde_json::to_string_pretty(&val)?)
 }

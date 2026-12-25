@@ -6,7 +6,7 @@ use viewpoint_core::{
     FindingDraft, MetadataEntry, Severity, TransformationStep, UnresolvedDraft,
 };
 
-use crate::decode::bounded_zlib;
+use crate::decode::{DecompressResult, MAX_DECOMPRESS_BOMB_RATIO, bounded_zlib_checked};
 
 const MAX_PDF_STREAMS: usize = 32;
 const MAX_PDF_INFLATE: usize = 4 * 1024 * 1024;
@@ -129,25 +129,64 @@ impl Analyzer for PdfAnalyzer {
                 || find_pdf_name(header_window, b"/Fl").is_some();
             let is_objstm = find_pdf_name(header_window, b"/ObjStm").is_some();
 
-            if has_flate
-                && raw.len() >= 6
-                && let Some(inflated) = bounded_zlib(raw, MAX_PDF_INFLATE)
-                && !inflated.is_empty()
-            {
-                if is_objstm {
-                    objstm_texts.push(inflated.clone());
+            if has_flate && raw.len() >= 6 {
+                match bounded_zlib_checked(raw, MAX_PDF_INFLATE) {
+                    DecompressResult::Ok(inflated) if !inflated.is_empty() => {
+                        if is_objstm {
+                            objstm_texts.push(inflated.clone());
+                        }
+                        out.extracted.push(ExtractedArtifact {
+                            name: format!("{}.stream_{streams}", ctx.name),
+                            data: inflated,
+                            step: TransformationStep {
+                                method: "pdf_flate_stream".to_string(),
+                                detail: format!("Inflated PDF stream #{streams} at offset {pos}"),
+                                offset: Some(start as u64),
+                                length: Some(raw.len() as u64),
+                            },
+                            is_decode_step: true,
+                        });
+                    }
+                    DecompressResult::BombRatio {
+                        expanded,
+                        compressed,
+                        ratio,
+                    } => {
+                        out.findings.push(FindingDraft {
+                            title: "Potential PDF FlateDecode decompression bomb".to_string(),
+                            category: "archive_security".to_string(),
+                            severity: Severity::High,
+                            confidence: Confidence::Confirmed,
+                            status: EvidenceStatus::Confirmed,
+                            description: format!(
+                                "PDF stream #{streams} stopped after expanding {compressed} bytes to {expanded} bytes (ratio {ratio}x >= {MAX_DECOMPRESS_BOMB_RATIO}x)."
+                            ),
+                            evidence: format!(
+                                "compressed={compressed}, expanded={expanded}, ratio={ratio}x"
+                            ),
+                            offset: Some(start as u64),
+                            extraction_hint: None,
+                        });
+                        out.unresolved.push(UnresolvedDraft {
+                            reason: format!(
+                                "PDF FlateDecode stream #{streams} stopped at bomb ratio limit ({ratio}x)."
+                            ),
+                            offset: Some(start as u64),
+                            limit_hit: true,
+                        });
+                    }
+                    DecompressResult::LimitHit => {
+                        out.unresolved.push(UnresolvedDraft {
+                            reason: format!(
+                                "PDF FlateDecode stream #{streams} exceeded {} MiB decompression limit.",
+                                MAX_PDF_INFLATE / (1024 * 1024)
+                            ),
+                            offset: Some(start as u64),
+                            limit_hit: true,
+                        });
+                    }
+                    DecompressResult::Ok(_) | DecompressResult::Invalid => {}
                 }
-                out.extracted.push(ExtractedArtifact {
-                    name: format!("{}.stream_{streams}", ctx.name),
-                    data: inflated,
-                    step: TransformationStep {
-                        method: "pdf_flate_stream".to_string(),
-                        detail: format!("Inflated PDF stream #{streams} at offset {pos}"),
-                        offset: Some(start as u64),
-                        length: Some(raw.len() as u64),
-                    },
-                    is_decode_step: true,
-                });
             }
 
             streams += 1;

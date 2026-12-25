@@ -370,6 +370,58 @@ fn run_investigate(
         let mut pw_bytes = std::mem::take(&mut password).into_bytes();
         pw_bytes.fill(0);
     }
+    // Same hidden-input, never-stored, never-logged password prompt for encrypted 7z archives.
+    if out != Some("-")
+        && io::stdin().is_terminal()
+        && io::stderr().is_terminal()
+        && report
+            .unresolved
+            .iter()
+            .any(|u| u.reason.to_ascii_lowercase().contains("encrypted 7z"))
+        && let Some(mut password) =
+            prompt_password_hidden("Encrypted 7z detected. Password (Enter to skip): ")
+    {
+        if !password.is_empty()
+            && fs::metadata(&path)
+                .map(|m| m.len() <= Limits::for_mode(mode).max_artifact_bytes)
+                .unwrap_or(false)
+            && let Ok(raw) = fs::read(&path)
+        {
+            match viewpoint_analyzers::archive_ext::extract_encrypted_7z_entries(&raw, &password) {
+                Ok(entries) => {
+                    for (entry_name, entry_bytes) in entries {
+                        let child_report = engine.investigate_bytes(
+                            &entry_name,
+                            Some(path.display().to_string()),
+                            entry_bytes,
+                            mode,
+                            Some(cancel),
+                            None,
+                        );
+                        report.findings.extend(child_report.findings);
+                        report.artifacts.extend(child_report.artifacts);
+                    }
+                    report
+                        .unresolved
+                        .retain(|u| !u.reason.to_ascii_lowercase().contains("encrypted 7z"));
+                    for f in &mut report.findings {
+                        if f.title.to_ascii_lowercase().contains("encrypted 7z") {
+                            f.status = viewpoint_core::EvidenceStatus::Decoded;
+                            f.description =
+                                "Encrypted 7z archive decrypted using supplied password (never stored or logged)."
+                                    .to_string();
+                        }
+                    }
+                }
+                Err(msg) => {
+                    eprintln!("viewpoint: could not decrypt 7z archive: {msg}");
+                }
+            }
+        }
+        // Zero password buffer bytes in memory before dropping (safe Rust, no unsafe).
+        let mut pw_bytes = std::mem::take(&mut password).into_bytes();
+        pw_bytes.fill(0);
+    }
     record_history(&report);
     emit_report(&report, out, width, color_support)
 }
@@ -1073,24 +1125,45 @@ fn record_history(report: &InvestigationReport) {
         return;
     };
     if let Some(parent) = db_path.parent()
-        && fs::create_dir_all(parent).is_err()
+        && let Err(e) = fs::create_dir_all(parent)
     {
+        eprintln!(
+            "viewpoint warning: failed to create history directory '{}': {e}",
+            escape_terminal_text(&parent.display().to_string(), 256)
+        );
         return;
     }
-    if let Ok(store) = WorkspaceStore::open(&db_path) {
-        if let Some(root) = report.artifacts.first()
-            && let Ok(true) = store.check_changed_by_path(
-                report.root_path.as_deref().unwrap_or(""),
-                &report.root_name,
-                &root.hashes.sha256,
-            )
-        {
+    match WorkspaceStore::open(&db_path) {
+        Ok(store) => {
+            if let Some(root) = report.artifacts.first() {
+                match store.check_changed_by_path(
+                    report.root_path.as_deref().unwrap_or(""),
+                    &report.root_name,
+                    &root.hashes.sha256,
+                ) {
+                    Ok(true) => eprintln!(
+                        "viewpoint note: evidence '{}' hash changed since previous investigation",
+                        escape_terminal_text(&report.root_name, 256)
+                    ),
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("viewpoint warning: failed to check history: {e}");
+                    }
+                }
+            }
+            if let Err(e) = store.record(report) {
+                eprintln!(
+                    "viewpoint warning: failed to record history in '{}': {e}",
+                    escape_terminal_text(&db_path.display().to_string(), 256)
+                );
+            }
+        }
+        Err(e) => {
             eprintln!(
-                "viewpoint note: evidence '{}' hash changed since previous investigation",
-                escape_terminal_text(&report.root_name, 256)
+                "viewpoint warning: failed to open history database '{}': {e}",
+                escape_terminal_text(&db_path.display().to_string(), 256)
             );
         }
-        let _ = store.record(report);
     }
 }
 

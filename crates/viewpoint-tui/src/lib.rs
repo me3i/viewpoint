@@ -22,8 +22,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragr
 use ratatui::{Frame, Terminal};
 use viewpoint_analyzers::default_engine;
 use viewpoint_core::brand::{
-    BannerLineRole, CRIMSON_256, CRIMSON_RGB, ColorSupport, DANGER_RED_256, DANGER_RED_RGB,
-    NEON_GREEN_256, NEON_GREEN_RGB, WORDMARK_GRADIENT_256, WORDMARK_GRADIENT_RGB, display_width,
+    BLUSH_PINK_256, BLUSH_PINK_RGB, BannerLineRole, CRIMSON_256, CRIMSON_RGB, ColorSupport,
+    DANGER_RED_256, DANGER_RED_RGB, WORDMARK_GRADIENT_256, WORDMARK_GRADIENT_RGB, display_width,
     format_human_size, severity_symbol, short_child_name, shorten_middle, styled_banner_lines,
 };
 use viewpoint_core::verdict::{VerdictLevel, collect_flags, compute_verdict, explain_finding};
@@ -682,10 +682,10 @@ impl App {
     fn accent(&self) -> Color {
         match self.color_support {
             ColorSupport::TrueColor => {
-                Color::Rgb(NEON_GREEN_RGB.0, NEON_GREEN_RGB.1, NEON_GREEN_RGB.2)
+                Color::Rgb(BLUSH_PINK_RGB.0, BLUSH_PINK_RGB.1, BLUSH_PINK_RGB.2)
             }
-            ColorSupport::Ansi256 => Color::Indexed(NEON_GREEN_256),
-            ColorSupport::Ansi16 => Color::LightGreen,
+            ColorSupport::Ansi256 => Color::Indexed(BLUSH_PINK_256),
+            ColorSupport::Ansi16 => Color::LightMagenta,
             ColorSupport::None => Color::Reset,
         }
     }
@@ -1835,19 +1835,21 @@ impl App {
     }
 
     fn render_help_overlay(&self, frame: &mut Frame<'_>, area: Rect) {
-        let popup = centered_rect(area, 64, 18);
+        let popup = centered_rect(area, 68, 22);
         frame.render_widget(Clear, popup);
         let lines = vec![
             Line::from(Span::styled(" Navigation", self.accent_style())),
-            Line::from("  [h] Home   [b] Browse   [w] Workspaces   [y] History"),
-            Line::from("  [j]/[k] or Up/Down Move / Scroll   [Enter] Open / Jump"),
-            Line::from("  [1]-[8] or Tab/Shift+Tab Switch investigation tabs"),
+            Line::from("  [h] Home   [b]/[i] Browse   [c] Can Scan"),
+            Line::from("  [w] Workspaces   [y] History   [r] Re-open report (Home)"),
+            Line::from("  [j]/[k] or Up/Down Move / Scroll   [PgUp]/[PgDn]/[Home] Jump"),
+            Line::from("  [Left]/[Right]/[l] or Tab/Shift+Tab or [1]-[8] Tabs"),
+            Line::from("  [Enter] Open / Jump   [.] Toggle hidden files (Browse)"),
             Line::from("  [ / ] Switch artifact in Hex view"),
             Line::from(""),
             Line::from(Span::styled(" Tools", self.accent_style())),
             Line::from("  [/] Search across all artifacts   [Esc] Clear / Back"),
             Line::from("  [e] Export selected artifact or full report bundle"),
-            Line::from("  [q] Quit"),
+            Line::from("  [q] Quit   [Ctrl+C] Quit"),
             Line::from(""),
             Line::from(Span::styled(" Symbol Legend", self.accent_style())),
             Line::from(vec![
@@ -1921,8 +1923,12 @@ impl App {
 fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
     let h_margin = if area.width >= 20 { 4 } else { 2 };
     let v_margin = if area.height >= 10 { 2 } else { 0 };
-    let w = max_w.min(area.width.saturating_sub(h_margin)).min(area.width);
-    let h = max_h.min(area.height.saturating_sub(v_margin)).min(area.height);
+    let w = max_w
+        .min(area.width.saturating_sub(h_margin))
+        .min(area.width);
+    let h = max_h
+        .min(area.height.saturating_sub(v_margin))
+        .min(area.height);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
     Rect::new(x, y, w, h)

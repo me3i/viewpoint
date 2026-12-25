@@ -1,5 +1,6 @@
 /target/
 /testdata/external/
+/testdata/round2/
 *.db
 *.db-journal
 *.db-wal

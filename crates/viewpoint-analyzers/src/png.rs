@@ -4,7 +4,7 @@ use viewpoint_core::{
     UnresolvedDraft,
 };
 
-use crate::decode::bounded_zlib;
+use crate::decode::{DecompressResult, MAX_DECOMPRESS_BOMB_RATIO, bounded_zlib_checked};
 
 const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_CHUNKS: usize = 2048;
@@ -244,26 +244,64 @@ impl Analyzer for PngAnalyzer {
                     {
                         let k = String::from_utf8_lossy(&payload[..nul]).into_owned();
                         let comp = &payload[nul + 2..];
-                        if let Some(inflated) = bounded_zlib(comp, MAX_TEXT_INFLATE) {
-                            let v = String::from_utf8_lossy(&inflated).into_owned();
-                            out.metadata.push(MetadataEntry {
-                                group: "png_ztxt".to_string(),
-                                key: k.clone(),
-                                value: v.clone(),
-                                offset: Some(off as u64),
-                            });
-                            let child_name = format!("{}.zTXt_{}", ctx.name, sanitize(&k));
-                            out.extracted.push(ExtractedArtifact {
-                                name: child_name,
-                                data: inflated,
-                                step: TransformationStep {
-                                    method: "png_zTXt".to_string(),
-                                    detail: format!("PNG compressed zTXt chunk '{k}'"),
+                        match bounded_zlib_checked(comp, MAX_TEXT_INFLATE) {
+                            DecompressResult::Ok(inflated) => {
+                                let v = String::from_utf8_lossy(&inflated).into_owned();
+                                out.metadata.push(MetadataEntry {
+                                    group: "png_ztxt".to_string(),
+                                    key: k.clone(),
+                                    value: v.clone(),
                                     offset: Some(off as u64),
-                                    length: Some(len as u64),
-                                },
-                                is_decode_step: true,
-                            });
+                                });
+                                let child_name = format!("{}.zTXt_{}", ctx.name, sanitize(&k));
+                                out.extracted.push(ExtractedArtifact {
+                                    name: child_name,
+                                    data: inflated,
+                                    step: TransformationStep {
+                                        method: "png_zTXt".to_string(),
+                                        detail: format!("PNG compressed zTXt chunk '{k}'"),
+                                        offset: Some(off as u64),
+                                        length: Some(len as u64),
+                                    },
+                                    is_decode_step: true,
+                                });
+                            }
+                            DecompressResult::BombRatio {
+                                expanded,
+                                compressed,
+                                ratio,
+                            } => {
+                                out.findings.push(FindingDraft {
+                                    title: "Potential PNG zTXt decompression bomb".to_string(),
+                                    category: "archive_security".to_string(),
+                                    severity: Severity::High,
+                                    confidence: Confidence::Confirmed,
+                                    status: EvidenceStatus::Confirmed,
+                                    description: format!(
+                                        "PNG zTXt chunk '{k}' stopped after expanding {compressed} bytes to {expanded} bytes (ratio {ratio}x >= {MAX_DECOMPRESS_BOMB_RATIO}x)."
+                                    ),
+                                    evidence: format!("ratio={ratio}:1"),
+                                    offset: Some(off as u64),
+                                    extraction_hint: None,
+                                });
+                                out.unresolved.push(UnresolvedDraft {
+                                    reason: format!(
+                                        "PNG zTXt chunk '{k}' stopped at bomb ratio limit ({ratio}x)."
+                                    ),
+                                    offset: Some(off as u64),
+                                    limit_hit: true,
+                                });
+                            }
+                            DecompressResult::LimitHit => {
+                                out.unresolved.push(UnresolvedDraft {
+                                    reason: format!(
+                                        "PNG zTXt chunk '{k}' exceeded decompression limit."
+                                    ),
+                                    offset: Some(off as u64),
+                                    limit_hit: true,
+                                });
+                            }
+                            DecompressResult::Invalid => {}
                         }
                     }
                 }
@@ -279,7 +317,48 @@ impl Analyzer for PngAnalyzer {
                             {
                                 let text_bytes = &rest[n1 + 1 + n2 + 1..];
                                 let decoded_bytes = if compressed {
-                                    bounded_zlib(text_bytes, MAX_TEXT_INFLATE)
+                                    match bounded_zlib_checked(text_bytes, MAX_TEXT_INFLATE) {
+                                        DecompressResult::Ok(b) => Some(b),
+                                        DecompressResult::BombRatio {
+                                            expanded,
+                                            compressed: comp_len,
+                                            ratio,
+                                        } => {
+                                            out.findings.push(FindingDraft {
+                                                title: "Potential PNG iTXt decompression bomb"
+                                                    .to_string(),
+                                                category: "archive_security".to_string(),
+                                                severity: Severity::High,
+                                                confidence: Confidence::Confirmed,
+                                                status: EvidenceStatus::Confirmed,
+                                                description: format!(
+                                                    "PNG iTXt chunk '{k}' stopped after expanding {comp_len} bytes to {expanded} bytes (ratio {ratio}x >= {MAX_DECOMPRESS_BOMB_RATIO}x)."
+                                                ),
+                                                evidence: format!("ratio={ratio}:1"),
+                                                offset: Some(off as u64),
+                                                extraction_hint: None,
+                                            });
+                                            out.unresolved.push(UnresolvedDraft {
+                                                reason: format!(
+                                                    "PNG iTXt chunk '{k}' stopped at bomb ratio limit ({ratio}x)."
+                                                ),
+                                                offset: Some(off as u64),
+                                                limit_hit: true,
+                                            });
+                                            None
+                                        }
+                                        DecompressResult::LimitHit => {
+                                            out.unresolved.push(UnresolvedDraft {
+                                                reason: format!(
+                                                    "PNG iTXt chunk '{k}' exceeded decompression limit."
+                                                ),
+                                                offset: Some(off as u64),
+                                                limit_hit: true,
+                                            });
+                                            None
+                                        }
+                                        DecompressResult::Invalid => None,
+                                    }
                                 } else {
                                     Some(text_bytes.to_vec())
                                 };
@@ -493,8 +572,42 @@ fn inspect_lsb(
         Some(e) if e <= MAX_IDAT_INFLATE => e,
         _ => return,
     };
-    let Some(raw) = bounded_zlib(idat, MAX_IDAT_INFLATE) else {
-        return;
+    let raw = match bounded_zlib_checked(idat, MAX_IDAT_INFLATE) {
+        DecompressResult::Ok(r) => r,
+        DecompressResult::BombRatio {
+            expanded,
+            compressed,
+            ratio,
+        } => {
+            out.findings.push(FindingDraft {
+                title: "Potential PNG IDAT decompression bomb".to_string(),
+                category: "archive_security".to_string(),
+                severity: Severity::High,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Confirmed,
+                description: format!(
+                    "PNG IDAT stopped after expanding {compressed} bytes to {expanded} bytes (ratio {ratio}x >= {MAX_DECOMPRESS_BOMB_RATIO}x)."
+                ),
+                evidence: format!("ratio={ratio}:1"),
+                offset: None,
+                extraction_hint: None,
+            });
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!("PNG IDAT stopped at bomb ratio limit ({ratio}x)."),
+                offset: None,
+                limit_hit: true,
+            });
+            return;
+        }
+        DecompressResult::LimitHit => {
+            out.unresolved.push(UnresolvedDraft {
+                reason: "PNG IDAT exceeded decompression limit.".to_string(),
+                offset: None,
+                limit_hit: true,
+            });
+            return;
+        }
+        DecompressResult::Invalid => return,
     };
     if raw.len() != expected {
         out.findings.push(FindingDraft {

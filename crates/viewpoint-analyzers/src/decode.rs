@@ -28,11 +28,30 @@ impl Analyzer for DecodeAnalyzer {
     }
 
     fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
-        !ctx.data.is_empty() && ctx.decode_depth < ctx.limits.max_decode_chain
+        !ctx.data.is_empty()
     }
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
         let mut out = AnalyzerOutput::default();
+        if ctx.decode_depth >= ctx.limits.max_decode_chain {
+            let has_nested_stream = ctx.data.starts_with(&[0x1F, 0x8B, 0x08])
+                || (looks_like_zlib(ctx.data)
+                    && !matches!(
+                        bounded_zlib_checked(ctx.data, 64 * 1024),
+                        DecompressResult::Invalid
+                    ));
+            if has_nested_stream {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!(
+                        "Max decode chain depth ({}) reached; nested compressed stream was not decoded",
+                        ctx.limits.max_decode_chain
+                    ),
+                    offset: Some(0),
+                    limit_hit: true,
+                });
+            }
+            return out;
+        }
         let (max_candidates, max_decompress_out, max_text_cap) = match ctx.mode {
             InvestigationMode::Default => (
                 MAX_CANDIDATES_DEFAULT,
@@ -55,7 +74,7 @@ impl Analyzer for DecodeAnalyzer {
         // 1. Decompression for raw gzip/zlib streams (whole artifact)
         if ctx.data.starts_with(&[0x1F, 0x8B, 0x08]) {
             match bounded_gzip_checked(ctx.data, max_decompress_out) {
-                GzipResult::Ok(decompressed) => {
+                DecompressResult::Ok(decompressed) => {
                     if !decompressed.is_empty() && emitted < max_candidates {
                         emitted += 1;
                         let name = format!("{}.gunzip", strip_ext(ctx.name));
@@ -90,7 +109,7 @@ impl Analyzer for DecodeAnalyzer {
                         });
                     }
                 }
-                GzipResult::BombRatio {
+                DecompressResult::BombRatio {
                     expanded,
                     compressed,
                     ratio,
@@ -118,7 +137,7 @@ impl Analyzer for DecodeAnalyzer {
                         limit_hit: true,
                     });
                 }
-                GzipResult::LimitHit => {
+                DecompressResult::LimitHit => {
                     out.unresolved.push(UnresolvedDraft {
                         reason: format!(
                             "GZIP stream exceeded {} MiB decompression limit{deep_hint}",
@@ -128,7 +147,7 @@ impl Analyzer for DecodeAnalyzer {
                         limit_hit: true,
                     });
                 }
-                GzipResult::Invalid => {
+                DecompressResult::Invalid => {
                     out.unresolved.push(UnresolvedDraft {
                         reason: "GZIP stream failed validation or is truncated/corrupted"
                             .to_string(),
@@ -175,6 +194,34 @@ impl Analyzer for DecodeAnalyzer {
                             is_decode_step: true,
                         });
                     }
+                }
+                DecompressResult::BombRatio {
+                    expanded,
+                    compressed,
+                    ratio,
+                } => {
+                    out.findings.push(FindingDraft {
+                        title: "Potential zlib decompression bomb".to_string(),
+                        category: "archive_security".to_string(),
+                        severity: Severity::High,
+                        confidence: Confidence::Confirmed,
+                        status: EvidenceStatus::Confirmed,
+                        description: format!(
+                            "Decompression stopped after expanding {compressed} bytes to {expanded} bytes (ratio {ratio}x >= {MAX_BOMB_RATIO}x)."
+                        ),
+                        evidence: format!(
+                            "compressed={compressed}, expanded={expanded}, ratio={ratio}x"
+                        ),
+                        offset: Some(0),
+                        extraction_hint: None,
+                    });
+                    out.unresolved.push(UnresolvedDraft {
+                        reason: format!(
+                            "Zlib decompression stopped at bomb ratio limit ({ratio}x)."
+                        ),
+                        offset: Some(0),
+                        limit_hit: true,
+                    });
                 }
                 DecompressResult::LimitHit => {
                     out.unresolved.push(UnresolvedDraft {
@@ -545,25 +592,9 @@ impl Analyzer for DecodeAnalyzer {
     }
 }
 
-enum DecompressResult {
-    Ok(Vec<u8>),
-    LimitHit,
-    Invalid,
-}
+pub const MAX_DECOMPRESS_BOMB_RATIO: u64 = MAX_BOMB_RATIO;
 
-fn bounded_zlib_checked(data: &[u8], max_out: usize) -> DecompressResult {
-    let mut decoder = ZlibDecoder::new(data).take(max_out.saturating_add(1) as u64);
-    let mut out = Vec::new();
-    if decoder.read_to_end(&mut out).is_err() {
-        return DecompressResult::Invalid;
-    }
-    if out.len() > max_out {
-        return DecompressResult::LimitHit;
-    }
-    DecompressResult::Ok(out)
-}
-
-enum GzipResult {
+pub enum DecompressResult {
     Ok(Vec<u8>),
     BombRatio {
         expanded: usize,
@@ -574,57 +605,75 @@ enum GzipResult {
     Invalid,
 }
 
-fn bounded_gzip_checked(data: &[u8], max_out: usize) -> GzipResult {
-    let mut decoder = GzDecoder::new(data);
+pub fn bounded_read_checked<R: Read>(
+    mut reader: R,
+    compressed_len: usize,
+    max_out: usize,
+) -> DecompressResult {
     let mut out = Vec::new();
     let mut buf = [0u8; 32 * 1024];
-    let compressed_len = data.len().max(1);
+    let denom = compressed_len.max(1) as u64;
     loop {
-        let n = match decoder.read(&mut buf) {
+        let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(_) => return GzipResult::Invalid,
+            Err(_) => return DecompressResult::Invalid,
         };
         if out.len().saturating_add(n) > max_out {
-            return GzipResult::LimitHit;
+            return DecompressResult::LimitHit;
         }
         out.extend_from_slice(&buf[..n]);
         if out.len() >= MAX_BOMB_MIN_OUTPUT {
-            let ratio = (out.len() as u64) / (compressed_len as u64);
+            let ratio = (out.len() as u64) / denom;
             if ratio >= MAX_BOMB_RATIO {
-                return GzipResult::BombRatio {
+                return DecompressResult::BombRatio {
                     expanded: out.len(),
-                    compressed: data.len(),
+                    compressed: compressed_len,
                     ratio,
                 };
             }
         }
     }
-    GzipResult::Ok(out)
+    DecompressResult::Ok(out)
+}
+
+pub fn bounded_zlib_checked(data: &[u8], max_out: usize) -> DecompressResult {
+    bounded_read_checked(ZlibDecoder::new(data), data.len(), max_out)
+}
+
+pub fn bounded_gzip_checked(data: &[u8], max_out: usize) -> DecompressResult {
+    bounded_read_checked(GzDecoder::new(data), data.len(), max_out)
+}
+
+pub fn bounded_deflate_checked(data: &[u8], max_out: usize) -> DecompressResult {
+    bounded_read_checked(DeflateDecoder::new(data), data.len(), max_out)
 }
 
 pub fn bounded_gzip(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
     match bounded_gzip_checked(data, max_out) {
-        GzipResult::Ok(out) => Some(out),
-        GzipResult::BombRatio { .. } | GzipResult::LimitHit | GzipResult::Invalid => None,
+        DecompressResult::Ok(out) => Some(out),
+        DecompressResult::BombRatio { .. }
+        | DecompressResult::LimitHit
+        | DecompressResult::Invalid => None,
     }
 }
 
 pub fn bounded_zlib(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
     match bounded_zlib_checked(data, max_out) {
         DecompressResult::Ok(out) => Some(out),
-        DecompressResult::LimitHit | DecompressResult::Invalid => None,
+        DecompressResult::BombRatio { .. }
+        | DecompressResult::LimitHit
+        | DecompressResult::Invalid => None,
     }
 }
 
 pub fn bounded_deflate(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    let mut decoder = DeflateDecoder::new(data).take(max_out.saturating_add(1) as u64);
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out).ok()?;
-    if out.len() > max_out {
-        return None;
+    match bounded_deflate_checked(data, max_out) {
+        DecompressResult::Ok(out) => Some(out),
+        DecompressResult::BombRatio { .. }
+        | DecompressResult::LimitHit
+        | DecompressResult::Invalid => None,
     }
-    Some(out)
 }
 
 fn looks_like_zlib(data: &[u8]) -> bool {
@@ -1410,13 +1459,91 @@ mod tests {
         assert!(
             out.findings
                 .iter()
-                .any(|f| f.severity >= Severity::High && f.title.to_ascii_lowercase().contains("bomb")),
+                .any(|f| f.severity >= Severity::High
+                    && f.title.to_ascii_lowercase().contains("bomb")),
             "expected HIGH bomb finding, got: {:?}",
             out.findings
         );
         assert!(
             out.unresolved.iter().any(|u| u.limit_hit),
             "expected limit_hit unresolved item for gzip bomb"
+        );
+    }
+
+    #[test]
+    fn zlib_and_deflate_decompression_bombs_are_flagged_and_stopped() {
+        use flate2::Compression;
+        use flate2::write::{DeflateEncoder, ZlibEncoder};
+        use std::io::Write;
+
+        let zeros = vec![0u8; 2 * 1024 * 1024];
+
+        let mut zenc = ZlibEncoder::new(Vec::new(), Compression::best());
+        zenc.write_all(&zeros).unwrap();
+        let zbomb = zenc.finish().unwrap();
+
+        let out = run_decode(&zbomb, InvestigationMode::Deep);
+        assert!(
+            out.extracted.is_empty(),
+            "zlib bomb should not be extracted as a full child artifact"
+        );
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.severity >= Severity::High
+                    && f.title.to_ascii_lowercase().contains("bomb")),
+            "expected HIGH zlib bomb finding, got: {:?}",
+            out.findings
+        );
+        assert!(
+            out.unresolved.iter().any(|u| u.limit_hit),
+            "expected limit_hit unresolved item for zlib bomb"
+        );
+
+        let mut denc = DeflateEncoder::new(Vec::new(), Compression::best());
+        denc.write_all(&zeros).unwrap();
+        let dbomb = denc.finish().unwrap();
+        assert!(
+            matches!(
+                bounded_deflate_checked(&dbomb, MAX_DECOMPRESS_OUT_DEEP),
+                DecompressResult::BombRatio { .. }
+            ),
+            "expected BombRatio for raw deflate bomb"
+        );
+    }
+
+    #[test]
+    fn decode_depth_limit_emits_limit_hit_unresolved() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"inner payload").unwrap();
+        let gz = enc.finish().unwrap();
+
+        let id = ArtifactId("A0011".to_string());
+        let ident = identify(&gz, "nested.gz");
+        let limits = Limits::for_mode(InvestigationMode::Deep);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "nested.gz",
+            data: &gz,
+            identification: &ident,
+            depth: limits.max_decode_chain,
+            decode_depth: limits.max_decode_chain,
+            mode: InvestigationMode::Deep,
+            limits: &limits,
+        };
+        assert!(DecodeAnalyzer.applies_to(&ctx));
+        let out = DecodeAnalyzer.analyze(&ctx);
+        assert!(out.extracted.is_empty());
+        assert!(
+            out.unresolved.iter().any(
+                |u| u.limit_hit && u.reason.to_ascii_lowercase().contains("decode chain depth")
+            ),
+            "expected decode depth limit_hit unresolved, got: {:?}",
+            out.unresolved
         );
     }
 }

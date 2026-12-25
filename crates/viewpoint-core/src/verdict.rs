@@ -234,11 +234,24 @@ pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
         }
     }
 
+    let has_depth_limit = report.limits_hit.iter().any(|l| {
+        let lc = l.to_ascii_lowercase();
+        lc.contains("depth") || lc.contains("decode chain")
+    });
+
     if !danger_reasons.is_empty() {
         danger_reasons.truncate(6);
         Verdict {
             level: VerdictLevel::Dangerous,
             reasons: danger_reasons,
+            disclaimer: NOT_AN_ANTIVIRUS.to_string(),
+        }
+    } else if has_depth_limit && !uninspected_reasons.is_empty() {
+        uninspected_reasons.extend(suspicious_reasons);
+        uninspected_reasons.truncate(6);
+        Verdict {
+            level: VerdictLevel::Incomplete,
+            reasons: uninspected_reasons,
             disclaimer: NOT_AN_ANTIVIRUS.to_string(),
         }
     } else if !suspicious_reasons.is_empty() {
@@ -831,6 +844,28 @@ mod tests {
             "/Launch",
         );
         assert_eq!(compute_verdict(&r_lim).level, VerdictLevel::Dangerous);
+
+        // Depth / decode chain limit must yield Incomplete even when Suspicious findings exist.
+        let mut r_depth = base_report("nested_15.gz", b"gz");
+        push_finding(
+            &mut r_depth,
+            "Embedded GZIP stream at offset 0xf",
+            Severity::High,
+            "Nested stream",
+            "1f 8b 08",
+        );
+        r_depth
+            .limits_hit
+            .push("Max decode chain depth (10) reached".to_string());
+        r_depth.unresolved.push(crate::model::UnresolvedItem {
+            artifact_id: crate::model::ArtifactId("A0011".to_string()),
+            analyzer: "decode".to_string(),
+            reason: "Max decode chain depth (10) reached; nested compressed stream was not decoded"
+                .to_string(),
+            offset: Some(0),
+            limit_hit: true,
+        });
+        assert_eq!(compute_verdict(&r_depth).level, VerdictLevel::Incomplete);
     }
 
     #[test]

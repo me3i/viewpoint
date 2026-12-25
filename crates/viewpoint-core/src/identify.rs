@@ -369,8 +369,7 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
                 95,
                 "ZIP with ppt/presentation.xml",
             );
-        } else if memmem(window, b"application/epub+zip")
-            || memmem(data, b"META-INF/container.xml")
+        } else if memmem(window, b"application/epub+zip") || memmem(data, b"META-INF/container.xml")
         {
             push(
                 out,
@@ -1214,8 +1213,34 @@ pub fn is_mostly_printable_utf8(sample: &[u8]) -> bool {
     }
     let mut bad = 0usize;
     let mut total = 0usize;
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         total += 1;
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            // Allow well-formed ANSI CSI escape sequences (e.g. `\x1b[31m`) in text files.
+            let mut look = chars.clone();
+            let _ = look.next(); // '['
+            let mut valid_csi = false;
+            for _ in 0..16 {
+                match look.next() {
+                    Some(c) if ('@'..='~').contains(&c) => {
+                        valid_csi = true;
+                        break;
+                    }
+                    Some(c) if ('0'..='?').contains(&c) || (' '..='/').contains(&c) => {}
+                    _ => break,
+                }
+            }
+            if valid_csi {
+                let _ = chars.next(); // consume '['
+                for esc in chars.by_ref() {
+                    if ('@'..='~').contains(&esc) {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
         if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
             bad += 1;
         }
@@ -1381,5 +1406,17 @@ mod tests {
         let pdf_ident = identify(&pdf, "offset.pdf");
         assert_eq!(pdf_ident.primary.id, "pdf");
         assert!(pdf_ident.extension_mismatch.is_none());
+    }
+
+    #[test]
+    fn classifies_short_text_with_ansi_escapes_as_text() {
+        let ansi = b"\x1b[31mRED\x1b[0m plain text\n";
+        assert!(is_mostly_printable_utf8(ansi));
+        let ident = identify(ansi, "ansi_escape.txt");
+        assert_eq!(ident.primary.id, "text");
+
+        // Bare/malformed ESC sequences mixed with control chars must remain binary.
+        let bin = b"\x1b\x01\x02\x03\x04\x05\x06\x07abc";
+        assert!(!is_mostly_printable_utf8(bin));
     }
 }

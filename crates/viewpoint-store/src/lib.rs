@@ -39,6 +39,9 @@ impl WorkspaceStore {
     /// Open or create a SQLite workspace database at `path` and initialize its schema.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)
@@ -273,5 +276,68 @@ mod tests {
             )
             .expect("count indexes");
         assert_eq!(idx_count, 2);
+    }
+
+    #[test]
+    fn enables_wal_and_busy_timeout_and_preserves_concurrent_writes() {
+        let path = std::env::temp_dir().join(format!(
+            "viewpoint_store_wal_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+
+        let store = WorkspaceStore::open(&path).expect("open sqlite");
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("query journal_mode");
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        let busy_ms: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .expect("query busy_timeout");
+        assert!(
+            busy_ms >= 5000,
+            "expected busy_timeout >= 5000ms, got {busy_ms}"
+        );
+        drop(store);
+
+        let threads = 16usize;
+        let per_thread = 10usize;
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let engine = Engine::new(AnalyzerRegistry::new());
+                for i in 0..per_thread {
+                    let s = WorkspaceStore::open(&p).expect("concurrent open");
+                    let r = engine.investigate_bytes(
+                        &format!("t{t}_i{i}.bin"),
+                        None,
+                        format!("payload-{t}-{i}").into_bytes(),
+                        InvestigationMode::Default,
+                        None,
+                        None,
+                    );
+                    s.record(&r).expect("concurrent record");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        let store = WorkspaceStore::open(&path).expect("reopen sqlite");
+        let count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM investigations", [], |row| row.get(0))
+            .expect("count rows");
+        assert_eq!(count, (threads * per_thread) as i64);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 }
