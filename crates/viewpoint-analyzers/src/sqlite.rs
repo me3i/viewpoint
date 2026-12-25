@@ -1,6 +1,4 @@
-use viewpoint_core::{
-    Analyzer, AnalyzerContext, AnalyzerOutput, MetadataEntry, UnresolvedDraft,
-};
+use viewpoint_core::{Analyzer, AnalyzerContext, AnalyzerOutput, MetadataEntry, UnresolvedDraft};
 
 /// SQLite 3 database header metadata analyzer (never opens read-write or executes SQL).
 pub struct SqliteAnalyzer;
@@ -30,8 +28,8 @@ impl Analyzer for SqliteAnalyzer {
         }
         let raw_ps = u16::from_be_bytes([d[16], d[17]]);
         let page_size = if raw_ps == 1 { 65536u32 } else { raw_ps as u32 };
-        let valid_page_size = raw_ps == 1
-            || ((512..=32768).contains(&raw_ps) && raw_ps.is_power_of_two());
+        let valid_page_size =
+            raw_ps == 1 || ((512..=32768).contains(&raw_ps) && raw_ps.is_power_of_two());
         let pages = u32::from_be_bytes([d[28], d[29], d[30], d[31]]);
         let write_ver = d[18];
         let read_ver = d[19];
@@ -50,16 +48,16 @@ impl Analyzer for SqliteAnalyzer {
             });
             return out;
         }
-        if !matches!(write_ver, 1 | 2) || !matches!(read_ver, 1 | 2) {
-            if write_ver != 0 || read_ver != 0 {
-                out.unresolved.push(UnresolvedDraft {
-                    reason: format!(
-                        "Invalid SQLite format version (write={write_ver}, read={read_ver})"
-                    ),
-                    offset: Some(18),
-                    limit_hit: false,
-                });
-            }
+        if (!matches!(write_ver, 1 | 2) || !matches!(read_ver, 1 | 2))
+            && (write_ver != 0 || read_ver != 0)
+        {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!(
+                    "Invalid SQLite format version (write={write_ver}, read={read_ver})"
+                ),
+                offset: Some(18),
+                limit_hit: false,
+            });
         }
         let expected_bytes = (pages as u64).saturating_mul(page_size as u64);
         if pages > 0 && expected_bytes > d.len() as u64 {

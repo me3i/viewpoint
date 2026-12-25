@@ -90,11 +90,11 @@ impl AesEnc {
         let mut s = input;
         add_round_key(&mut s, &self.round_keys[0]);
         let nr = self.round_keys.len() - 1;
-        for r in 1..nr {
+        for rk in self.round_keys.iter().take(nr).skip(1) {
             sub_bytes(&mut s);
             shift_rows(&mut s);
             mix_columns(&mut s);
-            add_round_key(&mut s, &self.round_keys[r]);
+            add_round_key(&mut s, rk);
         }
         sub_bytes(&mut s);
         shift_rows(&mut s);
@@ -364,13 +364,11 @@ mod tests {
         let dk = pbkdf2_hmac_sha1(password.as_bytes(), &salt, PBKDF2_ITERATIONS, 66);
         let cipher = AesEnc::new(&dk[..32]).unwrap();
         let mut ct = plaintext.to_vec();
-        let mut counter: u128 = 1;
-        for chunk in ct.chunks_mut(16) {
+        for (counter, chunk) in (1u128..).zip(ct.chunks_mut(16)) {
             let ks = cipher.encrypt_block(counter.to_le_bytes());
             for (p, &k) in chunk.iter_mut().zip(ks.iter()) {
                 *p ^= k;
             }
-            counter += 1;
         }
         let mut mac = HmacSha1::new_from_slice(&dk[32..64]).unwrap();
         mac.update(&ct);
@@ -382,7 +380,9 @@ mod tests {
         payload.extend_from_slice(&ct);
         payload.extend_from_slice(&auth[..10]);
 
-        let extra = [0x01, 0x99, 0x07, 0x00, 0x02, 0x00, b'A', b'E', 0x03, 0x00, 0x00];
+        let extra = [
+            0x01, 0x99, 0x07, 0x00, 0x02, 0x00, b'A', b'E', 0x03, 0x00, 0x00,
+        ];
         let name = b"secret.txt";
         let mut zip = Vec::new();
         zip.extend_from_slice(b"PK\x03\x04");
