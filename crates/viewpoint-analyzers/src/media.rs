@@ -1,6 +1,6 @@
 use viewpoint_core::{
     Analyzer, AnalyzerContext, AnalyzerOutput, ExtractedArtifact, MetadataEntry, StructureNode,
-    TransformationStep,
+    TransformationStep, UnresolvedDraft,
 };
 
 const MAX_CHUNKS: usize = 256;
@@ -677,10 +677,38 @@ fn analyze_isobmff(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
         };
 
         if box_size < hdr_len {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!(
+                    "Invalid ISOBMFF box '{type_str}' size ({box_size}) at offset {pos}"
+                ),
+                offset: Some(pos as u64),
+                limit_hit: false,
+            });
             break;
+        }
+        if pos.saturating_add(box_size) > data.len() {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!(
+                    "Truncated ISOBMFF box '{type_str}' at offset {pos} (declared {box_size} bytes, {} remaining)",
+                    data.len().saturating_sub(pos)
+                ),
+                offset: Some(pos as u64),
+                limit_hit: false,
+            });
         }
         let end = pos.saturating_add(box_size).min(data.len());
         let body = &data[pos + hdr_len..end];
+
+        if btype == b"pssh" || memchr::memmem::find(body, b"sinf").is_some()
+            || memchr::memmem::find(body, b"encv").is_some()
+            || memchr::memmem::find(body, b"enca").is_some()
+        {
+            out.unresolved.push(UnresolvedDraft {
+                reason: "ISOBMFF/MP4 contains encrypted or DRM-protected media streams (sinf/encv/enca/pssh)".to_string(),
+                offset: Some(pos as u64),
+                limit_hit: false,
+            });
+        }
 
         if btype == b"ftyp" && body.len() >= 8 {
             let major = String::from_utf8_lossy(&body[0..4]).into_owned();

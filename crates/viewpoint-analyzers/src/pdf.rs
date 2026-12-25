@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use memchr::memmem;
 use viewpoint_core::{
     Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
-    FindingDraft, MetadataEntry, Severity, TransformationStep,
+    FindingDraft, MetadataEntry, Severity, TransformationStep, UnresolvedDraft,
 };
 
 use crate::decode::bounded_zlib;
@@ -27,6 +27,14 @@ impl Analyzer for PdfAnalyzer {
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
         let mut out = AnalyzerOutput::default();
         let data = ctx.data;
+
+        if memmem::rfind(data, b"%%EOF").is_none() {
+            out.unresolved.push(UnresolvedDraft {
+                reason: "PDF is truncated or missing %%EOF trailer".to_string(),
+                offset: Some(data.len() as u64),
+                limit_hit: false,
+            });
+        }
 
         if let Some(nl) = data.iter().position(|&b| b == b'\n' || b == b'\r') {
             let ver = String::from_utf8_lossy(&data[..nl.min(16)]).into_owned();

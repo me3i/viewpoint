@@ -6,7 +6,7 @@
 
 use viewpoint_core::{
     Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
-    FindingDraft, MetadataEntry, Severity, TransformationStep,
+    FindingDraft, MetadataEntry, Severity, TransformationStep, UnresolvedDraft,
 };
 
 const LNK_HEADER_LEN: usize = 76;
@@ -57,10 +57,23 @@ impl Analyzer for LnkAnalyzer {
         let mut out = AnalyzerOutput::default();
         let data = ctx.data;
         if data.len() < LNK_HEADER_LEN {
+            out.unresolved.push(UnresolvedDraft {
+                reason: format!(
+                    "Truncated Windows LNK header ({} bytes; expected at least {LNK_HEADER_LEN})",
+                    data.len()
+                ),
+                offset: Some(0),
+                limit_hit: false,
+            });
             return out;
         }
         let header_size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         if header_size != 0x4C || data[4..20] != LNK_CLSID {
+            out.unresolved.push(UnresolvedDraft {
+                reason: "Invalid Windows LNK header size or CLSID".to_string(),
+                offset: Some(0),
+                limit_hit: false,
+            });
             return out;
         }
 
@@ -77,6 +90,11 @@ impl Analyzer for LnkAnalyzer {
                 let idlist_len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
                 pos = pos.saturating_add(2).saturating_add(idlist_len);
                 if pos > data.len() {
+                    out.unresolved.push(UnresolvedDraft {
+                        reason: "Truncated Windows LNK LinkTargetIDList".to_string(),
+                        offset: Some(LNK_HEADER_LEN as u64),
+                        limit_hit: false,
+                    });
                     return out;
                 }
             } else {

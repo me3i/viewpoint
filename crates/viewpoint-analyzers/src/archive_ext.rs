@@ -845,6 +845,14 @@ fn analyze_zstd(data: &[u8], root_name: &str, max_decomp: usize, out: &mut Analy
             status: Some("truncated".to_string()),
             children: Vec::new(),
         });
+        out.unresolved.push(UnresolvedDraft {
+            reason: format!(
+                "Truncated Zstd frame header ({} bytes; expected at least 5)",
+                data.len()
+            ),
+            offset: Some(0),
+            limit_hit: false,
+        });
         return;
     }
 
@@ -865,6 +873,11 @@ fn analyze_zstd(data: &[u8], root_name: &str, max_decomp: usize, out: &mut Analy
                 detail: "truncated window descriptor".to_string(),
                 status: Some("truncated".to_string()),
                 children: Vec::new(),
+            });
+            out.unresolved.push(UnresolvedDraft {
+                reason: "Truncated Zstd window descriptor".to_string(),
+                offset: Some(pos as u64),
+                limit_hit: false,
             });
             return;
         };
@@ -1137,6 +1150,14 @@ fn analyze_7z(
             detail: "truncated 7z start header (< 32 bytes)".to_string(),
             status: Some("truncated".to_string()),
             children: Vec::new(),
+        });
+        out.unresolved.push(UnresolvedDraft {
+            reason: format!(
+                "Truncated 7z start header ({} bytes; expected at least 32)",
+                data.len()
+            ),
+            offset: Some(0),
+            limit_hit: false,
         });
         return;
     }

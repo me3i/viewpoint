@@ -170,6 +170,16 @@ impl Engine {
         let mut next_artifact_num: usize = 1;
         let mut next_finding_num: usize = 1;
 
+        if data.is_empty() {
+            unresolved.push(UnresolvedItem {
+                artifact_id: ArtifactId("A0001".to_string()),
+                analyzer: "engine".to_string(),
+                reason: "Empty (0-byte) file; no contents to inspect".to_string(),
+                offset: Some(0),
+                limit_hit: false,
+            });
+        }
+
         queue.push_back(QueuedItem {
             id: ArtifactId("A0001".to_string()),
             parent_id: None,

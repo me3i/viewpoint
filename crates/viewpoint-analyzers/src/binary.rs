@@ -1,6 +1,6 @@
 use viewpoint_core::{
     Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
-    FindingDraft, MetadataEntry, Severity, StructureNode, TransformationStep,
+    FindingDraft, MetadataEntry, Severity, StructureNode, TransformationStep, UnresolvedDraft,
     entropy::shannon_entropy,
 };
 
@@ -41,6 +41,14 @@ impl Analyzer for BinaryAnalyzer {
 
 fn analyze_elf(data: &[u8], out: &mut AnalyzerOutput) {
     if data.len() < 52 {
+        out.unresolved.push(UnresolvedDraft {
+            reason: format!(
+                "Truncated ELF header ({} bytes; expected at least 52)",
+                data.len()
+            ),
+            offset: Some(0),
+            limit_hit: false,
+        });
         return;
     }
     let class = data[4]; // 1=32, 2=64

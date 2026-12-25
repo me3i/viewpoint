@@ -834,6 +834,20 @@ mod tests {
     }
 
     #[test]
+    fn empty_file_gets_incomplete_check() {
+        let r = base_report("empty.pdf", &[]);
+        let v = compute_verdict(&r);
+        assert_eq!(v.level, VerdictLevel::Incomplete);
+        assert!(
+            v.reasons
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("empty")),
+            "expected empty-file reason, got: {:?}",
+            v.reasons
+        );
+    }
+
+    #[test]
     fn benign_extracted_macro_with_no_autorun_is_suspicious_not_dangerous() {
         let mut r = base_report("sample.ppt", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
         push_finding(

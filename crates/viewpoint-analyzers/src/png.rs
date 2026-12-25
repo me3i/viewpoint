@@ -387,6 +387,17 @@ impl Analyzer for PngAnalyzer {
                 offset: Some(8),
                 extraction_hint: None,
             });
+            out.unresolved.push(UnresolvedDraft {
+                reason: "PNG missing valid IHDR header chunk".to_string(),
+                offset: Some(8),
+                limit_hit: false,
+            });
+        } else if !saw_iend {
+            out.unresolved.push(UnresolvedDraft {
+                reason: "PNG stream truncated or missing IEND trailer chunk".to_string(),
+                offset: Some(off as u64),
+                limit_hit: false,
+            });
         }
 
         // Trailing data after IEND
