@@ -133,6 +133,56 @@ fn inspect_ole_vba_inner(data: &[u8], parent_name: &str, depth: usize, out: &mut
             has_encrypted_package = true;
             continue;
         }
+        // Embedded OLE10Native packages inside legacy Office documents (e.g. .lnk / .exe / .pdf).
+        if lower_name.contains("ole10native") {
+            if let Some((label, payload)) = parse_ole10_native(bytes) {
+                let safe_label: String = label
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .take(80)
+                    .collect();
+                let child_name = format!(
+                    "{parent_name}__ole_{}",
+                    if safe_label.is_empty() {
+                        "embedded.bin".to_string()
+                    } else {
+                        safe_label
+                    }
+                );
+                out.findings.push(FindingDraft {
+                    title: format!("Embedded OLE10Native object ({label})"),
+                    category: "embedded".to_string(),
+                    severity: Severity::Info,
+                    confidence: Confidence::Confirmed,
+                    status: EvidenceStatus::Extracted,
+                    description: format!(
+                        "Extracted {} bytes from OLE10Native stream '{stream_name}' (original label '{label}').",
+                        payload.len()
+                    ),
+                    evidence: format!("label={label}, size={}", payload.len()),
+                    offset: Some(0),
+                    extraction_hint: Some(child_name.clone()),
+                });
+                out.extracted.push(ExtractedArtifact {
+                    name: child_name,
+                    data: payload,
+                    step: TransformationStep {
+                        method: "ole10native_extract".to_string(),
+                        detail: format!("OLE10Native stream '{stream_name}'"),
+                        offset: Some(0),
+                        length: Some(bytes.len() as u64),
+                    },
+                    is_decode_step: false,
+                });
+            }
+            continue;
+        }
 
         // Legacy PowerPoint (.ppt) stores VBA projects inside ExOleObjStg (0x1011) records
         // within the "PowerPoint Document" stream, usually zlib-compressed with Z_SYNC_FLUSH.
@@ -632,6 +682,47 @@ pub fn decompress_ms_ovba_bytes(src: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Bounded OLE2/CFBF reader returning `(stream_name, stream_bytes)` pairs.
+/// Parse an MS-OLEDS `\x01Ole10Native` embedded object stream.
+/// Returns `(label_filename, payload_bytes)` with strict bounds checking.
+fn parse_ole10_native(stream: &[u8]) -> Option<(String, Vec<u8>)> {
+    if stream.len() < 10 {
+        return None;
+    }
+    let total_size = u32::from_le_bytes([stream[0], stream[1], stream[2], stream[3]]) as usize;
+    let body = stream.get(4..4usize.checked_add(total_size)?.min(stream.len()))?;
+    if body.len() < 4 {
+        return None;
+    }
+    // Skip flags (u16)
+    let mut pos = 2usize;
+    let read_cstr = |buf: &[u8], start: usize| -> Option<(String, usize)> {
+        let rel = buf.get(start..)?.iter().position(|&b| b == 0)?;
+        let s = String::from_utf8_lossy(&buf[start..start + rel]).into_owned();
+        Some((s, start + rel + 1))
+    };
+    let (label, next) = read_cstr(body, pos)?;
+    pos = next;
+    let (_org_path, next) = read_cstr(body, pos)?;
+    pos = next;
+    // flags2 (u32) + temp_path_len (u32)
+    if pos + 8 > body.len() {
+        return None;
+    }
+    pos += 4; // flags2 (typically 0x00000002)
+    let temp_len = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
+    pos = pos.checked_add(4)?.checked_add(temp_len)?;
+    if pos + 4 > body.len() {
+        return None;
+    }
+    let data_len = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
+    pos += 4;
+    let payload = body.get(pos..pos.checked_add(data_len)?)?;
+    if payload.is_empty() || payload.len() > MAX_VBA_OUT_BYTES * 8 {
+        return None;
+    }
+    Some((label, payload.to_vec()))
+}
+
 fn read_ole_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     if data.len() < 512 || data[..8] != OLE_MAGIC {
         return None;
@@ -1069,5 +1160,28 @@ End Sub\r\n"
             "expected unresolved item for encrypted Office document, got: {:?}",
             out.unresolved
         );
+    }
+
+    #[test]
+    fn extracts_ole10_native_embedded_object() {
+        let payload = b"LNK_PAYLOAD_DEMO";
+        let mut body = Vec::new();
+        body.extend_from_slice(&2u16.to_le_bytes()); // flags
+        body.extend_from_slice(b"dropper.lnk\0");
+        body.extend_from_slice(b"C:\\temp\\dropper.lnk\0");
+        body.extend_from_slice(&2u32.to_le_bytes()); // flags2
+        let temp = b"C:\\tmp\\d.lnk\0";
+        body.extend_from_slice(&(temp.len() as u32).to_le_bytes());
+        body.extend_from_slice(temp);
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(payload);
+
+        let mut stream = (body.len() as u32).to_le_bytes().to_vec();
+        stream.extend_from_slice(&body);
+
+        let (label, got) = parse_ole10_native(&stream).expect("ole10native");
+        assert_eq!(label, "dropper.lnk");
+        assert_eq!(got, payload);
+        assert!(parse_ole10_native(&[0, 0, 0, 0]).is_none());
     }
 }
