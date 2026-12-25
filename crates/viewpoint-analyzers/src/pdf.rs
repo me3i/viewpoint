@@ -46,6 +46,44 @@ impl Analyzer for PdfAnalyzer {
             });
         }
 
+        // Best-effort metadata: page count, /Author, and /Encrypt presence.
+        let page_count = memmem::find_iter(data, b"/Page")
+            .filter(|&p| {
+                let next = data.get(p + 5).copied().unwrap_or(b' ');
+                next != b's' && !next.is_ascii_alphanumeric()
+            })
+            .count();
+        if page_count > 0 {
+            out.metadata.push(MetadataEntry {
+                group: "pdf".to_string(),
+                key: "pages_approx".to_string(),
+                value: page_count.to_string(),
+                offset: None,
+            });
+        }
+        if let Some(ap) = find_pdf_name(data, b"/Author") {
+            let rest = trim_pdf_ws(&data[(ap + 7).min(data.len())..data.len().min(ap + 263)]);
+            if let Some(inner) = rest.strip_prefix(b"(")
+                && let Some(end) = inner.iter().position(|&b| b == b')')
+            {
+                let author = String::from_utf8_lossy(&inner[..end]).into_owned();
+                if !author.is_empty() {
+                    out.metadata.push(MetadataEntry {
+                        group: "pdf".to_string(),
+                        key: "author".to_string(),
+                        value: author,
+                        offset: Some(ap as u64),
+                    });
+                }
+            }
+        }
+        out.metadata.push(MetadataEntry {
+            group: "pdf".to_string(),
+            key: "encrypted".to_string(),
+            value: (find_pdf_name(data, b"/Encrypt").is_some()).to_string(),
+            offset: None,
+        });
+
         // 1. Locate all `stream..endstream` binary ranges and inflate `/FlateDecode` streams.
         let mut stream_ranges: Vec<(usize, usize)> = Vec::new();
         let mut objstm_texts: Vec<Vec<u8>> = Vec::new();
