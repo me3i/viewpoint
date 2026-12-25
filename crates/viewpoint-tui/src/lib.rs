@@ -1893,15 +1893,23 @@ impl App {
         let lines = vec![
             Line::from(""),
             Line::from(Span::styled(
-                "  [r]  Export report bundle (JSON, MD, HTML + extracted)",
+                if popup.width < 58 {
+                    " [r] Bundle (JSON/MD/HTML)"
+                } else {
+                    "  [r]  Export report bundle (JSON, MD, HTML + extracted)"
+                },
                 self.text_style(),
             )),
             Line::from(Span::styled(
-                format!("  [a]  Export selected artifact: {art_label}"),
+                if popup.width < 58 {
+                    format!(" [a] Artifact: {art_label}")
+                } else {
+                    format!("  [a]  Export selected artifact: {art_label}")
+                },
                 self.text_style(),
             )),
             Line::from(""),
-            Line::from(Span::styled("  [Esc] Cancel", self.dim_style())),
+            Line::from(Span::styled(" [Esc] Cancel", self.dim_style())),
         ];
         let exp = Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -1911,8 +1919,10 @@ impl App {
 }
 
 fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
-    let w = max_w.min(area.width.saturating_sub(2)).min(area.width);
-    let h = max_h.min(area.height.saturating_sub(2)).min(area.height);
+    let h_margin = if area.width >= 20 { 4 } else { 2 };
+    let v_margin = if area.height >= 10 { 2 } else { 0 };
+    let w = max_w.min(area.width.saturating_sub(h_margin)).min(area.width);
+    let h = max_h.min(area.height.saturating_sub(v_margin)).min(area.height);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
     Rect::new(x, y, w, h)
