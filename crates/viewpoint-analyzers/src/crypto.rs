@@ -337,6 +337,15 @@ fn is_structured_format_for_xor(id: &str) -> bool {
     )
 }
 
+fn contains_known_flag_prefix(upper: &str) -> bool {
+    upper.contains("FLAG{")
+        || upper.contains("CTF{")
+        || upper.contains("CTFLEARN{")
+        || upper.contains("HTB{")
+        || upper.contains("PICOCTF{")
+        || upper.contains("THM{")
+}
+
 fn find_best_single_byte_xor(data: &[u8]) -> Option<(u8, i32, Vec<u8>)> {
     let input_printable = data
         .iter()
@@ -368,7 +377,7 @@ fn find_best_single_byte_xor(data: &[u8]) -> Option<(u8, i32, Vec<u8>)> {
         let decoded: Vec<u8> = data.iter().map(|&b| b ^ key).collect();
         let upper = String::from_utf8_lossy(&decoded).to_ascii_uppercase();
         let mut score = (printable * 100 / data.len()) as i32 + (spaces.min(20) as i32 * 2);
-        if upper.contains("FLAG{") || upper.contains("CTF{") {
+        if contains_known_flag_prefix(&upper) {
             score += 40;
         } else if upper.contains("HTTP") {
             score += 5;
@@ -450,7 +459,7 @@ fn find_best_repeating_xor(data: &[u8]) -> Option<(Vec<u8>, i32, Vec<u8>)> {
             / (decoded.len() as i32)
             - penalty;
         let upper = String::from_utf8_lossy(&decoded).to_ascii_uppercase();
-        let bonus = if upper.contains("FLAG{") || upper.contains("CTF{") {
+        let bonus = if contains_known_flag_prefix(&upper) {
             10
         } else {
             0
@@ -498,6 +507,27 @@ mod tests {
         let ctx = AnalyzerContext {
             id: &id,
             name: "enc.bin",
+            data: &xored,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Deep,
+            limits: &limits,
+        };
+        let out = CryptoAnalyzer.analyze(&ctx);
+        assert!(out.extracted.iter().any(|e| e.data == plain));
+    }
+
+    #[test]
+    fn deep_mode_finds_single_byte_xor_ctflearn_flag() {
+        let plain = b"secret message CTFlearn{xor_key_found_ok}";
+        let xored: Vec<u8> = plain.iter().map(|&b| b ^ 0x37).collect();
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&xored, "ctflearn_enc.bin");
+        let limits = Limits::for_mode(InvestigationMode::Deep);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "ctflearn_enc.bin",
             data: &xored,
             identification: &ident,
             depth: 0,

@@ -932,3 +932,108 @@ fn clean_high_entropy_certificate_pdf_has_no_warnings_or_high_entropy_finding() 
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn xor_hidden_ctflearn_and_custom_prefix_flags_are_reported() {
+    let engine = default_engine();
+
+    // 1. Single-byte XOR with CTFlearn{...} (short message, relies on known-prefix bonus).
+    let ctflearn_plain = b"secret message CTFlearn{xor_ctflearn_ok}";
+    let ctflearn_xor: Vec<u8> = ctflearn_plain.iter().map(|&b| b ^ 0x42).collect();
+    let report_ctflearn = engine.investigate_bytes(
+        "ctflearn.bin",
+        None,
+        ctflearn_xor,
+        InvestigationMode::Deep,
+        None,
+        None,
+    );
+    assert!(
+        report_ctflearn
+            .findings
+            .iter()
+            .any(|f| f.title == "Flag-like token detected"
+                && f.evidence == "CTFlearn{xor_ctflearn_ok}"),
+        "expected CTFlearn flag finding from XOR decode, got: {:?}",
+        report_ctflearn
+            .findings
+            .iter()
+            .map(|f| (&f.title, &f.evidence))
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Single-byte XOR with a custom NAME{...} prefix in a high-scoring English decode.
+    let custom_plain =
+        b"This is a clear English message that hides a custom flag ACME{custom_xor_flag_99} inside it.";
+    let custom_xor: Vec<u8> = custom_plain.iter().map(|&b| b ^ 0x2F).collect();
+    let report_custom = engine.investigate_bytes(
+        "custom.bin",
+        None,
+        custom_xor,
+        InvestigationMode::Deep,
+        None,
+        None,
+    );
+    assert!(
+        report_custom
+            .findings
+            .iter()
+            .any(|f| f.title == "Flag-like token detected"
+                && f.evidence == "ACME{custom_xor_flag_99}"),
+        "expected custom-prefix flag finding from high-scoring XOR decode, got: {:?}",
+        report_custom
+            .findings
+            .iter()
+            .map(|f| (&f.title, &f.evidence))
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Repeating-key XOR with a custom NAME{...} prefix in a high-scoring English decode.
+    let rxor_plain = b"This is a secret repeating XOR message for forensic testing that carries the token ZETA{rxor_custom_ok} with enough English letters.";
+    let rxor_key = [0xA5u8, 0x3C, 0xF1];
+    let rxor_bytes: Vec<u8> = rxor_plain
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ rxor_key[i % rxor_key.len()])
+        .collect();
+    let report_rxor = engine.investigate_bytes(
+        "rxor_custom.bin",
+        None,
+        rxor_bytes,
+        InvestigationMode::Deep,
+        None,
+        None,
+    );
+    assert!(
+        report_rxor
+            .findings
+            .iter()
+            .any(|f| f.title == "Flag-like token detected" && f.evidence == "ZETA{rxor_custom_ok}"),
+        "expected custom-prefix flag finding from high-scoring repeating-key XOR decode, got: {:?}",
+        report_rxor
+            .findings
+            .iter()
+            .map(|f| (&f.title, &f.evidence))
+            .collect::<Vec<_>>()
+    );
+
+    // 4. Clean document remains free of findings in Deep mode.
+    let clean_doc = b"This is an ordinary document with normal prose and no hidden data.\n";
+    let report_clean = engine.investigate_bytes(
+        "notes.txt",
+        None,
+        clean_doc.to_vec(),
+        InvestigationMode::Deep,
+        None,
+        None,
+    );
+    assert!(
+        report_clean.findings.is_empty(),
+        "expected clean document to have no findings in Deep mode, got: {:?}",
+        report_clean
+            .findings
+            .iter()
+            .map(|f| (&f.title, &f.evidence))
+            .collect::<Vec<_>>()
+    );
+}

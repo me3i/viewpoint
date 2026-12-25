@@ -402,22 +402,29 @@ impl Engine {
                 });
                 next_finding_num += 1;
             }
-            let from_xor_guess = item
+            let xor_steps: Vec<&TransformationStep> = item
                 .chain
                 .iter()
-                .any(|s| s.method.starts_with("xor_0x") || s.method.starts_with("rxor_"));
+                .filter(|s| s.method.starts_with("xor_0x") || s.method.starts_with("rxor_"))
+                .collect();
+            let from_xor_guess = !xor_steps.is_empty();
+            let high_scoring_xor =
+                from_xor_guess && xor_steps.iter().all(|s| is_high_scoring_xor_step(s));
             for ind in &record.indicators {
                 if ind.kind == "flag_pattern" || ind.kind == "secret_hint" {
-                    // Never report generic flag-like tokens derived from a heuristic XOR guess
-                    // unless they use a well-known CTF flag prefix.
+                    // For heuristic XOR decodes, always allow known CTF flag prefixes
+                    // and allow any well-formed NAME{...} flag when the decode is high-scoring.
                     if ind.kind == "flag_pattern" && from_xor_guess {
                         let lower = ind.value.to_ascii_lowercase();
                         let known_prefix = lower.starts_with("flag{")
                             || lower.starts_with("ctf{")
+                            || lower.starts_with("ctflearn{")
                             || lower.starts_with("htb{")
                             || lower.starts_with("picoctf{")
                             || lower.starts_with("thm{");
-                        if !known_prefix {
+                        let well_formed_high_score =
+                            high_scoring_xor && crate::strings::is_valid_flag_token(&ind.value);
+                        if !known_prefix && !well_formed_high_score {
                             continue;
                         }
                     }
@@ -679,6 +686,26 @@ impl Engine {
 fn push_unique(vec: &mut Vec<String>, item: String) {
     if !vec.contains(&item) {
         vec.push(item);
+    }
+}
+
+fn parse_xor_score(detail: &str) -> Option<i32> {
+    let idx = detail.rfind(", score ")?;
+    let rest = &detail[idx + 8..];
+    let end = rest.find(')')?;
+    rest[..end].trim().parse::<i32>().ok()
+}
+
+fn is_high_scoring_xor_step(step: &TransformationStep) -> bool {
+    let Some(score) = parse_xor_score(&step.detail) else {
+        return false;
+    };
+    if step.method.starts_with("xor_0x") {
+        score >= 120
+    } else if step.method.starts_with("rxor_") {
+        score >= 6
+    } else {
+        false
     }
 }
 
@@ -1234,6 +1261,45 @@ mod tests {
             .collect();
         assert_eq!(flag_findings.len(), 1);
         assert_eq!(flag_findings[0].severity, Severity::Info);
+    }
+
+    #[test]
+    fn xor_score_helper_distinguishes_high_and_low_scores() {
+        let high_single = TransformationStep {
+            method: "xor_0x5a".to_string(),
+            detail: "Single-byte XOR candidate (key 0x5a, score 124)".to_string(),
+            offset: Some(0),
+            length: Some(64),
+        };
+        let low_single = TransformationStep {
+            method: "xor_0x5a".to_string(),
+            detail: "Single-byte XOR candidate (key 0x5a, score 115)".to_string(),
+            offset: Some(0),
+            length: Some(64),
+        };
+        let high_repeat = TransformationStep {
+            method: "rxor_a53cf1".to_string(),
+            detail: "Repeating-key XOR candidate (key 0xa53cf1, score 7)".to_string(),
+            offset: Some(0),
+            length: Some(128),
+        };
+        let low_repeat = TransformationStep {
+            method: "rxor_a53cf1".to_string(),
+            detail: "Repeating-key XOR candidate (key 0xa53cf1, score 5)".to_string(),
+            offset: Some(0),
+            length: Some(128),
+        };
+        let missing_score = TransformationStep {
+            method: "xor_0x5a".to_string(),
+            detail: "Single-byte XOR candidate".to_string(),
+            offset: Some(0),
+            length: Some(64),
+        };
+        assert!(is_high_scoring_xor_step(&high_single));
+        assert!(!is_high_scoring_xor_step(&low_single));
+        assert!(is_high_scoring_xor_step(&high_repeat));
+        assert!(!is_high_scoring_xor_step(&low_repeat));
+        assert!(!is_high_scoring_xor_step(&missing_score));
     }
 
     #[test]
