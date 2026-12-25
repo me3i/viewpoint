@@ -118,6 +118,25 @@ pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
             continue;
         }
 
+        // Any Office file containing macros (legacy or OOXML/ODF) is at least SUSPICIOUS:
+        // macros can run code when enabled.
+        let is_macro_present = is_macro
+            && !title_lc.contains("no macro")
+            && (title_lc.contains("macro container")
+                || title_lc.contains("vba macro")
+                || title_lc.contains("office macro")
+                || title_lc.contains("macro source"));
+        if is_macro_present {
+            push_unique(
+                &mut suspicious_reasons,
+                format!(
+                    "Office file contains macros, which can run code ({})",
+                    f.title
+                ),
+            );
+            continue;
+        }
+
         // PDF dangerous actions (/Launch, /JavaScript, /JS, /OpenAction, /AA).
         // Verdict depends on what the action actually does: a view destination or Info-only
         // observation is never a threat.
@@ -792,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn benign_extracted_macro_with_no_autorun_is_not_dangerous() {
+    fn benign_extracted_macro_with_no_autorun_is_suspicious_not_dangerous() {
         let mut r = base_report("sample.ppt", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
         push_finding(
             &mut r,
@@ -802,11 +821,52 @@ mod tests {
             "1 VBA module(s)",
         );
         let v = compute_verdict(&r);
-        assert_eq!(v.level, VerdictLevel::NoThreatsFound);
+        assert_eq!(v.level, VerdictLevel::Suspicious);
+        assert!(
+            v.reasons
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("macros")
+                    && s.to_ascii_lowercase().contains("run code")),
+            "expected reason explaining macros can run code, got: {:?}",
+            v.reasons
+        );
         let (plain, _) = explain_finding(&r.findings[0]);
         assert!(
             !plain.to_ascii_lowercase().contains("automatically"),
             "benign macro must not be explained as auto-running: {plain}"
         );
+    }
+
+    #[test]
+    fn ooxml_macro_container_without_autorun_is_suspicious_and_autorun_launch_is_dangerous() {
+        let mut r_ooxml = base_report("book.xlsm", b"PK\x03\x04");
+        push_finding(
+            &mut r_ooxml,
+            "Office macro container detected (xl/vbaProject.bin)",
+            Severity::High,
+            "The XLSX package contains macro/VBA code at 'xl/vbaProject.bin' (never executed).",
+            "xl/vbaProject.bin",
+        );
+        let v_ooxml = compute_verdict(&r_ooxml);
+        assert_eq!(v_ooxml.level, VerdictLevel::Suspicious);
+        assert!(
+            v_ooxml
+                .reasons
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("macros")
+                    && s.to_ascii_lowercase().contains("run code")),
+            "expected reason explaining macros can run code, got: {:?}",
+            v_ooxml.reasons
+        );
+
+        let mut r_crit = base_report("evil.docm", b"PK\x03\x04");
+        push_finding(
+            &mut r_crit,
+            "Office macro auto-run with program launch/download",
+            Severity::Critical,
+            "Extracted VBA source combines auto-run trigger 'autoopen' with launch/download API 'shell '.",
+            "trigger=autoopen, action=shell ",
+        );
+        assert_eq!(compute_verdict(&r_crit).level, VerdictLevel::Dangerous);
     }
 }
