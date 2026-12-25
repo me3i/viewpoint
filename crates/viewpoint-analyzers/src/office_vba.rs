@@ -116,12 +116,22 @@ fn inspect_ole_vba_inner(data: &[u8], parent_name: &str, depth: usize, out: &mut
     let mut macro_count = 0usize;
     let mut combined_source = String::new();
     let mut has_vba_storage = false;
+    let mut has_encryption_info = false;
+    let mut has_encrypted_package = false;
     let mut nested_ole_storages: Vec<(usize, Vec<u8>)> = Vec::new();
 
     for (stream_name, bytes) in &streams {
         let lower_name = stream_name.to_ascii_lowercase();
         if lower_name == "_vba_project" || lower_name == "project" {
             has_vba_storage = true;
+        }
+        if lower_name == "encryptioninfo" {
+            has_encryption_info = true;
+            continue;
+        }
+        if lower_name == "encryptedpackage" {
+            has_encrypted_package = true;
+            continue;
         }
 
         // Legacy PowerPoint (.ppt) stores VBA projects inside ExOleObjStg (0x1011) records
@@ -204,6 +214,41 @@ fn inspect_ole_vba_inner(data: &[u8], parent_name: &str, depth: usize, out: &mut
                 "VBA macro storage present in '{parent_name}' but module source could not be extracted"
             ),
             offset: None,
+            limit_hit: false,
+        });
+    }
+
+    if has_encryption_info || has_encrypted_package {
+        let streams_found = match (has_encryption_info, has_encrypted_package) {
+            (true, true) => "EncryptionInfo, EncryptedPackage",
+            (true, false) => "EncryptionInfo",
+            (false, true) => "EncryptedPackage",
+            (false, false) => unreachable!(),
+        };
+        out.metadata.push(MetadataEntry {
+            group: "office".to_string(),
+            key: "encrypted".to_string(),
+            value: "true".to_string(),
+            offset: Some(0),
+        });
+        out.findings.push(FindingDraft {
+            title: "Encrypted Office document".to_string(),
+            category: "crypto".to_string(),
+            severity: Severity::Info,
+            confidence: Confidence::Confirmed,
+            status: EvidenceStatus::Unresolved,
+            description: format!(
+                "OLE container holds {streams_found}; document contents and any macros are encrypted and could not be inspected."
+            ),
+            evidence: streams_found.to_string(),
+            offset: Some(0),
+            extraction_hint: None,
+        });
+        out.unresolved.push(UnresolvedDraft {
+            reason: format!(
+                "Encrypted Office document ({streams_found}); contents and macros were not inspected"
+            ),
+            offset: Some(0),
             limit_hit: false,
         });
     }
@@ -1002,6 +1047,27 @@ End Sub\r\n"
         assert!(
             !out.unresolved.is_empty(),
             "corrupt compressed ExOleObjStg must emit an unresolved entry"
+        );
+    }
+
+    #[test]
+    fn detects_encrypted_office_ole_document_as_unresolved() {
+        let ole = build_minimal_ole("EncryptionInfo", &[0x04, 0x00, 0x02, 0x00, 0x40, 0x00]);
+        let mut out = AnalyzerOutput::default();
+        inspect_ole_vba(&ole, "encrypted.docx", &mut out);
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.title == "Encrypted Office document" && f.severity == Severity::Info),
+            "expected encrypted Office INFO finding, got: {:?}",
+            out.findings
+        );
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|u| u.reason.contains("Encrypted Office document")),
+            "expected unresolved item for encrypted Office document, got: {:?}",
+            out.unresolved
         );
     }
 }
