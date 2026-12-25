@@ -28,7 +28,7 @@ Support levels:
 | Format | Support | Notes |
 |---|---|---|
 | PDF | `FULL` | Structure, FlateDecode streams, JS/OpenAction/AA, and embedded files. |
-| Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB) | `PARTIAL` | Metadata, text preview, external links, and basic OOXML/OLE parsing; PowerPoint VBA macro extraction unproven on oletools sample_with_vba.ppt. |
+| Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB) | `PARTIAL` | Metadata, text preview, external links, OOXML/OLE parsing, and VBA macro extraction (including compressed PowerPoint ExOleObjStg) verified on external DOC/XLS/PPT samples; XLM macro sheets and encrypted/DRM documents are not decoded. |
 | JSON / XML / HTML | `FULL` | Structural parsing and embedded content inspection. |
 | SQLite 3 | `PARTIAL` | Header metadata only; table rows are not dumped. |
 | RTF / Markdown / YAML / CSV | `IDENTIFY ONLY` | Generic text fallback only. |
@@ -49,7 +49,7 @@ Support levels:
 | BZIP2 | `FULL` | Bounded decompression with CRC32 and bomb guard. |
 | XZ | `FULL` | Bounded decompression with CRC32 and bomb guard. |
 | Zstandard (Zstd) | `FULL` | Bounded decompression with checksum and bomb guard. |
-| 7z | `PARTIAL` | Bounded extraction (Copy/LZMA/LZMA2/Deflate) and encryption detection; BZIP2/encrypted/PPMd/BCJ2 streams not extracted. |
+| 7z | `PARTIAL` | Bounded extraction (Copy/LZMA/LZMA2/Deflate/BZIP2) and encryption detection; encrypted/PPMd/BCJ2 streams not extracted. |
 | CAB | `FULL` | Bounded extraction (MSZIP/LZX/None) and traversal checks. |
 | RAR (RAR4/RAR5) | `IDENTIFY ONLY` | Signature only; proprietary format has no pure-Rust decoder. |
 

@@ -667,7 +667,7 @@ fn format_report(
     // 1. VERDICT (no extra box)
     let v_col = match verdict.level {
         VerdictLevel::Dangerous => theme.red,
-        VerdictLevel::Suspicious => theme.yellow,
+        VerdictLevel::Suspicious | VerdictLevel::Incomplete => theme.yellow,
         VerdictLevel::NoThreatsFound => theme.green,
     };
     let v_headline = format!("{} {}", verdict.level.symbol(), verdict.level.label());
@@ -1126,7 +1126,7 @@ fn format_compact_row(
 ) -> String {
     let v_col = match verdict {
         VerdictLevel::Dangerous => theme.red,
-        VerdictLevel::Suspicious => theme.yellow,
+        VerdictLevel::Suspicious | VerdictLevel::Incomplete => theme.yellow,
         VerdictLevel::NoThreatsFound => theme.green,
     };
     let safe_name = escape_terminal_text(name, 256);

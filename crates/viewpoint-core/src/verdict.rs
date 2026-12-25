@@ -14,6 +14,7 @@ use crate::strings::find_flags;
 pub enum VerdictLevel {
     Dangerous,
     Suspicious,
+    Incomplete,
     NoThreatsFound,
 }
 
@@ -23,6 +24,7 @@ impl VerdictLevel {
         match self {
             Self::Dangerous => "DANGEROUS",
             Self::Suspicious => "SUSPICIOUS",
+            Self::Incomplete => "INCOMPLETE CHECK",
             Self::NoThreatsFound => "NO THREATS FOUND",
         }
     }
@@ -32,6 +34,7 @@ impl VerdictLevel {
         match self {
             Self::Dangerous => "[!!]",
             Self::Suspicious => "[!]",
+            Self::Incomplete => "[?]",
             Self::NoThreatsFound => "[ok]",
         }
     }
@@ -91,19 +94,22 @@ pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
         }
 
         // Office macros with auto-run triggers.
+        // Only escalate when severity is at least High (an Info finding saying
+        // "No auto-run or launch/download trigger detected" must never match).
         let is_macro = title_lc.contains("macro") || desc_lc.contains("macro");
-        let is_autorun = title_lc.contains("auto-run")
-            || title_lc.contains("autorun")
-            || desc_lc.contains("auto-run")
-            || desc_lc.contains("autorun")
-            || desc_lc.contains("autoopen")
-            || desc_lc.contains("autoexec")
-            || desc_lc.contains("document_open")
-            || desc_lc.contains("workbook_open")
-            || ev_lc.contains("autoopen")
-            || ev_lc.contains("autoexec")
-            || ev_lc.contains("document_open")
-            || ev_lc.contains("workbook_open");
+        let is_autorun = f.severity >= Severity::High
+            && (title_lc.contains("auto-run")
+                || title_lc.contains("autorun")
+                || desc_lc.contains("auto-run")
+                || desc_lc.contains("autorun")
+                || desc_lc.contains("autoopen")
+                || desc_lc.contains("autoexec")
+                || desc_lc.contains("document_open")
+                || desc_lc.contains("workbook_open")
+                || ev_lc.contains("autoopen")
+                || ev_lc.contains("autoexec")
+                || ev_lc.contains("document_open")
+                || ev_lc.contains("workbook_open"));
         if is_macro && is_autorun {
             push_unique(
                 &mut danger_reasons,
@@ -172,13 +178,37 @@ pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
         }
     }
 
-    // 3. Also check unresolved items for bomb guards triggered during decompression.
+    // 3. Check unresolved items for bomb guards and uninspected macros / active content.
+    let mut uninspected_reasons: Vec<String> = Vec::new();
     for u in &report.unresolved {
         let r_lc = u.reason.to_ascii_lowercase();
         if r_lc.contains("bomb") || r_lc.contains("ratio") && r_lc.contains("exceed") {
             push_unique(
                 &mut danger_reasons,
                 "Decompression stopped by archive bomb protection".to_string(),
+            );
+        }
+        if is_uninspected_active_content_reason(&r_lc) {
+            push_unique(
+                &mut uninspected_reasons,
+                format!("Not checked: {}", u.reason),
+            );
+        }
+    }
+
+    // 4. Encrypted/unreadable findings where inner active content could not be inspected.
+    for f in &report.findings {
+        let t_lc = f.title.to_ascii_lowercase();
+        let d_lc = f.description.to_ascii_lowercase();
+        if t_lc.contains("encrypted")
+            && (d_lc.contains("password")
+                || d_lc.contains("cannot be")
+                || d_lc.contains("could not")
+                || d_lc.contains("unreadable"))
+        {
+            push_unique(
+                &mut uninspected_reasons,
+                format!("Not checked: {} ({})", f.title, f.evidence),
             );
         }
     }
@@ -197,6 +227,13 @@ pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
             reasons: suspicious_reasons,
             disclaimer: NOT_AN_ANTIVIRUS.to_string(),
         }
+    } else if !uninspected_reasons.is_empty() {
+        uninspected_reasons.truncate(6);
+        Verdict {
+            level: VerdictLevel::Incomplete,
+            reasons: uninspected_reasons,
+            disclaimer: NOT_AN_ANTIVIRUS.to_string(),
+        }
     } else {
         Verdict {
             level: VerdictLevel::NoThreatsFound,
@@ -207,6 +244,31 @@ pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
             disclaimer: NOT_AN_ANTIVIRUS.to_string(),
         }
     }
+}
+
+fn is_uninspected_active_content_reason(reason_lc: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "macro",
+        "vba",
+        "exoleobjstg",
+        "ole2",
+        "ole ",
+        "active content",
+        "not inspected",
+        "could not be extracted",
+        "could not be decompressed",
+        "could not be parsed",
+        "could not open",
+        "encrypted",
+        "password",
+        "unsupported compression",
+        "unsupported codec",
+        "proprietary codec",
+        "unsupportedcompressionmethod",
+        "script",
+        "javascript",
+    ];
+    NEEDLES.iter().any(|n| reason_lc.contains(n))
 }
 
 fn is_benign_hidden_data_title(title_lc: &str) -> bool {
@@ -230,6 +292,7 @@ pub fn explain_finding(finding: &Finding) -> (String, String) {
             "Verify the flag string shown in the FLAGS FOUND section.".to_string(),
         )
     } else if t.contains("macro")
+        && finding.severity >= Severity::High
         && (t.contains("auto-run") || d.contains("auto-run") || d.contains("autoopen"))
     {
         (
@@ -415,6 +478,12 @@ pub fn suggested_next_steps(
         VerdictLevel::Suspicious => {
             steps.push(
                 "Review the highlighted findings below before opening or sharing this file."
+                    .to_string(),
+            );
+        }
+        VerdictLevel::Incomplete => {
+            steps.push(
+                "Some macros, active content, or container contents could not be inspected; do not treat this file as clean."
                     .to_string(),
             );
         }
@@ -685,6 +754,59 @@ mod tests {
         assert!(
             !next.contains("What is inside?"),
             "Next text must not reference 'What is inside?', got: {next}"
+        );
+    }
+
+    #[test]
+    fn uninspected_macros_or_encrypted_content_never_get_no_threats_found() {
+        let mut r = base_report("mystery.ppt", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+        r.unresolved.push(crate::model::UnresolvedItem {
+            artifact_id: r.artifacts[0].id.clone(),
+            analyzer: "ole_office".to_string(),
+            reason: "PowerPoint compressed ExOleObjStg #0 could not be decompressed; embedded OLE/VBA storage not inspected".to_string(),
+            offset: Some(0),
+            limit_hit: false,
+        });
+        let v = compute_verdict(&r);
+        assert_eq!(v.level, VerdictLevel::Incomplete);
+        assert_ne!(v.level, VerdictLevel::NoThreatsFound);
+        assert!(
+            v.reasons
+                .iter()
+                .any(|s| s.contains("Not checked:") && s.contains("VBA")),
+            "expected reason describing what was not checked, got: {:?}",
+            v.reasons
+        );
+
+        let mut r_enc = base_report("secret.7z", b"7z\xBC\xAF\x27\x1C");
+        r_enc.unresolved.push(crate::model::UnresolvedItem {
+            artifact_id: r_enc.artifacts[0].id.clone(),
+            analyzer: "archive".to_string(),
+            reason: "Encrypted 7z entry requires a password".to_string(),
+            offset: None,
+            limit_hit: false,
+        });
+        let v_enc = compute_verdict(&r_enc);
+        assert_eq!(v_enc.level, VerdictLevel::Incomplete);
+        assert_ne!(v_enc.level, VerdictLevel::NoThreatsFound);
+    }
+
+    #[test]
+    fn benign_extracted_macro_with_no_autorun_is_not_dangerous() {
+        let mut r = base_report("sample.ppt", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+        push_finding(
+            &mut r,
+            "Office VBA macro source extracted (1 module(s))",
+            Severity::Info,
+            "Macro source was statically extracted (never executed). No auto-run or launch/download trigger detected.",
+            "1 VBA module(s)",
+        );
+        let v = compute_verdict(&r);
+        assert_eq!(v.level, VerdictLevel::NoThreatsFound);
+        let (plain, _) = explain_finding(&r.findings[0]);
+        assert!(
+            !plain.to_ascii_lowercase().contains("automatically"),
+            "benign macro must not be explained as auto-running: {plain}"
         );
     }
 }

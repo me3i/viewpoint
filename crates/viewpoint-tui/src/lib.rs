@@ -1451,7 +1451,7 @@ impl App {
                 let flags = collect_flags(report);
                 let v_style = match verdict.level {
                     VerdictLevel::Dangerous => self.red_style(),
-                    VerdictLevel::Suspicious => self.yellow_style(),
+                    VerdictLevel::Suspicious | VerdictLevel::Incomplete => self.yellow_style(),
                     VerdictLevel::NoThreatsFound => self.green_style(),
                 };
 

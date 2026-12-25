@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.5.3"
+version = "1.5.4"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -41,7 +41,7 @@ zip = { version = "9.10", default-features = false, features = ["deflate"] }
 bzip2-rs = "0.1"
 lzma-rs = "0.3"
 ruzstd = "0.9"
-sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress", "deflate"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress", "deflate", "bzip2"] }
 cab = "0.6"
 signal-hook = "0.4"
 yara-x = { version = "=1.5.0", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp", "math-module", "string-module", "hash-module"] }

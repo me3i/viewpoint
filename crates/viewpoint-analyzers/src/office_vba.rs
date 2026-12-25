@@ -4,10 +4,12 @@
 //! `vbaProject.bin` streams extracted from `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`.
 
 use std::collections::HashSet;
+use std::io::Read;
 
+use flate2::read::ZlibDecoder;
 use viewpoint_core::{
     Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
-    FindingDraft, MetadataEntry, Severity, TransformationStep,
+    FindingDraft, MetadataEntry, Severity, TransformationStep, UnresolvedDraft,
 };
 
 const OLE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
@@ -18,6 +20,10 @@ const MAX_DIR_ENTRIES: usize = 1_024;
 const MAX_STREAM_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_STREAM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VBA_OUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_OLE_DEPTH: usize = 2;
+const MAX_PPT_RECORDS: usize = 100_000;
+const MAX_PPT_EX_OLE_STGS: usize = 32;
+const PPT_REC_EX_OLE_OBJ_STG: u16 = 0x1011;
 
 const AUTORUN_TRIGGERS: &[&str] = &[
     "autoopen",
@@ -74,22 +80,58 @@ impl Analyzer for OleOfficeAnalyzer {
 /// Extracts any VBA macro source streams into `out.extracted` and emits findings when auto-run
 /// triggers are combined with program launch or download indicators.
 pub fn inspect_ole_vba(data: &[u8], parent_name: &str, out: &mut AnalyzerOutput) {
+    inspect_ole_vba_inner(data, parent_name, 0, out);
+}
+
+fn inspect_ole_vba_inner(data: &[u8], parent_name: &str, depth: usize, out: &mut AnalyzerOutput) {
+    if depth > MAX_OLE_DEPTH {
+        out.unresolved.push(UnresolvedDraft {
+            reason: format!("Nested OLE2 storage in '{parent_name}' exceeded max depth ({MAX_OLE_DEPTH}); macro content not inspected"),
+            offset: None,
+            limit_hit: true,
+        });
+        return;
+    }
+
     let Some(streams) = read_ole_streams(data) else {
+        if depth == 0 && data.starts_with(&OLE_MAGIC) {
+            out.unresolved.push(UnresolvedDraft {
+                reason: "OLE2/CFBF container structure could not be parsed; macros or embedded active content were not inspected".to_string(),
+                offset: Some(0),
+                limit_hit: false,
+            });
+        }
         return;
     };
 
-    out.metadata.push(MetadataEntry {
-        group: "office".to_string(),
-        key: "ole_stream_count".to_string(),
-        value: streams.len().to_string(),
-        offset: Some(0),
-    });
+    if depth == 0 {
+        out.metadata.push(MetadataEntry {
+            group: "office".to_string(),
+            key: "ole_stream_count".to_string(),
+            value: streams.len().to_string(),
+            offset: Some(0),
+        });
+    }
 
     let mut macro_count = 0usize;
     let mut combined_source = String::new();
+    let mut has_vba_storage = false;
+    let mut nested_ole_storages: Vec<(usize, Vec<u8>)> = Vec::new();
 
-    for (stream_name, bytes) in streams {
+    for (stream_name, bytes) in &streams {
         let lower_name = stream_name.to_ascii_lowercase();
+        if lower_name == "_vba_project" || lower_name == "project" {
+            has_vba_storage = true;
+        }
+
+        // Legacy PowerPoint (.ppt) stores VBA projects inside ExOleObjStg (0x1011) records
+        // within the "PowerPoint Document" stream, usually zlib-compressed with Z_SYNC_FLUSH.
+        if lower_name == "powerpoint document" && depth < MAX_OLE_DEPTH {
+            let stgs = extract_ppt_ex_ole_stgs(bytes, parent_name, out);
+            nested_ole_storages.extend(stgs);
+            continue;
+        }
+
         // Skip CFBF metadata streams that never hold VBA module source.
         if matches!(
             lower_name.as_str(),
@@ -101,6 +143,8 @@ pub fn inspect_ole_vba(data: &[u8], parent_name: &str, out: &mut AnalyzerOutput)
                 | "1table"
                 | "0table"
                 | "workbook"
+                | "current user"
+                | "pictures"
                 | "summaryinformation"
                 | "documentsummaryinformation"
         ) || lower_name.contains("compobj")
@@ -108,7 +152,7 @@ pub fn inspect_ole_vba(data: &[u8], parent_name: &str, out: &mut AnalyzerOutput)
             continue;
         }
 
-        let source_opt = extract_vba_module_source(&bytes);
+        let source_opt = extract_vba_module_source(bytes);
         let Some(source) = source_opt else {
             continue;
         };
@@ -146,18 +190,192 @@ pub fn inspect_ole_vba(data: &[u8], parent_name: &str, out: &mut AnalyzerOutput)
         });
     }
 
-    if macro_count == 0 {
-        return;
+    if macro_count > 0 {
+        out.metadata.push(MetadataEntry {
+            group: "office".to_string(),
+            key: "vba_modules_extracted".to_string(),
+            value: macro_count.to_string(),
+            offset: None,
+        });
+        analyze_vba_source(&combined_source, macro_count, out);
+    } else if has_vba_storage {
+        out.unresolved.push(UnresolvedDraft {
+            reason: format!(
+                "VBA macro storage present in '{parent_name}' but module source could not be extracted"
+            ),
+            offset: None,
+            limit_hit: false,
+        });
     }
 
-    out.metadata.push(MetadataEntry {
-        group: "office".to_string(),
-        key: "vba_modules_extracted".to_string(),
-        value: macro_count.to_string(),
-        offset: None,
-    });
+    for (idx, stg_bytes) in nested_ole_storages {
+        let child_parent = format!("{parent_name}::ole_stg_{idx}");
+        inspect_ole_vba_inner(&stg_bytes, &child_parent, depth + 1, out);
+    }
+}
 
-    analyze_vba_source(&combined_source, macro_count, out);
+/// Walk MS-PPT record headers inside a `PowerPoint Document` stream and decompress
+/// any `ExOleObjStg` (`0x1011`) OLE2 storage records (including VBA macro storage).
+fn extract_ppt_ex_ole_stgs(
+    pp_stream: &[u8],
+    parent_name: &str,
+    out: &mut AnalyzerOutput,
+) -> Vec<(usize, Vec<u8>)> {
+    let mut results = Vec::new();
+    let mut pos = 0usize;
+    let mut records = 0usize;
+    let mut stg_idx = 0usize;
+
+    while pos.saturating_add(8) <= pp_stream.len() && records < MAX_PPT_RECORDS {
+        records += 1;
+        let rec_ver_inst = u16::from_le_bytes([pp_stream[pos], pp_stream[pos + 1]]);
+        let rec_type = u16::from_le_bytes([pp_stream[pos + 2], pp_stream[pos + 3]]);
+        let rec_len = u32::from_le_bytes([
+            pp_stream[pos + 4],
+            pp_stream[pos + 5],
+            pp_stream[pos + 6],
+            pp_stream[pos + 7],
+        ]) as usize;
+        let rec_ver = rec_ver_inst & 0x0F;
+        let rec_inst = rec_ver_inst >> 4;
+        let body_start = pos + 8;
+
+        if rec_type == PPT_REC_EX_OLE_OBJ_STG {
+            if stg_idx >= MAX_PPT_EX_OLE_STGS {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!(
+                        "PowerPoint document '{parent_name}' exceeded max ExOleObjStg records ({MAX_PPT_EX_OLE_STGS}); remaining OLE storages not inspected"
+                    ),
+                    offset: Some(pos as u64),
+                    limit_hit: true,
+                });
+                break;
+            }
+            let Some(body_end) = body_start.checked_add(rec_len) else {
+                break;
+            };
+            let Some(payload) = pp_stream.get(body_start..body_end) else {
+                out.unresolved.push(UnresolvedDraft {
+                    reason: format!(
+                        "PowerPoint ExOleObjStg record at stream offset 0x{pos:x} is truncated; embedded OLE/VBA storage not inspected"
+                    ),
+                    offset: Some(pos as u64),
+                    limit_hit: false,
+                });
+                break;
+            };
+
+            let current_idx = stg_idx;
+            stg_idx += 1;
+
+            if rec_inst == 1 {
+                match decompress_ppt_ole_stg(payload) {
+                    Ok(dec) if dec.starts_with(&OLE_MAGIC) => {
+                        out.metadata.push(MetadataEntry {
+                            group: "office".to_string(),
+                            key: format!("ppt_ex_ole_stg_{current_idx}"),
+                            value: format!(
+                                "decompressed {} bytes -> {} bytes (compressed OLE2 storage)",
+                                payload.len(),
+                                dec.len()
+                            ),
+                            offset: Some(pos as u64),
+                        });
+                        results.push((current_idx, dec));
+                    }
+                    Ok(_) => {
+                        // Valid zlib stream, not an OLE2 container (e.g. non-OLE embedded object).
+                    }
+                    Err(msg) => {
+                        out.unresolved.push(UnresolvedDraft {
+                            reason: format!(
+                                "PowerPoint compressed ExOleObjStg #{current_idx} at stream offset 0x{pos:x} could not be decompressed ({msg}); embedded OLE/VBA storage not inspected"
+                            ),
+                            offset: Some(pos as u64),
+                            limit_hit: false,
+                        });
+                    }
+                }
+            } else if payload.starts_with(&OLE_MAGIC) {
+                if payload.len() > MAX_STREAM_BYTES {
+                    out.unresolved.push(UnresolvedDraft {
+                        reason: format!(
+                            "PowerPoint ExOleObjStg #{current_idx} at stream offset 0x{pos:x} exceeded size limit; embedded OLE/VBA storage not inspected"
+                        ),
+                        offset: Some(pos as u64),
+                        limit_hit: true,
+                    });
+                } else {
+                    results.push((current_idx, payload.to_vec()));
+                }
+            }
+        }
+
+        // Container records (ver == 0xF) hold nested child records immediately after the 8-byte header.
+        if rec_ver == 0x0F {
+            pos = body_start;
+        } else {
+            let Some(next) = body_start.checked_add(rec_len) else {
+                break;
+            };
+            pos = next;
+        }
+    }
+
+    results
+}
+
+/// Decompress a PowerPoint `ExOleObjStg` compressed payload:
+/// 4-byte LE uncompressed length followed by a zlib stream.
+/// PowerPoint commonly terminates the stream with `Z_SYNC_FLUSH` (`00 00 ff ff`) without
+/// a trailing Adler-32 checksum, so an `UnexpectedEof` is accepted once all `declared_len`
+/// bytes of a valid OLE2 header have been decoded.
+fn decompress_ppt_ole_stg(payload: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if payload.len() < 6 {
+        return Err("payload too short");
+    }
+    let declared_len =
+        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    if declared_len > MAX_STREAM_BYTES {
+        return Err("declared uncompressed size exceeds limit");
+    }
+    let cap = if declared_len == 0 {
+        MAX_STREAM_BYTES
+    } else {
+        declared_len
+    };
+    let mut decoder = ZlibDecoder::new(&payload[4..]);
+    let mut out = Vec::with_capacity(cap.min(64 * 1024));
+    let mut buf = [0u8; 8192];
+    loop {
+        let remaining = cap.saturating_sub(out.len());
+        if remaining == 0 {
+            // Check whether decoder has unexpected extra data beyond declared_len.
+            let mut probe = [0u8; 1];
+            match decoder.read(&mut probe) {
+                Ok(0) => return Ok(out),
+                Ok(_) => return Err("decompressed data exceeded declared size"),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(out),
+                Err(_) => return Err("zlib stream error"),
+            }
+        }
+        let max_read = buf.len().min(remaining);
+        match decoder.read(&mut buf[..max_read]) {
+            Ok(0) => {
+                return Ok(out);
+            }
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                if out.len() >= declared_len && declared_len >= 512 && out.starts_with(&OLE_MAGIC) {
+                    return Ok(out);
+                }
+                return Err("truncated zlib stream");
+            }
+            Err(_) => return Err("invalid zlib stream"),
+        }
+    }
 }
 
 fn analyze_vba_source(source: &str, module_count: usize, out: &mut AnalyzerOutput) {
@@ -723,5 +941,67 @@ End Sub\r\n"
         assert!(read_ole_streams(&OLE_MAGIC).is_none());
         assert!(decompress_ms_ovba_bytes(&[]).is_none());
         assert!(decompress_ms_ovba_bytes(&[0x01, 0xFF, 0xFF]).is_none());
+        assert!(decompress_ppt_ole_stg(&[]).is_err());
+        assert!(decompress_ppt_ole_stg(&[0xFF, 0xFF, 0xFF, 0x7F, 0x78, 0x01]).is_err());
+    }
+
+    #[test]
+    fn extracts_vba_from_compressed_ppt_ex_ole_obj_stg() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        let mut vba = b"Attribute VB_Name = \"Module1\"\r\n\
+Sub Auto_Open()\r\n\
+    MsgBox \"hello\"\r\n\
+End Sub\r\n"
+            .to_vec();
+        vba.resize(4096, b' ');
+        let inner_ole = build_minimal_ole("Module1", &vba);
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&inner_ole).expect("zlib write");
+        let mut zbytes = enc.finish().expect("zlib finish");
+        // Strip trailing Adler-32 checksum to mimic PowerPoint's Z_SYNC_FLUSH quirk.
+        zbytes.truncate(zbytes.len().saturating_sub(4));
+
+        let mut stg_payload = (inner_ole.len() as u32).to_le_bytes().to_vec();
+        stg_payload.extend_from_slice(&zbytes);
+
+        let mut ppt_stream = Vec::new();
+        // ExOleObjStg record: ver=0, inst=1 (compressed) => 0x0010, type=0x1011
+        ppt_stream.extend_from_slice(&0x0010u16.to_le_bytes());
+        ppt_stream.extend_from_slice(&PPT_REC_EX_OLE_OBJ_STG.to_le_bytes());
+        ppt_stream.extend_from_slice(&(stg_payload.len() as u32).to_le_bytes());
+        ppt_stream.extend_from_slice(&stg_payload);
+
+        let outer_ppt = build_minimal_ole("PowerPoint Document", &ppt_stream);
+        let mut out = AnalyzerOutput::default();
+        inspect_ole_vba(&outer_ppt, "deck.ppt", &mut out);
+        assert_eq!(out.extracted.len(), 1, "expected extracted VBA module");
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.title.contains("auto-run trigger") && f.severity == Severity::High),
+            "expected high auto-run finding, got: {:?}",
+            out.findings
+        );
+    }
+
+    #[test]
+    fn reports_unresolved_when_ppt_ex_ole_obj_stg_corrupt() {
+        let mut ppt_stream = Vec::new();
+        let bad_payload = [0x00, 0x10, 0x00, 0x00, 0x78, 0x9C, 0xFF, 0xFF, 0xFF];
+        ppt_stream.extend_from_slice(&0x0010u16.to_le_bytes());
+        ppt_stream.extend_from_slice(&PPT_REC_EX_OLE_OBJ_STG.to_le_bytes());
+        ppt_stream.extend_from_slice(&(bad_payload.len() as u32).to_le_bytes());
+        ppt_stream.extend_from_slice(&bad_payload);
+
+        let outer_ppt = build_minimal_ole("PowerPoint Document", &ppt_stream);
+        let mut out = AnalyzerOutput::default();
+        inspect_ole_vba(&outer_ppt, "corrupt.ppt", &mut out);
+        assert!(
+            !out.unresolved.is_empty(),
+            "corrupt compressed ExOleObjStg must emit an unresolved entry"
+        );
     }
 }

@@ -121,7 +121,11 @@ impl Analyzer for DiscoveryAnalyzer {
             }
             if let Some(end) = find_valid_zip_end(data, off, max_carve_len) {
                 let slice = &data[off..end];
-                if carved < max_carves && end > off + 4 {
+                // Legacy Office 97-2003 OLE2 files saved by Office 2007+ legitimately contain
+                // internal OOXML DrawingML roundtrip (`drs/`) and theme (`theme/`) XML ZIP packages.
+                let is_office_roundtrip = ctx.identification.primary.id == "ole"
+                    && is_office_internal_xml_zip(data, off, end);
+                if !is_office_roundtrip && carved < max_carves && end > off + 4 {
                     let name = format!("{}.carved_zip_{off}.zip", ctx.name);
                     out.findings.push(FindingDraft {
                         title: format!("Embedded ZIP archive at offset 0x{off:x}"),
@@ -293,6 +297,88 @@ fn validate_hit(data: &[u8], off: usize, id: &str) -> bool {
         "xz" => rem.len() >= 24 && rem[6] == 0x00 && (rem[7] & 0xF0) == 0x00,
         _ => rem.len() >= 16,
     }
+}
+
+/// Return `true` when the valid ZIP at `data[start..end]` contains exclusively
+/// Office internal DrawingML roundtrip (`drs/`) or theme (`theme/`) XML/rels metadata.
+/// Walks only the central directory headers (`PK\x01\x02`), with zero decompression.
+fn is_office_internal_xml_zip(data: &[u8], start: usize, end: usize) -> bool {
+    let slice = match data.get(start..end) {
+        Some(s) if s.len() >= 22 => s,
+        _ => return false,
+    };
+    let Some(eocd_rel) = memmem::rfind(slice, b"PK\x05\x06") else {
+        return false;
+    };
+    if eocd_rel + 22 > slice.len() {
+        return false;
+    }
+    let cd_size = u32::from_le_bytes([
+        slice[eocd_rel + 12],
+        slice[eocd_rel + 13],
+        slice[eocd_rel + 14],
+        slice[eocd_rel + 15],
+    ]) as usize;
+    let cd_off = u32::from_le_bytes([
+        slice[eocd_rel + 16],
+        slice[eocd_rel + 17],
+        slice[eocd_rel + 18],
+        slice[eocd_rel + 19],
+    ]) as usize;
+    if cd_size == 0 || cd_off.checked_add(cd_size) != Some(eocd_rel) {
+        return false;
+    }
+    let Some(cd) = slice.get(cd_off..eocd_rel) else {
+        return false;
+    };
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    let mut has_office_dir = false;
+    while pos < cd.len() {
+        if count >= 256 || pos + 46 > cd.len() || &cd[pos..pos + 4] != b"PK\x01\x02" {
+            return false;
+        }
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let name_start = pos + 46;
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            return false;
+        };
+        let Some(name_bytes) = cd.get(name_start..name_end) else {
+            return false;
+        };
+        let Ok(name) = std::str::from_utf8(name_bytes) else {
+            return false;
+        };
+        if name.contains("..") || name.contains('\\') {
+            return false;
+        }
+        let lc = name.to_ascii_lowercase();
+        let allowed = if lc == "[content_types].xml" || lc == "_rels/.rels" {
+            true
+        } else if lc == "tablestyles.xml" {
+            has_office_dir = true;
+            true
+        } else if lc.starts_with("drs/") || lc.starts_with("theme/") {
+            has_office_dir = true;
+            lc.ends_with(".xml") || lc.ends_with(".rels")
+        } else {
+            false
+        };
+        if !allowed {
+            return false;
+        }
+        let Some(next) = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+        else {
+            return false;
+        };
+        pos = next;
+        count += 1;
+    }
+    count > 0 && has_office_dir
 }
 
 /// Locate the end offset of a structurally valid ZIP archive starting at `start`.
@@ -546,6 +632,81 @@ mod tests {
         assert!(
             out_real.findings.iter().any(|f| f.title.contains("GZIP")),
             "real embedded GZIP stream must still be detected"
+        );
+    }
+
+    #[test]
+    fn skips_office_internal_xml_zips_in_ole_but_carves_real_zip() {
+        use std::io::Write as _;
+
+        fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut cur = std::io::Cursor::new(Vec::new());
+            {
+                let mut w = zip::ZipWriter::new(&mut cur);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                for (name, bytes) in entries {
+                    w.start_file(*name, opts).expect("start zip entry");
+                    w.write_all(bytes).expect("write zip entry");
+                }
+                w.finish().expect("finish zip");
+            }
+            cur.into_inner()
+        }
+
+        let office_meta = build_zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("_rels/.rels", b"<Relationships/>"),
+            ("drs/shapexml.xml", b"<p:sp/>"),
+        ]);
+        let table_styles = build_zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("_rels/.rels", b"<Relationships/>"),
+            ("tableStyles.xml", b"<a:tblStyleLst/>"),
+        ]);
+        let real_zip = build_zip(&[("payload.txt", b"suspicious payload")]);
+
+        let mut ole_benign = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        ole_benign.resize(512, 0);
+        ole_benign.extend_from_slice(&office_meta);
+        ole_benign.extend_from_slice(&table_styles);
+
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&ole_benign, "deck.ppt");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx_benign = AnalyzerContext {
+            id: &id,
+            name: "deck.ppt",
+            data: &ole_benign,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out_benign = DiscoveryAnalyzer.analyze(&ctx_benign);
+        assert!(
+            !out_benign.findings.iter().any(|f| f.title.contains("ZIP")),
+            "Office internal XML ZIPs must not be flagged: {:?}",
+            out_benign.findings
+        );
+
+        let mut ole_real = ole_benign.clone();
+        ole_real.extend_from_slice(&real_zip);
+        let ctx_real = AnalyzerContext {
+            id: &id,
+            name: "deck.ppt",
+            data: &ole_real,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out_real = DiscoveryAnalyzer.analyze(&ctx_real);
+        assert!(
+            out_real.findings.iter().any(|f| f.title.contains("ZIP")),
+            "real embedded ZIP inside OLE must still be flagged"
         );
     }
 }

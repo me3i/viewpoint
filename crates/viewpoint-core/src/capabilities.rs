@@ -163,7 +163,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         group: CapabilityGroup::Documents,
         format: "Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB)",
         level: SupportLevel::Partial,
-        notes: "Metadata, text preview, external links, and basic OOXML/OLE parsing; PowerPoint VBA macro extraction unproven on oletools sample_with_vba.ppt.",
+        notes: "Metadata, text preview, external links, OOXML/OLE parsing, and VBA macro extraction (including compressed PowerPoint ExOleObjStg) verified on external DOC/XLS/PPT samples; XLM macro sheets and encrypted/DRM documents are not decoded.",
     },
     CapabilityEntry {
         group: CapabilityGroup::Documents,
@@ -231,7 +231,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         group: CapabilityGroup::Archives,
         format: "7z",
         level: SupportLevel::Partial,
-        notes: "Bounded extraction (Copy/LZMA/LZMA2/Deflate) and encryption detection; BZIP2/encrypted/PPMd/BCJ2 streams not extracted.",
+        notes: "Bounded extraction (Copy/LZMA/LZMA2/Deflate/BZIP2) and encryption detection; encrypted/PPMd/BCJ2 streams not extracted.",
     },
     CapabilityEntry {
         group: CapabilityGroup::Archives,
