@@ -286,7 +286,7 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
         );
     }
 
-    // Documents
+    // Documents (ISO 32000-2 allows %PDF- header within first 1024 bytes)
     if data.starts_with(b"%PDF-") {
         push(
             out,
@@ -296,6 +296,19 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
             FormatCategory::Document,
             99,
             "%PDF- header",
+        );
+    } else if data[..data.len().min(1024)]
+        .windows(5)
+        .any(|w| w == b"%PDF-")
+    {
+        push(
+            out,
+            "pdf",
+            "PDF document",
+            "application/pdf",
+            FormatCategory::Document,
+            95,
+            "%PDF- header within first 1024 bytes (ISO 32000-2)",
         );
     }
     if data.starts_with(b"{\\rtf") {
@@ -356,7 +369,9 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
                 95,
                 "ZIP with ppt/presentation.xml",
             );
-        } else if memmem(window, b"mimetypeapplication/epub+zip") {
+        } else if memmem(window, b"application/epub+zip")
+            || memmem(data, b"META-INF/container.xml")
+        {
             push(
                 out,
                 "epub",
@@ -1132,7 +1147,7 @@ fn check_extension_mismatch(primary: &FormatDetection, name: &str) -> Option<Str
         "mkv" => matches!(ext.as_str(), "mkv" | "mka"),
         "gzip" => matches!(ext.as_str(), "gz" | "gzip" | "tgz"),
         "tar" => ext == "tar",
-        "bzip2" => matches!(ext.as_str(), "bz2" | "bzip2"),
+        "bzip2" => matches!(ext.as_str(), "bz2" | "bzip2" | "tbz" | "tbz2"),
         "xz" => ext == "xz",
         "zstd" => matches!(ext.as_str(), "zst" | "zstd"),
         "7z" => ext == "7z",
@@ -1352,5 +1367,19 @@ mod tests {
         assert!(ident.extension_mismatch.is_none());
         let bigtiff_be = b"MM\x00+\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10";
         assert_eq!(identify(bigtiff_be, "raw.tif").primary.id, "tiff");
+    }
+
+    #[test]
+    fn recognizes_tbz_extension_and_offset_pdf_header() {
+        let bz2 = b"BZh91AY&SY";
+        let ident = identify(bz2, "archive.tbz");
+        assert_eq!(ident.primary.id, "bzip2");
+        assert!(ident.extension_mismatch.is_none());
+
+        let mut pdf = vec![b' '; 64];
+        pdf.extend_from_slice(b"%PDF-2.0\n%%EOF");
+        let pdf_ident = identify(&pdf, "offset.pdf");
+        assert_eq!(pdf_ident.primary.id, "pdf");
+        assert!(pdf_ident.extension_mismatch.is_none());
     }
 }

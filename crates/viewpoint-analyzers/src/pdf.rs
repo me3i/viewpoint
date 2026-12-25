@@ -21,7 +21,7 @@ impl Analyzer for PdfAnalyzer {
     }
 
     fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
-        ctx.data.starts_with(b"%PDF-")
+        ctx.identification.primary.id == "pdf" || ctx.data.starts_with(b"%PDF-")
     }
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
