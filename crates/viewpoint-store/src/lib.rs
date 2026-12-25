@@ -54,7 +54,8 @@ impl WorkspaceStore {
 
     fn init_schema(&self) -> Result<(), StoreError> {
         self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS investigations (
+            "PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS investigations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 root_name TEXT NOT NULL,
                 root_path TEXT NOT NULL DEFAULT '',
@@ -70,7 +71,8 @@ impl WorkspaceStore {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 investigation_id INTEGER NOT NULL,
                 body TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_investigations_root_path ON investigations (root_path);
             CREATE INDEX IF NOT EXISTS idx_investigations_root_sha256 ON investigations (root_sha256);",
