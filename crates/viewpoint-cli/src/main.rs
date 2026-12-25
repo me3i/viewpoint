@@ -338,6 +338,9 @@ fn run_investigate(
             prompt_password_hidden("Encrypted ZIP detected. Password (Enter to skip): ")
     {
         if !password.is_empty()
+            && fs::metadata(&path)
+                .map(|m| m.len() <= Limits::for_mode(mode).max_artifact_bytes)
+                .unwrap_or(false)
             && let Ok(raw) = fs::read(&path)
         {
             match viewpoint_analyzers::archive::extract_encrypted_zip_entries(&raw, &password) {
@@ -363,8 +366,9 @@ fn run_investigate(
                 }
             }
         }
-        // Zero password buffer in memory before dropping.
-        password.clear();
+        // Zero password buffer bytes in memory before dropping (safe Rust, no unsafe).
+        let mut pw_bytes = std::mem::take(&mut password).into_bytes();
+        pw_bytes.fill(0);
     }
     record_history(&report);
     emit_report(&report, out, width, color_support)
@@ -385,8 +389,16 @@ fn prompt_password_hidden(prompt: &str) -> Option<String> {
         match event::read() {
             Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => match key.code {
                 KeyCode::Enter => break Some(pw),
-                KeyCode::Esc => break None,
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break None,
+                KeyCode::Esc => {
+                    let mut b = std::mem::take(&mut pw).into_bytes();
+                    b.fill(0);
+                    break None;
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let mut b = std::mem::take(&mut pw).into_bytes();
+                    b.fill(0);
+                    break None;
+                }
                 KeyCode::Backspace => {
                     pw.pop();
                 }

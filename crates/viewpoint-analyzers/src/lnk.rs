@@ -318,30 +318,25 @@ fn read_string_data(data: &[u8], pos: usize, is_unicode: bool) -> (Option<String
     let Some(len_bytes) = data.get(pos..pos + 2) else {
         return (None, data.len());
     };
-    let count = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
-    let count = count.min(MAX_STRING_CHARS);
+    let declared_count = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
+    let capped_count = declared_count.min(MAX_STRING_CHARS);
     let start = pos + 2;
+    let unit_bytes = if is_unicode { 2usize } else { 1usize };
+    let next_pos = start
+        .saturating_add(declared_count.saturating_mul(unit_bytes))
+        .min(data.len());
+    let read_bytes = capped_count.saturating_mul(unit_bytes);
+    let Some(slice) = data.get(start..start.saturating_add(read_bytes)) else {
+        return (None, next_pos);
+    };
     if is_unicode {
-        let byte_len = count.saturating_mul(2);
-        let Some(slice) = data.get(start..start + byte_len) else {
-            return (None, data.len());
-        };
         let units: Vec<u16> = slice
             .chunks_exact(2)
             .map(|p| u16::from_le_bytes([p[0], p[1]]))
             .collect();
-        (
-            Some(String::from_utf16_lossy(&units)),
-            start.saturating_add(byte_len),
-        )
+        (Some(String::from_utf16_lossy(&units)), next_pos)
     } else {
-        let Some(slice) = data.get(start..start + count) else {
-            return (None, data.len());
-        };
-        (
-            Some(String::from_utf8_lossy(slice).into_owned()),
-            start.saturating_add(count),
-        )
+        (Some(String::from_utf8_lossy(slice).into_owned()), next_pos)
     }
 }
 

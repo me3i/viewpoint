@@ -412,7 +412,7 @@ fn decode_zero_width(text: &str) -> Option<(Vec<u8>, String, u64)> {
 
 fn decode_whitespace_stego(text: &str) -> Option<(Vec<u8>, String)> {
     let mut bits_raw: Vec<u8> = Vec::new();
-    for line in text.lines() {
+    'lines: for line in text.lines() {
         let stripped = line.trim_end_matches('\r');
         let trailing: Vec<u8> = stripped
             .bytes()
@@ -425,7 +425,7 @@ fn decode_whitespace_stego(text: &str) -> Option<(Vec<u8>, String)> {
         for b in trailing.into_iter().rev() {
             bits_raw.push(b);
             if bits_raw.len() >= 16_384 {
-                break;
+                break 'lines;
             }
         }
     }

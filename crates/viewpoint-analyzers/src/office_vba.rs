@@ -16,6 +16,7 @@ const FREESECT: u32 = 0xFFFFFFFF;
 const MAX_SECTORS: usize = 65_536;
 const MAX_DIR_ENTRIES: usize = 1_024;
 const MAX_STREAM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_STREAM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VBA_OUT_BYTES: usize = 2 * 1024 * 1024;
 
 const AUTORUN_TRIGGERS: &[&str] = &[
@@ -519,9 +520,13 @@ fn read_ole_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     }
 
     let mut result = Vec::new();
+    let mut total_bytes_read = 0usize;
     for entry in entries {
         if entry.obj_type != 2 || entry.size == 0 || entry.size > MAX_STREAM_BYTES {
             continue;
+        }
+        if total_bytes_read.saturating_add(entry.size) > MAX_TOTAL_STREAM_BYTES {
+            break;
         }
         let stream_bytes =
             if entry.size < mini_cutoff && !mini_stream.is_empty() && !minifat.is_empty() {
@@ -536,6 +541,7 @@ fn read_ole_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
                 read_chain(data, &fat, entry.start_sector, sector_size, entry.size)
             };
         if let Some(bytes) = stream_bytes {
+            total_bytes_read = total_bytes_read.saturating_add(bytes.len());
             result.push((entry.name, bytes));
         }
     }

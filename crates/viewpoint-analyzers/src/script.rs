@@ -545,10 +545,21 @@ fn parse_js_string_literal(bytes: &[u8], pos: usize) -> Option<(String, usize)> 
             i += 2;
         } else if b == quote {
             return Some((out, i + 1));
+        } else if b.is_ascii() {
+            out.push(b as char);
+            i += 1;
         } else {
-            // Preserve UTF-8 characters safely.
-            let slice = std::str::from_utf8(&bytes[i..]).ok()?;
-            let ch = slice.chars().next()?;
+            // Decode a single UTF-8 character in O(1) without scanning the entire remaining buffer.
+            let win_end = (i + 4).min(bytes.len());
+            let win = &bytes[i..win_end];
+            let ch = match std::str::from_utf8(win) {
+                Ok(s) => s.chars().next()?,
+                Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&win[..e.valid_up_to()])
+                    .ok()?
+                    .chars()
+                    .next()?,
+                Err(_) => return None,
+            };
             out.push(ch);
             i += ch.len_utf8();
         }

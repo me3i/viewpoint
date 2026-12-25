@@ -18,6 +18,7 @@ const MAX_MIME_DEPTH: usize = 8;
 const MAX_MIME_PARTS: usize = 64;
 const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_URLS_PER_EMAIL: usize = 200;
+const MAX_MISMATCH_FINDINGS: usize = 32;
 
 static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)https?://[^\s<>"'()\[\]{},;]{3,512}"#).expect("valid URL_RE")
@@ -338,9 +339,7 @@ fn parse_mime_entity(
         if urls_seen.len() >= MAX_URLS_PER_EMAIL {
             break;
         }
-        let cleaned = m
-            .as_str()
-            .trim_end_matches(['.', ',', ';', ')', ']']);
+        let cleaned = m.as_str().trim_end_matches(['.', ',', ';', ')', ']']);
         if !cleaned.is_empty() {
             urls_seen.push(cleaned.to_string());
         }
@@ -348,7 +347,11 @@ fn parse_mime_entity(
 
     // Check mismatched HTML anchor link text (`<a href="https://evil.test">https://bank.test</a>`).
     if ct_lower.contains("text/html") || part_text.to_ascii_lowercase().contains("<a ") {
+        let mut mismatch_count = 0usize;
         for cap in ANCHOR_RE.captures_iter(&part_text) {
+            if mismatch_count >= MAX_MISMATCH_FINDINGS {
+                break;
+            }
             let (Some(href_m), Some(text_m)) = (cap.get(1), cap.get(2)) else {
                 continue;
             };
@@ -385,6 +388,7 @@ fn parse_mime_entity(
                     offset: Some(href_m.start() as u64),
                     extraction_hint: None,
                 });
+                mismatch_count += 1;
             }
         }
     }
