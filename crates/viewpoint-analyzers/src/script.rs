@@ -175,6 +175,9 @@ impl Analyzer for ScriptAnalyzer {
             }
         }
 
+        // 2b. Windows cmd.exe caret obfuscation and LOLBin dropper chains (static check only).
+        detect_windows_lolbin_dropper(text, &mut out);
+
         // 3. Layered static unmasking (only emit child artifacts if within decode depth).
         if ctx.decode_depth >= ctx.limits.max_decode_chain {
             return out;
@@ -443,6 +446,69 @@ impl Analyzer for ScriptAnalyzer {
         }
 
         out
+    }
+}
+
+fn detect_windows_lolbin_dropper(text: &str, out: &mut AnalyzerOutput) {
+    let lower = text.to_ascii_lowercase();
+    let has_cmd_exec = (lower.contains("cmd.exe") && lower.contains("/c"))
+        || lower.contains("cmd /c")
+        || lower.starts_with("/c ");
+    let deobf_lc = if lower.contains('^') {
+        lower.replace('^', "")
+    } else {
+        lower.clone()
+    };
+    let caret_obf_cmds = [
+        "start",
+        "cmd.exe",
+        "powershell",
+        "forfiles",
+        "rundll32",
+        "mshta",
+        "wscript",
+        "cscript",
+        "certutil",
+    ];
+    let has_caret_obf = lower.contains('^')
+        && lower
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\'' | '&' | '|'))
+            .any(|tok| {
+                if !tok.contains('^') {
+                    return false;
+                }
+                let stripped = tok.replace('^', "");
+                caret_obf_cmds.contains(&stripped.as_str())
+            });
+
+    let mut hits: Vec<&'static str> = Vec::new();
+    if deobf_lc.contains("jsc.exe") {
+        hits.push("jsc.exe");
+    }
+    if deobf_lc.contains("forfiles") && deobf_lc.contains("/c ") {
+        hits.push("forfiles /C");
+    }
+    if deobf_lc.contains("process.start") {
+        hits.push("Process.Start");
+    }
+    if has_caret_obf {
+        hits.push("caret-obfuscated command");
+    }
+    if !hits.is_empty() && (has_cmd_exec || has_caret_obf || hits.len() >= 2) {
+        out.findings.push(FindingDraft {
+            title: "Obfuscated Windows LOLBin dropper pattern".to_string(),
+            category: "script_security".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::High,
+            status: EvidenceStatus::Heuristic,
+            description: format!(
+                "Static scan detected Windows dropper/LOLBin indicators: {}. Never executed.",
+                hits.join(", ")
+            ),
+            evidence: hits.join(", "),
+            offset: Some(0),
+            extraction_hint: None,
+        });
     }
 }
 
@@ -872,6 +938,19 @@ mod tests {
                 .any(|f| f.severity >= Severity::Medium),
             "eval(atob(...)) must still warn at Medium+: {:?}",
             out_attack.findings
+        );
+    }
+
+    #[test]
+    fn detects_caret_obfuscated_windows_lolbin_dropper() {
+        let args = r#"/c "for /f %j in ('dir /b /s %SystemRoot%\*jsc.exe') do (^st^art "" /MIN %TEMP%\drop.exe)"#;
+        let out = run_script("padded.lnk.lnk_args.txt", args);
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.severity >= Severity::High && f.title.contains("LOLBin dropper")),
+            "expected HIGH LOLBin dropper finding, got: {:?}",
+            out.findings
         );
     }
 }
