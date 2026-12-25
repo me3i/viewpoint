@@ -174,6 +174,19 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
             90,
             "TIFF byte-order header",
         );
+    } else if data.len() >= 8
+        && ((data.starts_with(b"II+\x00") && data[4..8] == [0x08, 0x00, 0x00, 0x00])
+            || (data.starts_with(b"MM\x00+") && data[4..8] == [0x00, 0x08, 0x00, 0x00]))
+    {
+        push(
+            out,
+            "tiff",
+            "BigTIFF image",
+            "image/tiff",
+            FormatCategory::Image,
+            90,
+            "BigTIFF byte-order header (64-bit offsets)",
+        );
     }
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         push(
@@ -1094,7 +1107,7 @@ fn check_extension_mismatch(primary: &FormatDetection, name: &str) -> Option<Str
         "jpeg" => matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif"),
         "gif" => ext == "gif",
         "bmp" => ext == "bmp",
-        "tiff" => matches!(ext.as_str(), "tif" | "tiff"),
+        "tiff" => matches!(ext.as_str(), "tif" | "tiff" | "cr2" | "dng" | "nef" | "arw"),
         "webp" => ext == "webp",
         "pdf" => ext == "pdf",
         "zip" => matches!(
@@ -1319,5 +1332,25 @@ mod tests {
         let mut epub = b"PK\x03\x04\x14\x00\x00\x00\x08\x00".to_vec();
         epub.extend_from_slice(b"META-INF/container.xml");
         assert_eq!(identify(&epub, "book.epub").primary.id, "epub");
+    }
+
+    #[test]
+    fn recognizes_camera_raw_extensions_and_bigtiff_without_mismatch() {
+        let tiff_le = b"II*\x00\x08\x00\x00\x00";
+        for name in ["photo.cr2", "photo.dng", "photo.nef", "photo.arw"] {
+            let ident = identify(tiff_le, name);
+            assert_eq!(ident.primary.id, "tiff", "{name}");
+            assert!(
+                ident.extension_mismatch.is_none(),
+                "{name} should not trigger extension mismatch: {:?}",
+                ident.extension_mismatch
+            );
+        }
+        let bigtiff_le = b"II+\x00\x08\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00";
+        let ident = identify(bigtiff_le, "raw.dng");
+        assert_eq!(ident.primary.id, "tiff");
+        assert!(ident.extension_mismatch.is_none());
+        let bigtiff_be = b"MM\x00+\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10";
+        assert_eq!(identify(bigtiff_be, "raw.tif").primary.id, "tiff");
     }
 }
