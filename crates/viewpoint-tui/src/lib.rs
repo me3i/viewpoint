@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod crack_ui;
+
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -9,6 +11,7 @@ use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crack_ui::{CrackUiAction, CrackUiState};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -20,6 +23,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Tabs, Wrap};
 use ratatui::{Frame, Terminal};
+use viewpoint_analyzers::crack::{CrackFormat, detect_crack_info};
 use viewpoint_analyzers::default_engine;
 use viewpoint_core::brand::{
     BLUSH_PINK_256, BLUSH_PINK_RGB, BannerLineRole, CRIMSON_256, CRIMSON_RGB, ColorSupport,
@@ -27,7 +31,9 @@ use viewpoint_core::brand::{
     format_human_size, severity_symbol, short_child_name, shorten_middle, styled_banner_lines,
 };
 use viewpoint_core::verdict::{VerdictLevel, collect_flags, compute_verdict, explain_finding};
-use viewpoint_core::{ArtifactRecord, InvestigationMode, InvestigationReport, Severity};
+use viewpoint_core::{
+    ArtifactRecord, EvidenceStatus, InvestigationMode, InvestigationReport, Limits, Severity,
+};
 use viewpoint_report::{sanitize_filename, write_bundle};
 use viewpoint_store::{HistoryEntry, WorkspaceStore};
 
@@ -39,6 +45,7 @@ pub enum Screen {
     Workspaces,
     History,
     CanScan,
+    Crack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +135,9 @@ pub struct App {
     history_entries: Vec<HistoryEntry>,
     history_sel: usize,
     store_path: Option<PathBuf>,
+    crack: Option<CrackUiState>,
+    picking_wordlist: bool,
+    crack_return_screen: Screen,
     pub should_quit: bool,
 }
 
@@ -163,6 +173,9 @@ impl App {
             history_entries: Vec::new(),
             history_sel: 0,
             store_path: default_history_path(),
+            crack: None,
+            picking_wordlist: false,
+            crack_return_screen: Screen::Home,
             should_quit: false,
         };
         app.reload_dir();
@@ -200,6 +213,19 @@ impl App {
 
     /// Load an already-computed report directly into the Investigation screen.
     pub fn load_report(&mut self, report: InvestigationReport) {
+        self.crack = None;
+        if let Some(root) = report.artifacts.first()
+            && let Some(bytes) = &root.retained_bytes
+            && let Some(info) = detect_crack_info(bytes)
+        {
+            let target_path = report.root_path.as_ref().map(PathBuf::from);
+            self.crack = Some(CrackUiState::new(
+                report.root_name.clone(),
+                target_path,
+                info,
+                bytes.clone(),
+            ));
+        }
         self.status_msg = format!(
             "Loaded {} ({} artifacts, {} findings, {} ms)",
             report.root_name,
@@ -222,6 +248,121 @@ impl App {
         self.hex_offset = 0;
         self.search_query.clear();
         self.search_active = false;
+    }
+
+    /// Return `true` when an encrypted target has been detected and CRACK is available.
+    #[must_use]
+    pub fn has_crack_target(&self) -> bool {
+        self.crack.is_some()
+    }
+
+    /// Return `true` when a background crack job is actively running.
+    #[must_use]
+    pub fn is_crack_running(&self) -> bool {
+        self.crack.as_ref().is_some_and(CrackUiState::is_running)
+    }
+
+    /// Advance background crack telemetry, drain failed attempt logs, and merge decrypted
+    /// contents into the active investigation report as soon as a password is found.
+    pub fn tick(&mut self) {
+        let ready = self.crack.as_mut().and_then(CrackUiState::tick);
+        if let Some((format, entries)) = ready {
+            let count = entries.len();
+            self.merge_decrypted_entries(format, entries);
+            if count > 0 {
+                self.set_status(format!(
+                    "[ok] Decrypted {count} item(s) — press [Enter] or [v] to open investigation"
+                ));
+            } else {
+                self.set_status(
+                    "[ok] Password found (no extractable entries returned).".to_string(),
+                );
+            }
+        }
+    }
+
+    fn merge_decrypted_entries(&mut self, format: CrackFormat, entries: Vec<(String, Vec<u8>)>) {
+        let Some(report) = self.report.as_mut() else {
+            return;
+        };
+        let engine = default_engine();
+        let origin = report.root_path.clone();
+        let mode = self.mode;
+        let next_art_start = report.artifacts.len();
+        let next_find_start = report.findings.len();
+        let mut art_offset = next_art_start;
+        let mut find_offset = next_find_start;
+
+        for (entry_name, entry_bytes) in entries {
+            let mut child_report = engine.investigate_bytes(
+                &entry_name,
+                origin.clone(),
+                entry_bytes,
+                mode,
+                None,
+                None,
+            );
+            // Remap artifact and finding IDs so merged records never collide.
+            let mut id_map = std::collections::HashMap::new();
+            for (idx, a) in child_report.artifacts.iter_mut().enumerate() {
+                let new_id = viewpoint_core::ArtifactId(format!("A{:04}", art_offset + idx + 1));
+                id_map.insert(a.id.clone(), new_id.clone());
+                a.id = new_id;
+                if a.parent_id.is_none() {
+                    a.parent_id = Some(viewpoint_core::ArtifactId("A0001".to_string()));
+                } else if let Some(pid) = &a.parent_id
+                    && let Some(mapped) = id_map.get(pid)
+                {
+                    a.parent_id = Some(mapped.clone());
+                }
+                a.depth = a.depth.saturating_add(1);
+            }
+            art_offset += child_report.artifacts.len();
+            for (idx, f) in child_report.findings.iter_mut().enumerate() {
+                f.id = format!("F{:04}", find_offset + idx + 1);
+                if let Some(mapped) = id_map.get(&f.artifact_id) {
+                    f.artifact_id = mapped.clone();
+                }
+                if let Some(eref) = &f.extraction_ref
+                    && let Some(mapped) = id_map.get(eref)
+                {
+                    f.extraction_ref = Some(mapped.clone());
+                }
+            }
+            find_offset += child_report.findings.len();
+            report.artifacts.extend(child_report.artifacts);
+            report.findings.extend(child_report.findings);
+            report.unresolved.extend(child_report.unresolved);
+        }
+
+        let needle = match format {
+            CrackFormat::Zip => "encrypted zip",
+            CrackFormat::SevenZip => "encrypted 7z",
+            CrackFormat::Pdf => "pdf is encrypted",
+            CrackFormat::Office => "encrypted office",
+        };
+        report
+            .unresolved
+            .retain(|u| !u.reason.to_ascii_lowercase().contains(needle));
+        for f in &mut report.findings {
+            let t = f.title.to_ascii_lowercase();
+            if t.contains(needle) {
+                f.status = EvidenceStatus::Decoded;
+                f.description = format!(
+                    "Encrypted {} decrypted via offline password recovery (password not stored).",
+                    format.label()
+                );
+            }
+        }
+        report
+            .stats
+            .insert("artifacts".to_string(), report.artifacts.len());
+        report
+            .stats
+            .insert("findings".to_string(), report.findings.len());
+        report
+            .stats
+            .insert("unresolved".to_string(), report.unresolved.len());
     }
 
     fn reload_dir(&mut self) {
@@ -275,7 +416,24 @@ impl App {
     fn investigate(&mut self, path: &Path) {
         let engine = default_engine();
         match engine.investigate_path(path, self.mode, None, None) {
-            Ok(report) => self.load_report(report),
+            Ok(report) => {
+                self.load_report(report);
+                // Fallback detection when the encrypted root file exceeded the hex retention cap.
+                if self.crack.is_none()
+                    && fs::metadata(path)
+                        .map(|m| m.len() <= Limits::for_mode(self.mode).max_artifact_bytes)
+                        .unwrap_or(false)
+                    && let Ok(raw) = fs::read(path)
+                    && let Some(info) = detect_crack_info(&raw)
+                {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("artifact")
+                        .to_string();
+                    self.crack = Some(CrackUiState::new(name, Some(path.to_path_buf()), info, raw));
+                }
+            }
             Err(err) => {
                 self.set_status(format!("Error: {err}"));
             }
@@ -404,24 +562,66 @@ impl App {
             return;
         }
 
+        if self.screen == Screen::Crack {
+            if let Some(crack) = self.crack.as_mut() {
+                let action = crack.handle_key(key);
+                match action {
+                    CrackUiAction::None => {}
+                    CrackUiAction::Back => {
+                        self.screen = self.crack_return_screen;
+                    }
+                    CrackUiAction::OpenWordlistBrowser => {
+                        self.picking_wordlist = true;
+                        self.screen = Screen::Browser;
+                    }
+                    CrackUiAction::OpenInvestigation => {
+                        if self.report.is_some() {
+                            self.screen = Screen::Investigation;
+                            self.tab = Tab::Overview;
+                            self.scroll = 0;
+                        }
+                    }
+                    CrackUiAction::StatusMessage(msg) => {
+                        self.set_status(msg);
+                    }
+                }
+            } else {
+                self.screen = Screen::Home;
+            }
+            return;
+        }
+
         self.status_dirty = false;
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('x') if self.crack.is_some() => {
+                self.crack_return_screen = self.screen;
+                self.screen = Screen::Crack;
+            }
             KeyCode::Char('e') if self.screen == Screen::Investigation && self.report.is_some() => {
                 self.show_export = true;
             }
-            KeyCode::Char('h') if self.screen != Screen::Home => self.screen = Screen::Home,
-            KeyCode::Char('b') | KeyCode::Char('i') => self.screen = Screen::Browser,
+            KeyCode::Char('h') if self.screen != Screen::Home => {
+                self.picking_wordlist = false;
+                self.screen = Screen::Home;
+            }
+            KeyCode::Char('b') | KeyCode::Char('i') => {
+                self.picking_wordlist = false;
+                self.screen = Screen::Browser;
+            }
             KeyCode::Char('w') => {
+                self.picking_wordlist = false;
                 self.reload_history();
                 self.screen = Screen::Workspaces;
             }
             KeyCode::Char('y') => {
+                self.picking_wordlist = false;
                 self.reload_history();
                 self.screen = Screen::History;
             }
             KeyCode::Char('c') => {
+                self.picking_wordlist = false;
                 self.scroll = 0;
                 self.screen = Screen::CanScan;
             }
@@ -436,6 +636,7 @@ impl App {
                 Screen::Investigation => self.handle_inv_key(key.code),
                 Screen::Workspaces | Screen::History => self.handle_history_key(key.code),
                 Screen::CanScan => self.handle_can_scan_key(key.code),
+                Screen::Crack => {}
             },
         }
     }
@@ -476,12 +677,26 @@ impl App {
                     if entry.is_dir {
                         self.cwd = path;
                         self.reload_dir();
+                    } else if self.picking_wordlist {
+                        self.picking_wordlist = false;
+                        if let Some(crack) = self.crack.as_mut() {
+                            crack.set_wordlist_path(path.clone());
+                        }
+                        self.set_status(format!("Selected wordlist: {}", path.display()));
+                        self.screen = Screen::Crack;
                     } else {
                         self.investigate(&path);
                     }
                 }
             }
-            KeyCode::Esc => self.screen = Screen::Home,
+            KeyCode::Esc => {
+                if self.picking_wordlist {
+                    self.picking_wordlist = false;
+                    self.screen = Screen::Crack;
+                } else {
+                    self.screen = Screen::Home;
+                }
+            }
             _ => {}
         }
     }
@@ -858,11 +1073,13 @@ impl App {
 
             let screen_label = match self.screen {
                 Screen::Home => "HOME",
+                Screen::Browser if self.picking_wordlist => "PICK WORDLIST",
                 Screen::Browser => "BROWSER",
                 Screen::Investigation => "INVESTIGATION",
                 Screen::Workspaces => "WORKSPACES",
                 Screen::History => "HISTORY",
                 Screen::CanScan => "CAN SCAN",
+                Screen::Crack => "CRACK",
             };
             let header_line = if w < 46 {
                 Line::from(vec![
@@ -888,6 +1105,19 @@ impl App {
                 Screen::Workspaces => self.render_workspaces(frame, chunks[1]),
                 Screen::History => self.render_history(frame, chunks[1]),
                 Screen::CanScan => self.render_can_scan(frame, chunks[1]),
+                Screen::Crack => {
+                    let cs = self.color_support;
+                    let crimson = self.crimson();
+                    let accent = self.accent();
+                    let danger = self.danger_red();
+                    if let Some(crack) = self.crack.as_mut() {
+                        crack.render(frame, chunks[1], cs, crimson, accent, danger);
+                    } else {
+                        let empty = Paragraph::new("  No encrypted file loaded.")
+                            .block(self.rounded_block(" CRACK "));
+                        frame.render_widget(empty, chunks[1]);
+                    }
+                }
             }
 
             let footer = Paragraph::new(Span::styled(clip_plain(&footer_text, w), footer_style));
@@ -902,9 +1132,16 @@ impl App {
     }
 
     fn screen_footer_hint(&self, width: usize) -> &'static str {
+        let has_crack = self.crack.is_some();
         match self.screen {
             Screen::Home | Screen::Browser => {
-                if width < 55 {
+                if self.picking_wordlist {
+                    " Enter select wordlist  . hidden  Esc back to CRACK"
+                } else if has_crack && width < 55 {
+                    " Enter open  x crack  ? help  q quit"
+                } else if has_crack {
+                    " Enter open  x crack  c can scan  r report  ? help  q quit"
+                } else if width < 55 {
                     " Enter open  c can scan  ? help  q quit"
                 } else if width < 78 {
                     " Enter open  c can scan  y hist  ? help  q quit"
@@ -913,7 +1150,11 @@ impl App {
                 }
             }
             Screen::Investigation => {
-                if width < 50 {
+                if has_crack && width < 50 {
+                    " x crack  ? help  / find  h home  q quit"
+                } else if has_crack {
+                    " x crack   ? help   / search   e export   h home   q quit"
+                } else if width < 50 {
                     " ? help  / find  e exp  h home  q quit"
                 } else {
                     " ? help   / search   e export   h home   q quit"
@@ -938,6 +1179,15 @@ impl App {
                     " Up/Down scroll  h home  q quit"
                 } else {
                     " Up/Down/PgUp/PgDn scroll   h home   b browse   ? help   q quit"
+                }
+            }
+            Screen::Crack => {
+                if self.is_crack_running() {
+                    " c/Esc cancel   Up/Down scroll log   Ctrl+C quit"
+                } else if width < 60 {
+                    " m mode  b browse  s start  Esc back"
+                } else {
+                    " m mode   b browse wordlist   Tab field   s start   Up/Down log   Esc back"
                 }
             }
         }
@@ -980,14 +1230,55 @@ impl App {
             }
         }
         let banner_h = banner_lines.len() as u16;
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(banner_h + 1), Constraint::Min(5)])
-            .split(area);
+        if let Some(crack) = &self.crack {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(banner_h + 1),
+                    Constraint::Length(3),
+                    Constraint::Min(5),
+                ])
+                .split(area);
+            let banner = Paragraph::new(banner_lines);
+            frame.render_widget(banner, chunks[0]);
+            let label = if crack.target_info.supported {
+                format!(
+                    " [x] CRACK: {} ({} — {}) ",
+                    crack.target_name,
+                    crack.target_info.format.label(),
+                    crack.target_info.cipher
+                )
+            } else {
+                format!(
+                    " [x] CRACK: {} ({} — unsupported cipher) ",
+                    crack.target_name,
+                    crack.target_info.format.label()
+                )
+            };
+            let crack_bar = Paragraph::new(Line::from(Span::styled(
+                clip_plain(&label, inner_w),
+                if crack.target_info.supported {
+                    self.accent_style()
+                } else {
+                    self.yellow_style()
+                },
+            )))
+            .block(self.rounded_block(Span::styled(
+                " Encrypted File Detected ",
+                self.yellow_style(),
+            )));
+            frame.render_widget(crack_bar, chunks[1]);
+            self.render_browser(frame, chunks[2]);
+        } else {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(banner_h + 1), Constraint::Min(5)])
+                .split(area);
 
-        let banner = Paragraph::new(banner_lines);
-        frame.render_widget(banner, chunks[0]);
-        self.render_browser(frame, chunks[1]);
+            let banner = Paragraph::new(banner_lines);
+            frame.render_widget(banner, chunks[0]);
+            self.render_browser(frame, chunks[1]);
+        }
     }
 
     fn render_can_scan(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1184,7 +1475,12 @@ impl App {
             .collect();
         let cwd_s = self.cwd.display().to_string();
         let title_budget = inner_w.saturating_sub(26).max(6);
-        let title = if inner_w < 46 {
+        let title = if self.picking_wordlist {
+            format!(
+                " Pick Wordlist: {} ",
+                shorten_middle(&cwd_s, inner_w.saturating_sub(20).max(6))
+            )
+        } else if inner_w < 46 {
             format!(
                 " Browser: {} ",
                 shorten_middle(&cwd_s, inner_w.saturating_sub(12).max(6))
@@ -1839,7 +2135,7 @@ impl App {
         frame.render_widget(Clear, popup);
         let lines = vec![
             Line::from(Span::styled(" Navigation", self.accent_style())),
-            Line::from("  [h] Home   [b]/[i] Browse   [c] Can Scan"),
+            Line::from("  [h] Home   [b]/[i] Browse   [c] Can Scan   [x] Crack (if encrypted)"),
             Line::from("  [w] Workspaces   [y] History   [r] Re-open report (Home)"),
             Line::from("  [j]/[k] or Up/Down Move / Scroll   [PgUp]/[PgDn]/[Home] Jump"),
             Line::from("  [Left]/[Right]/[l] or Tab/Shift+Tab or [1]-[8] Tabs"),
@@ -1995,8 +2291,10 @@ pub fn run_tui(initial_path: Option<PathBuf>, mode: InvestigationMode) -> io::Re
 
     let mut app = App::new(initial_path, mode);
     while !app.should_quit {
+        app.tick();
         terminal.draw(|f| app.render(f))?;
-        if event::poll(Duration::from_millis(100))?
+        let poll_ms = if app.is_crack_running() { 50 } else { 100 };
+        if event::poll(Duration::from_millis(poll_ms))?
             && let Event::Key(key) = event::read()?
         {
             app.handle_key_event(key);

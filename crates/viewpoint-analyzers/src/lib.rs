@@ -6,6 +6,7 @@ pub mod archive;
 pub mod archive_ext;
 pub mod binary;
 pub mod binary_ext;
+pub mod crack;
 pub mod crypto;
 pub mod decode;
 pub mod discovery;

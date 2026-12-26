@@ -731,7 +731,7 @@ fn parse_ole10_native(stream: &[u8]) -> Option<(String, Vec<u8>)> {
     Some((label, payload.to_vec()))
 }
 
-fn read_ole_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+pub(crate) fn read_ole_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     if data.len() < 512 || data[..8] != OLE_MAGIC {
         return None;
     }

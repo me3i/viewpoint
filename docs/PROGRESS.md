@@ -1,9 +1,34 @@
 # VIEWPOINT Progress
 
 ## Current Stage
-VIEWPOINT v1.1.0 — interface fix: verdict accuracy, crimson/pink/red color palette, unique Razor Diamond-Eye X mark banner, concise rounded-box CLI output (under 25 lines for ordinary files), and clean 80×24 TUI home/overview/footer.
+VIEWPOINT v1.7.0 — TUI-only offline `CRACK` section for encrypted ZIP, 7z, PDF, and Office files (no new CLI command, no network, no bundled wordlists).
 
-## Done
+## Done (v1.7.0)
+- **Offline password-recovery engine (`crates/viewpoint-analyzers/src/crack/`):**
+  - Pure safe Rust (`#![forbid(unsafe_code)]`), zero external tools, zero network, zero bundled wordlists.
+  - `primitives.rs`: T-table AES-128/192/256 (encrypt/decrypt, ECB/CBC), RC4, cloned-state PBKDF2-HMAC-SHA1, ZipCrypto CRC-32 key schedule.
+  - `rules.rs`: JtR-style mangling rules (case variants, reversals, duplication, leetspeak, digit/year suffixes, prefixes, separators, combos) with per-word dedup, memory-capped `WordDeduper` (`64 MiB`), and bijective `MaskSpec` keyspace generator (`?l ?u ?d ?s ?a ?c`, `??`, literals, empty-pattern brute-force `1..=max_length`).
+  - `zip_crack.rs`: ZipCrypto (multi-entry 12-byte header early reject + exact CRC-32 confirmation for Stored/Deflate) and WinZip AES-128/192/256 (PBKDF2-HMAC-SHA1 + 2-byte verify + 10-byte HMAC-SHA1 tag); Zip64 supported; Strong Encryption bit 6 honestly reported unsupported.
+  - `sevenz_crack.rs`: Pure-Rust 7zAES (SHA-256 + AES-256-CBC) supporting both encrypted headers (`-mhe=on`) and unencrypted/compressed headers with encrypted streams (`-mhe=off`) across Copy/LZMA/LZMA2/Deflate/BZIP2; `numCyclesPower > 24` (except direct-key `63`) and unsupported codecs honestly reported unsupported.
+  - `pdf_crack.rs`: Standard Security Handler R2/R3/R4 (RC4 & AES-128, `/EncryptMetadata`, `/CF`/`/StmF` length resolution), R5 (AES-256), and R6 (ISO 32000-2 Algorithm 2.B), user & owner checks, plus full stream decryption. Fixed ISO 32000-1 `pad_password` padding and `/V 4 /R 4` missing top-level `/Length` fallback.
+  - `office_crack.rs`: ECMA-376 Agile Encryption (AES-128/192/256-CBC + SHA-1/256/384/512, full segment decryption), Standard Encryption (AES-128/192/256-ECB + SHA-1, full package decryption, plus RC4 CryptoAPI verify), and legacy Office 97–2003 RC4 v1.1 (verify only, honest decrypt note).
+  - Multi-threaded work-stealing runner using all available CPU cores, cancellable, immediate stop on success, real measured `attempts/sec` and ETA.
+- **Interactive TUI `CRACK` screen (`crates/viewpoint-tui/src/crack_ui.rs`, `lib.rs`):**
+  - Available from Home (and Investigation) via `[x]` once an encrypted file is detected.
+  - Reuses the existing file browser to pick a wordlist file, or switches to Mask / Brute-force mode.
+  - Start/Cancel, live attempts counter, attempts/sec, ETA, elapsed.
+  - Scrolling attempt log capped to 200 lines: red `X <candidate>` failures, single bold neon-green `PASSWORD FOUND: <password>` line on success with logging permanently stopped.
+  - Automatically decrypts and merges unlocked artifacts/findings into the active `InvestigationReport`.
+- **Measured Release Throughput (12 cores, pure safe Rust, `cargo test --release -p viewpoint-analyzers --test crack_e2e -- --ignored measure_release_throughput --nocapture`):**
+  - ZIP ZipCrypto (Deflate): `54,295,073.8 attempts/sec`
+  - ZIP WinZip AES-256 (1,000 PBKDF2-SHA1): `23,723.6 attempts/sec`
+  - 7z 7zAES (`2^19` SHA-256 rounds, Copy): `932.8 attempts/sec`
+  - PDF R3 RC4-128: `159,221.2 attempts/sec`
+  - PDF R6 AES-256 (Alg 2.B): `2,375.5 attempts/sec`
+  - Office Agile AES-256 / SHA-512 (`100k` spinCount): `162.3 attempts/sec`
+- **Live PTY Verification:** Exercised `target/release/viewpoint` in a real 100×30 PTY (`TERM=xterm-256color`, `COLORTERM=truecolor`): Home `CRACK` entry, Mask mode `pass?d?d`, truecolor red failure ANSI (`38;2;255;77;77`), bold neon-green `PASSWORD FOUND: pass42` (`38;2;57;255;20`), `STOPPED` marker, decrypted `hidden.txt`, clean exit `0`.
+
+## Done (Prior Releases)
 - **VIEWPOINT v1.1.0 (`viewpoint-core`, `viewpoint-cli`, `viewpoint-tui`):**
   - Fixed verdict bug: PDF `/OpenAction` view destination is `INFO`, never `DANGEROUS`, and explained as setting initial page view/zoom rather than triggering an automatic action.
   - Fixed disguised executable bug: executables with mismatched extensions emit a `HIGH` finding so verdict and finding severity agree.

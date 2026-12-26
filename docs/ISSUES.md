@@ -24,3 +24,9 @@
 - Bounded decompressors in `decode.rs` reject outputs exceeding `max_out` rather than emitting truncated partial streams.
 - **RAR** archive extraction remains unsupported because RAR is proprietary and no safe pure-Rust unrar crate is used; RAR4/5 signatures are identified and reported as `unresolved`.
 - **Format gaps vs `SPEC.md`:** Dedicated analyzers for **RAW** images, **RTF**, **Markdown**, **YAML**, **CSV**, and **JAR** manifests are not yet implemented.
+- **CRACK section notes (v1.7.0):**
+  - `sevenz-rust2` in `Cargo.toml` is compiled without the `aes256` feature; `crack::sevenz_crack::decrypt_7z_entries` implements pure-Rust 7zAES decryption directly, while the legacy CLI `archive_ext::extract_encrypted_7z_entries` path still uses `sevenz-rust2`.
+  - Legacy Office 97–2003 RC4 (`.doc`/`.xls`) supports password verification only (full legacy stream decryption is not implemented and is reported honestly).
+  - PDF R5/R6 passes raw UTF-8 password bytes without full SASLprep normalization (ASCII works; some non-ASCII passwords may not match).
+  - Wordlist cross-word deduplication (`WordDeduper`) is capped at `64 MiB` so giant wordlists stay bounded in memory; late duplicates beyond the cap may be re-attempted.
+  - Synchronous decryption runs in `App::tick()` on crack success (fast for small/medium files; very large encrypted archives may pause the UI briefly while decrypting).

@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.6.0-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Version 1.6.0">
+  <img src="https://img.shields.io/badge/version-1.7.0-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Version 1.7.0">
   <img src="https://img.shields.io/badge/Rust-1.85%2B-C0303A?style=flat-square&labelColor=0d0d12" alt="Rust 1.85+">
   <img src="https://img.shields.io/badge/offline-zero%20external%20tools-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Offline, zero external tools">
   <img src="https://img.shields.io/badge/license-MIT-C0303A?style=flat-square&labelColor=0d0d12" alt="MIT License">
@@ -89,7 +89,8 @@ Honors `NO_COLOR` and automatically disables color when stdout is not a TTY.
 ## Interactive TUI
 
 - **Theme:** Blush pink (`#F4A7B9`) accents fading to white with crimson (`#C0303A`) borders.
-- **Screens:** `[h]` Home · `[b]`/`[i]` Browse · `[c]` Can Scan · `[w]` Workspaces · `[y]` History · 8-tab Investigation view (`[1]`–`[8]`).
+- **Screens:** `[h]` Home · `[b]`/`[i]` Browse · `[c]` Can Scan · `[w]` Workspaces · `[y]` History · `[x]` Crack (when an encrypted ZIP/7z/PDF/Office file is detected) · 8-tab Investigation view (`[1]`–`[8]`).
+- **Offline CRACK section (TUI only, no new CLI command):** Supports wordlist mode (user-supplied file picked via the existing browser, optional mangling rules) and mask/brute-force mode (`?l ?u ?d ?s ?a ?c` + literals + max length) across ZIP (ZipCrypto, WinZip AES-128/192/256), 7z (7zAES encrypted header/streams), PDF (R2–R6 including ISO 32000-2 Algorithm 2.B), and Office (Agile, Standard AES/RC4 CryptoAPI, legacy RC4 v1.1). No network, no bundled wordlists. Uses all CPU cores, reports real measured attempts/sec and ETA, caps the scrolling attempt log to the last 200 lines, stops immediately on success, decrypts, and continues investigating the unlocked contents. Unsupported ciphers are reported honestly instead of hanging.
 - **Keybindings:**
   - `j`/`k` or `Up`/`Down` — move / scroll · `PgUp`/`PgDn`/`Home` — jump
   - `Tab`/`Shift+Tab`, `Left`/`Right`/`l`, or `1`–`8` — switch investigation tabs
