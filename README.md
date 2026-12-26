@@ -1,111 +1,151 @@
-# VIEWPOINT
+<p align="center">
+  <img src="assets/viewpoint-logo.jpg" alt="VIEWPOINT — THE OMNISCIENT EYE" width="730">
+</p>
 
-**VIEWPOINT is an offline, pure-Rust file inspection tool for analysts, CTF players, and anyone checking suspicious or unfamiliar files on Linux.**
+<p align="center">
+  <strong>THE OMNISCIENT EYE. Nothing goes unseen.</strong><br>
+  Local, offline, pure-Rust forensic investigation engine.
+</p>
 
-It runs locally with no network use, never modifies originals, and never executes what it inspects.
-
----
-
-## What it can do
-
-- **Automatic file identification.** Recognizes files by content and structure, flags extension mismatches, and detects polyglot files.
-- **Recursive discovery.** Carves embedded files and trailing data, unpacks nested archives, and inspects every child artifact with the same pipeline.
-- **Decoding chains.** Detects and reverses nested encodings including Base64, Base64URL, Base32, hex, URL percent-encoding, HTML entities, escapes, ROT47, Caesar, Morse, binary, and zlib/gzip/deflate streams.
-- **Steganography and puzzle cues.** Extracts PNG, BMP, and TIFF LSB data, inspects image metadata and comments, and flags common puzzle encodings and single-byte XOR ciphertexts.
-- **Document, email, script, archive, binary, and network analysis.** Parses PDFs, Office/OOXML/OLE documents (including VBA macro extraction), EML messages (headers, Reply-To mismatch, links, attachments), shell/Python/JavaScript/PowerShell scripts, ZIP/TAR/GZIP/BZIP2/XZ/Zstd/7z/CAB archives, ELF/PE/Mach-O/WASM/Java class/LNK binaries, and PCAP/PCAPNG captures.
-- **YARA-style detection rules.** Scans artifacts with built-in and user-supplied custom rules via `yara-x` (loaded from `$XDG_CONFIG_HOME/viewpoint/rules/`).
-- **Offline CRACK section (TUI).** Recovers weak passwords for encrypted ZIP (ZipCrypto, WinZip AES-128/192/256), 7z (7zAES), PDF (R2–R6), and Office (Agile, Standard, legacy RC4) files. Supports dictionary attacks using your own **external wordlist file** (no wordlists are bundled), bijective mask/brute-force patterns, composable `.rule` chains (`RuleChain`), runtime-trained Markov-chain candidate ordering (`MarkovModel`), and SHA-256-bound session pause/save/resume (`[p]` to pause and save, `[R]` to resume). When a password is found, pressing Enter shows an **"Analyzing decrypted contents..."** step and runs the decrypted contents back through the full inspection pipeline.
-- **Evidence-based verdicts.** Summarizes every investigation as `DANGEROUS`, `SUSPICIOUS`, `INCOMPLETE CHECK`, or `NO THREATS FOUND` with plain-English reasons and offsets.
-- **Reports and interactive TUI.** Prints concise CLI summaries, compares two files, writes `HTML`, `Markdown`, and `JSON` report bundles (or JSON to stdout), and provides a keyboard-driven terminal UI with Overview, Structure, Metadata, Contents, Decode, Findings, Hex, Report, and CRACK tabs.
+<p align="center">
+  <img src="https://img.shields.io/badge/version-1.8.1-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Version 1.8.1">
+  <img src="https://img.shields.io/badge/Rust-1.85%2B-C0303A?style=flat-square&labelColor=0d0d12" alt="Rust 1.85+">
+  <img src="https://img.shields.io/badge/offline-zero%20external%20tools-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Offline, zero external tools">
+  <img src="https://img.shields.io/badge/license-MIT-C0303A?style=flat-square&labelColor=0d0d12" alt="MIT License">
+</p>
 
 ---
 
-## Quick install
+**VIEWPOINT** takes any digital artifact and automatically identifies, analyzes, extracts, decodes recursively, correlates evidence, and explains what is inside — without requiring you to guess which tool or flag to run. Originals are never modified, nothing analyzed is ever executed, and all processing runs locally with zero network use or telemetry.
 
-### Curl installer (recommended)
+## Quick Install (Linux x86_64)
+
+One command — no `sudo`, no Rust required:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/me3i/viewpoint/main/get.sh | bash
 ```
 
-Downloads the latest Linux x86_64 release binary from GitHub Releases and installs it to `~/.local/bin/viewpoint` (or `/usr/local/bin` if run with the appropriate path).
+`get.sh` downloads the latest GitHub Release over HTTPS, verifies its SHA-256 checksum, installs `viewpoint` to `~/.local/bin`, configures `PATH` for **bash**, **zsh**, and **fish**, adds the desktop launcher entry and icon, and records what it added in `~/.local/share/viewpoint/install-manifest`. Re-run the same command at any time to update.
 
-### Manual build with Cargo
-
-Requires stable Rust (`1.85+`) and SQLite development headers.
+### Manual Install (Build from Source)
 
 ```bash
 git clone https://github.com/me3i/viewpoint.git
 cd viewpoint
-cargo install --path crates/viewpoint-cli
+./install.sh
+viewpoint
 ```
 
----
+`install.sh` never uses `sudo`. It:
+- Checks for **Rust ≥ 1.85** (`rustc`/`cargo`) and a **C compiler** (`cc`/`gcc`/`clang`), explaining how to install anything missing.
+- Builds and installs with `cargo install --path crates/viewpoint-cli --locked --force`.
+- Adds `~/.cargo/bin` to your `PATH` cleanly for **bash**, **zsh**, and **fish**.
+- Installs the Linux desktop launcher (`viewpoint.desktop`) and SVG icon (`viewpoint.svg`) so VIEWPOINT appears in your app menu and opens in a terminal.
+- Records what it added in `~/.local/share/viewpoint/install-manifest` so `./uninstall.sh` removes only what it created.
 
-## How to use it
+### Update
 
-### 1. Scan a file (or compare two files)
+Re-run the one-line installer (or, if installed from source, run `git pull && ./install.sh`).
 
-1. Run `viewpoint suspicious.pdf` to print the verdict, findings, and artifact tree in the terminal.
-2. Run `viewpoint a.bin b.bin` to investigate and compare two files side by side.
-3. Run `viewpoint doctor` to inspect version, build capabilities, and health.
-4. Pipe data from stdin with `cat file.bin | viewpoint -`.
+### Uninstall
 
-### 2. Open the TUI and load a file
+```bash
+./uninstall.sh
+```
 
-1. Run `viewpoint` with no arguments to open the interactive terminal UI.
-2. Press `b` to open the file browser, move with `j`/`k` or arrow keys, and press `Enter` to investigate a file.
-3. Switch tabs with `1`–`8` (or `Tab`), search with `/`, open help with `?`, and quit with `q`.
-
-### 3. Crack a password on an encrypted file
-
-1. Open an encrypted ZIP, 7z, PDF, or Office file inside the TUI and press `9` to open the **CRACK** tab.
-2. Press `b` to pick your own **external wordlist file** from disk (optionally press `Space` to toggle built-in mangling rules, `r` to load a `.rule` file, or `M` to toggle Markov ranking), or press `m` to switch to mask/brute-force mode.
-3. Press `Enter` (or `s` in mask mode) to start; press `p` to pause and save a session checkpoint, `R` to resume a saved session later, or `c`/`Esc` to cancel.
-4. When `PASSWORD FOUND` appears, press `Enter` to run full post-crack analysis and view the decrypted artifact tree, findings, flags, and updated verdict on **Overview**.
-
-### 4. Export a report
-
-1. Run `viewpoint sample.zip --out ./report-dir` to save `report.html`, `report.md`, `report.json`, and extracted child files.
-2. Run `viewpoint sample.zip --out -` to print the full JSON report to stdout.
-3. Inside the TUI, press `e` on any loaded investigation to export a report bundle.
+`uninstall.sh` removes only the binary, desktop entry, icon, and shell PATH entries added by `get.sh` or `install.sh`. Your history database (`~/.local/share/viewpoint/history.db`) and custom YARA rules (`~/.config/viewpoint/rules/`) are left untouched.
 
 ---
 
-## Known limits
+## Usage
 
-VIEWPOINT runs on **Linux only** and inspects files from any OS offline. Support levels below reflect `docs/CAPABILITIES.md` and `docs/ISSUES.md` for this build:
+| Command | Behavior |
+|---|---|
+| `viewpoint` | Open the interactive terminal environment (TUI) |
+| `viewpoint <path>` | Full automatic discovery of a file or directory |
+| `viewpoint <a> <b>` | Investigate and compare two files |
+| `viewpoint <path> --deep` | Compatibility alias (maximum analysis capacity is always active) |
+| `viewpoint <path> --out <dir>` | Save HTML, Markdown, JSON reports and extracted files |
+| `viewpoint <path> --out -` | Print JSON report to stdout |
+| `viewpoint -` | Read artifact from stdin |
+| `viewpoint doctor` | Version, capabilities, limits, and health check |
 
-| Category | `FULL` | `PARTIAL` | `IDENTIFY ONLY` |
-|---|---|---|---|
-| **Images** | PNG, JPEG, GIF, BMP, TIFF, WebP | AVIF/HEIC (boxes & trailing data), ICO/PSD (header/entries only), SVG (XML/script text) | Camera RAW |
-| **Documents** | PDF, JSON, XML, HTML | Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB — no XLM macro sheets or DRM), SQLite 3 (header metadata only, no row dump) | RTF, Markdown, YAML, CSV |
-| **Email** | EML | — | — |
-| **Archives** | ZIP, TAR, GZIP, BZIP2, XZ, Zstd, CAB | 7z (encrypted/PPMd/BCJ2 streams not extracted by the legacy CLI extractor) | RAR (RAR4/RAR5 — proprietary format, signature only) |
-| **Programs** | PE/COFF, Windows `.lnk` | ELF 32/64 (ELF32 not yet verified on an external sample), Mach-O, WASM, Java `.class`, JAR (no manifest parser) | — |
-| **Network** | PCAP, PCAPNG | — | — |
-| **Media** | — | WAV/AVI, FLAC/OGG/MP3, MP4/MOV/M4A, MKV/WebM (container/header metadata and trailing data; no media decoding) | — |
-| **Scripts** | Shell, Python, JavaScript, PowerShell | — | — |
+> Encrypted **ZIP** and encrypted **7z** archives prompt once for a password on an interactive terminal. Input is hidden, never stored, never logged, and zeroed in memory after use.
 
-Additional limits in this build:
-- **Legacy Office 97–2003 RC4** (`.doc`/`.xls`) supports password verification only; full stream decryption is not implemented.
-- **PDF R5/R6** checks raw UTF-8 password bytes without full SASLprep normalization, so some non-ASCII passwords may not match.
-- **Wordlist deduplication** (`WordDeduper`) caps retained entries at `64 MiB`; late duplicates past that cap may be re-attempted.
-- **Small non-UTF-8 blobs** starting with `FF FE` may be falsely labeled `MP3 audio` without crashing (recorded in `docs/audit3/AUDIT3-REPORT.md`).
-- **TUI startup** sends DSR `\x1b[6n` via `crossterm`/`ratatui` and expects a terminal emulator that replies `\x1b[row;colR`.
-- **Decryption pauses the UI briefly** on large encrypted archives because decryption runs synchronously in `App::tick()`.
-- **Directory scans** print a note when a directory exceeds 64 files.
-- **Large artifacts** hit bounded default caps (`8 MiB` binary / `4 MiB` text, raised to `32 MiB` / `16 MiB` with `--deep`) and report explicit `limit_hit` unresolved items instead of silently truncating.
-- **No GPU cracking** and **no bundled wordlists**.
+### Exit Codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Completed cleanly |
+| `1` | I/O or runtime error |
+| `2` | Invalid command-line usage |
+| `130` | Interrupted (`Ctrl+C`) |
+
+Honors `NO_COLOR` and automatically disables color when stdout is not a TTY.
 
 ---
 
-## Not an antivirus
+## Interactive TUI
 
-VIEWPOINT is **not an antivirus**. A verdict of `NO THREATS FOUND` only means its static checks found no concrete threat indicators — it does **not** guarantee a file is safe.
+- **Theme:** Blush pink (`#F4A7B9`) accents fading to white with crimson (`#C0303A`) borders.
+- **Screens:** `[h]` Home · `[b]`/`[i]` Browse · `[c]` Can Scan · `[w]` Workspaces · `[y]` History · Investigation view with tabs `[1]`–`[8]` (plus `[9]` **CRACK** when an encrypted ZIP, 7z, PDF, or Office file is loaded).
+- **Offline CRACK tab (TUI only, no new CLI command):** Appears directly in the Investigation tab row as tab `[9]` for encrypted ZIP (ZipCrypto, WinZip AES-128/192/256), 7z (7zAES encrypted header/streams), PDF (R2–R6 including ISO 32000-2 Algorithm 2.B), and Office (Agile, Standard AES/RC4 CryptoAPI, legacy RC4 v1.1) files; omitted for unencrypted files. No network, no bundled wordlists. Uses all CPU cores, reports real measured attempts/sec and ETA, caps the scrolling attempt log to the last 200 lines, stops immediately on success, decrypts, and continues investigating the unlocked contents. Unsupported ciphers are reported honestly instead of hanging.
+- **Cracking an encrypted file (step-by-step):**
+  1. Launch `viewpoint` and open your encrypted ZIP, 7z, PDF, or Office file using the arrow keys and `Enter`.
+  2. Switch to the **CRACK** tab by pressing `9` (or cycling with `Tab` / `Left` / `Right` arrows).
+  3. Press `b` (or `Enter`) on **Select wordlist file [b]** to open the file browser, highlight your wordlist file, and press `Enter`. (Optional: press `m` to switch to **Mask / brute-force** mode instead.)
+  4. Confirm the selected wordlist path appears and press `Enter` on **Start cracking [Enter]**.
+  5. Watch the live **Cracking... testing passwords** progress, attempts/sec, and scrolling red/green attempt log. Press `c` or `Esc` to cancel, or `Up`/`Down` to scroll the log.
+  6. When **PASSWORD FOUND** appears, VIEWPOINT stops, decrypts the contents automatically, and lets you press `Enter` to view the decrypted files in **OVERVIEW**.
+- **Keybindings:**
+  - `j`/`k` or `Up`/`Down` — move / scroll · `PgUp`/`PgDn`/`Home` — jump
+  - `Tab`/`Shift+Tab`, `Left`/`Right`/`l`, or `1`–`9` — switch investigation tabs (`9` is CRACK when encrypted)
+  - `[` / `]` — switch artifact in Hex view
+  - `/` — search across all artifacts · `e` — export artifact or report bundle
+  - `.` — toggle hidden files (Browse) · `r` — re-open report (Home)
+  - `?` — help overlay · `Esc` — clear / back · `q` / `Ctrl+C` — quit
 
-Everything runs **100% offline and locally**. No telemetry, no cloud calls, and no external helper binaries are used.
+---
+
+## What VIEWPOINT Can Scan
+
+Run `viewpoint doctor` (or press `c` in the TUI) for the full live capability list. Highlights:
+
+- **Images:** PNG, JPEG, GIF, BMP, TIFF, WebP, AVIF, ICO, PSD, SVG (metadata, chunks, LSB, trailing data, decompression bomb guards)
+- **Documents & Email:** PDF (actions, JavaScript, `/ObjStm`, `/FlateDecode`), DOCX/XLSX/PPTX/ODT/EPUB (OOXML/OLE/VBA macro extraction), EML (headers, MIME parts, attachments), JSON, XML, HTML, Windows `.lnk` shortcuts
+- **Scripts & Rules:** Shell, Python, JavaScript, PowerShell deobfuscation; built-in and custom **YARA-X** rules (`~/.config/viewpoint/rules/`)
+- **Archives & Compression:** ZIP (Central Directory, WinZip AES-256 & ZipCrypto), TAR, GZIP, BZIP2, XZ, Zstd, 7z (with encrypted prompt), CAB, RAR (header-only)
+- **Executables & Bytecode:** ELF, PE/COFF, Mach-O, Java `.class`/JAR, WebAssembly
+- **Media, Databases & Captures:** WAV, FLAC, OGG, MP3, MP4/MOV/M4A, AVI, MKV/WebM, SQLite, PCAP/PCAPNG
+- **Recursive Decoding:** Base64, Base64URL, Base32, Base58, Ascii85, hex, binary, octal, URL `%XX`, HTML entities, `\u`/`\x` escapes, Morse, ROT13/ROT47, Caesar, single/repeating-key XOR, embedded signature carving
+
+---
+
+## Safety, Verdicts & Limits
+
+- **Verdicts:** Evidence-based `DANGEROUS`, `SUSPICIOUS`, `INCOMPLETE CHECK`, or `NO THREATS FOUND` — never claims a file is "safe". Static check only, not an antivirus.
+- **Maximum (Deep) limits are always active** (`--deep` is kept as a compatibility alias):
+  - **Per-artifact cap:** `32 MiB` for decompression, archive extraction, carving, JSON parsing, UTF-16 scanning, and hex-view retention.
+  - **Text decoding cap:** `16 MiB` (reports partial prefix inspection when exceeded).
+  - **Engine caps:** max file `128 MiB`, total extracted `512 MiB`, recursion depth `12`, artifacts `512`, decode chain `10`, time budget `240s`.
+  - **Archive & bomb protection:** max `256` entries per archive; compression bomb guard stops `>= 100×` expansion for outputs `>= 1 MiB` across GZIP, Zlib, Deflate, ZIP, BZIP2, XZ, Zstd, 7z, PDF `/FlateDecode`, PNG `zTXt`/`iTXt`/`IDAT`, and PPT OLE streams, emitting a `HIGH` finding and `DANGEROUS` verdict.
+  - **Depth limit reporting:** hitting the decode chain or recursion depth limit records a `limit_hit` unresolved entry and yields `INCOMPLETE CHECK`.
+  - **Directory scan cap:** `64` files per invocation (prints a note to `stderr` when exceeded).
+- **Concurrency-safe history:** SQLite store uses `WAL` mode and a 30s `busy_timeout`, and reports history errors to `stderr`.
+
+---
+
+## Build From Source & Verify
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+bash tests/verify.sh
+```
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Licensed under the [MIT License](LICENSE).
