@@ -1,0 +1,10 @@
+[PASS    ] tui_home_40x24                         alive=True banner=True browser=True bytes=2655
+[PASS    ] tui_home_60x24                         alive=True banner=True browser=True bytes=2655
+[PASS    ] tui_home_80x24                         alive=True banner=True browser=True bytes=2655
+[PASS    ] tui_home_100x30                        alive=True banner=True browser=True bytes=2655
+[PASS    ] tui_home_120x30                        alive=True banner=True browser=True bytes=2655
+[PASS    ] crack_pty_mask_nested_zip              found=True analyzing=True flag_or_inner=True
+[PASS    ] crack_pty_mask_pdf_r3_gs               found=True sample='ED)   PASSWORD FOUND: amber42 [ok] Password fou d! 4 item( ) ready — p es  Enter to analyze contents                    '
+[FAIL    ] crack_pty_wordlist_enc_zip             picker=False found=False analyzing=False flag=False
+
+SUMMARY: PASS=7 FAIL=1

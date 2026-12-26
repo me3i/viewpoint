@@ -1,0 +1,78 @@
+[PASS    ] CLI        version                            rc=0 out=viewpoint 1.8.0
+[PASS    ] CLI        help                               rc=0 bytes=1192
+[PASS    ] CLI        doctor                             rc=0 bytes=4385
+[PASS    ] CLI        single_file                        rc=0 bytes=229
+[PASS    ] CLI        directory_scan                     rc=0 bytes=324
+[PASS    ] CLI        deep_alias                         rc=0 bytes=229
+[PASS    ] CLI        out_dir_bundle                     rc=0 files=['extracted', 'report.html', 'report.json', 'report.md']
+[PASS    ] CLI        out_stdout_json                    rc=0 bytes=5955
+[PASS    ] CLI        compare_identical                  rc=0
+[PASS    ] CLI        compare_different                  rc=0
+[PASS    ] CLI        stdin_pipe                         rc=0
+[PASS    ] CLI        no_color                           rc=0 ansi=False
+[PASS    ] CLI        missing_file_exit                  rc=1
+[PASS    ] CLI        bad_flag_exit                      rc=2
+[PASS    ] ANALYZER   audit3.png                         label='PNG image' children=0 findings=0
+[PASS    ] ANALYZER   audit3.jpg                         label='JPEG image' children=1 findings=1
+[PASS    ] ANALYZER   audit3.gif                         label='GIF image' children=0 findings=0
+[PASS    ] ANALYZER   audit3.bmp                         label='BMP image' children=0 findings=0
+[PASS    ] ANALYZER   audit3.tiff                        label='TIFF image' children=0 findings=0
+[PASS    ] ANALYZER   audit3.webp                        label='WebP image' children=0 findings=0
+[PASS    ] ANALYZER   audit3.avif                        label='AVIF image' children=0 findings=0
+[PASS    ] ANALYZER   audit3.ico                         label='ICO icon' children=0 findings=0
+[PASS    ] ANALYZER   audit3.svg                         label='SVG vector image' children=0 findings=0
+[PASS    ] ANALYZER   audit3_clean.pdf                   label='PDF document' children=4 findings=1
+[PASS    ] ANALYZER   audit3_pdf_r2_enc.pdf              label='PDF document' children=1 findings=1
+[PASS    ] ANALYZER   audit3_pdf_r3_enc.pdf              label='PDF document' children=1 findings=1
+[PASS    ] ANALYZER   audit3_doc.docx                    label='Word DOCX document' children=3 findings=0
+[PASS    ] ANALYZER   audit3_sheet.xlsx                  label='Excel XLSX spreadsheet' children=3 findings=0
+[PASS    ] ANALYZER   audit3_slides.pptx                 label='PowerPoint PPTX presentation' children=4 findings=0
+[PASS    ] ANALYZER   audit3_text.odt                    label='OpenDocument Text (ODT)' children=2 findings=0
+[PASS    ] ANALYZER   audit3_book.epub                   label='EPUB e-book' children=2 findings=0
+[PASS    ] ANALYZER   audit3_app.jar                     label='Java JAR archive' children=2 findings=0
+[PASS    ] ANALYZER   audit3.json                        label='JSON document' children=0 findings=0
+[PASS    ] ANALYZER   audit3.xml                         label='XML document' children=0 findings=0
+[PASS    ] ANALYZER   audit3.html                        label='HTML document' children=0 findings=0
+[PASS    ] ANALYZER   audit3.rtf                         label='Rich Text Format (RTF)' children=0 findings=0
+[PASS    ] ANALYZER   audit3.md                          label='Markdown document' children=0 findings=0
+[PASS    ] ANALYZER   audit3.yaml                        label='YAML document' children=0 findings=0
+[PASS    ] ANALYZER   audit3.csv                         label='CSV table' children=0 findings=0
+[PASS    ] ANALYZER   audit3.sqlite                      label='SQLite 3 database' children=0 findings=1
+[PASS    ] ANALYZER   audit3_clean.eml                   label='EML email message' children=0 findings=0
+[PASS    ] ANALYZER   audit3_phish.eml                   label='EML email message' children=1 findings=3
+[PASS    ] ANALYZER   audit3.zip                         label='ZIP archive' children=1 findings=0
+[PASS    ] ANALYZER   audit3_enc_flag.zip                label='ZIP archive' children=0 findings=1
+[PASS    ] ANALYZER   audit3_enc_nested.zip              label='ZIP archive' children=0 findings=1
+[PASS    ] ANALYZER   audit3.tar                         label='TAR archive' children=1 findings=0
+[PASS    ] ANALYZER   audit3.txt.gz                      label='GZIP compressed data' children=1 findings=1
+[PASS    ] ANALYZER   audit3.txt.bz2                     label='BZIP2 compressed data' children=1 findings=0
+[PASS    ] ANALYZER   audit3.txt.xz                      label='XZ compressed data' children=1 findings=0
+[PASS    ] ANALYZER   audit3.txt.zst                     label='Zstandard compressed data' children=1 findings=0
+[PASS    ] ANALYZER   audit3.7z                          label='7-Zip archive' children=1 findings=0
+[PASS    ] ANALYZER   audit3_elf64                       label='ELF executable/object' children=0 findings=0
+[PASS    ] ANALYZER   audit3_clean.sh                    label='Shell script' children=0 findings=0
+[PASS    ] ANALYZER   audit3_susp.sh                     label='Shell script' children=0 findings=3
+[PASS    ] ANALYZER   audit3_clean.py                    label='Python source' children=0 findings=0
+[PASS    ] ANALYZER   audit3_susp.js                     label='JavaScript source' children=1 findings=3
+[PASS    ] ANALYZER   audit3_susp.ps1                    label='PowerShell script' children=1 findings=2
+[PASS    ] ANALYZER   audit3.wav                         label='WAV audio' children=0 findings=0
+[PASS    ] ANALYZER   audit3.flac                        label='FLAC audio' children=0 findings=0
+[PASS    ] ANALYZER   audit3.mp3                         label='MP3 audio' children=0 findings=0
+[PASS    ] ANALYZER   audit3.ogg                         label='OGG media container' children=0 findings=0
+[PASS    ] ANALYZER   audit3.m4a                         label='M4A audio' children=0 findings=0
+[PASS    ] ANALYZER   audit3.avi                         label='AVI video' children=0 findings=0
+[PASS    ] ANALYZER   audit3.mp4                         label='MP4 media container' children=0 findings=0
+[PASS    ] ANALYZER   audit3.mov                         label='QuickTime MOV video' children=0 findings=0
+[PASS    ] ANALYZER   audit3.mkv                         label='Matroska MKV video' children=0 findings=0
+[PASS    ] ANALYZER   audit3.webm                        label='WebM video' children=0 findings=0
+[PASS    ] HOSTILE    audit3_empty.bin                   rc=0 label='Empty file' unresolved=1
+[PASS    ] HOSTILE    audit3_trunc_png.bin               rc=0 label='PNG image' unresolved=1
+[PASS    ] HOSTILE    audit3_trunc_zip.bin               rc=0 label='ZIP archive' unresolved=1
+[PASS    ] HOSTILE    audit3_trunc_pdf.bin               rc=0 label='PDF document' unresolved=1
+[PASS    ] HOSTILE    audit3_bad_utf8.bin                rc=0 label='MP3 audio' unresolved=0
+[PASS    ] HOSTILE    disguised_elf_png                  rc=0 mismatch=True findings=1
+[PASS    ] HOSTILE    traversal_zip                      rc=0 traversal=True findings=1
+[UNTESTED] CRACK_FMT  enc_7z_system_gen                  7z CLI not installed to generate encrypted 7z
+[UNTESTED] CRACK_FMT  enc_office_system_gen              libreoffice CLI not installed to generate encrypted Office
+
+SUMMARY: PASS=74 FAIL=0 UNTESTED=2

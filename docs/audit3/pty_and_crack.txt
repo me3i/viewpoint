@@ -1,0 +1,17 @@
+[FAIL    ] tui_home_40x24                         alive=True brand=False browser=True bytes=2683
+[FAIL    ] tui_home_60x24                         alive=True brand=False browser=True bytes=2683
+[FAIL    ] tui_home_80x24                         alive=True brand=False browser=True bytes=2683
+[FAIL    ] tui_home_100x30                        alive=True brand=False browser=True bytes=2683
+[FAIL    ] tui_home_120x30                        alive=True brand=False browser=True bytes=2683
+[PASS    ] cli_tty_zip_password_prompt            prompt=True extracted=True
+[PASS    ] tui_crack_40x24                        alive=True open=True crack_ui=True bytes=2493
+[PASS    ] tui_crack_60x24                        alive=True open=True crack_ui=True bytes=2493
+[PASS    ] tui_crack_80x24                        alive=True open=True crack_ui=True bytes=2493
+[PASS    ] tui_crack_100x30                       alive=True open=True crack_ui=True bytes=2493
+[PASS    ] tui_crack_120x30                       alive=True open=True crack_ui=True bytes=2493
+[FAIL    ] crack_pty_mask_nested_zip              found=False analyzing_seen=True flag_or_inner=True
+[FAIL    ] crack_pty_mask_pdf_r3_gs               found=False
+[FAIL    ] crack_pty_wordlist_enc_zip             picker=False found=False analyzing_seen=False flag=False
+[UNTESTED] crack_session_pause_resume_ui          CrackSession library API exists and passes unit tests, but pause/save/resume is NOT yet wired into TUI/CLI
+
+SUMMARY: PASS=6 FAIL=8 UNTESTED=1
