@@ -93,8 +93,9 @@ echo
 # ---------------------------------------------------------------------------
 echo "--- Generating fixtures ---"
 
-# Images via Pillow (PIL)
-python3 - "$FIX" <<'PY'
+# Images via Pillow (PIL), falling back to ffmpeg if PIL is unavailable
+if python3 -c "import PIL" >/dev/null 2>&1; then
+  python3 - "$FIX" <<'PY'
 import os, sys
 from PIL import Image, PngImagePlugin
 
@@ -133,6 +134,20 @@ img.save(os.path.join(fix, "test.ico"), "ICO", sizes=[(16, 16), (32, 32)])
 
 print("PIL images generated.")
 PY
+elif command -v ffmpeg >/dev/null 2>&1; then
+  echo "PIL not installed; generating image fixtures via ffmpeg."
+  ffmpeg -y -loglevel error -f lavfi -i "color=c=#0a78c8:s=32x32:d=1" -frames:v 1 "$FIX/test.png"
+  ffmpeg -y -loglevel error -f lavfi -i "color=c=#0a78c8:s=32x32:d=1" -frames:v 1 -q:v 2 "$FIX/test.jpg"
+  ffmpeg -y -loglevel error -f lavfi -i "color=c=#0a78c8:s=32x32:d=1" -frames:v 1 "$FIX/test.gif"
+  ffmpeg -y -loglevel error -f lavfi -i "color=c=#0a78c8:s=32x32:d=1" -frames:v 1 "$FIX/test.bmp"
+  ffmpeg -y -loglevel error -f lavfi -i "color=c=#0a78c8:s=32x32:d=1" -frames:v 1 "$FIX/test.tiff"
+  ffmpeg -y -loglevel error -f lavfi -i "color=c=#0a78c8:s=32x32:d=1" -frames:v 1 "$FIX/test.webp"
+  ffmpeg -y -loglevel error -f lavfi -i "color=c=#0a78c8:s=32x32:d=1" -frames:v 1 -c:v libaom-av1 -still-picture 1 "$FIX/test.avif" 2>/dev/null \
+    || echo "AVIF skipped (ffmpeg libaom-av1 failed)"
+  ffmpeg -y -loglevel error -f lavfi -i "color=c=#0a78c8:s=32x32:d=1" -frames:v 1 "$FIX/test.ico"
+else
+  echo "WARNING: neither python-pillow (PIL) nor ffmpeg is installed; image fixtures skipped."
+fi
 
 # SVG (real XML file)
 cat >"$FIX/test.svg" <<'EOF'
@@ -256,10 +271,21 @@ gzip -c "$FIX/payload.txt" >"$FIX/test.txt.gz"
 bzip2 -c "$FIX/payload.txt" >"$FIX/test.txt.bz2"
 xz -c "$FIX/payload.txt" >"$FIX/test.txt.xz"
 zstd -q -f "$FIX/payload.txt" -o "$FIX/test.txt.zst"
-7z a -y "$FIX/test.7z" "$FIX/payload.txt" >/dev/null
-7z a -y -pSecret123 -mhe=on "$FIX/test_enc.7z" "$FIX/payload.txt" >/dev/null
-# Encrypted ZIP via 7z
-7z a -y -tzip -pSecret123 "$FIX/test_enc.zip" "$FIX/payload.txt" >/dev/null
+if command -v 7z >/dev/null 2>&1; then
+  7z a -y "$FIX/test.7z" "$FIX/payload.txt" >/dev/null
+  7z a -y -pSecret123 -mhe=on "$FIX/test_enc.7z" "$FIX/payload.txt" >/dev/null
+  # Encrypted ZIP via 7z
+  7z a -y -tzip -pSecret123 "$FIX/test_enc.zip" "$FIX/payload.txt" >/dev/null
+else
+  echo "7z not installed; using bsdtar for test.7z and zip for test_enc.zip."
+  if command -v bsdtar >/dev/null 2>&1; then
+    bsdtar --format=7zip -cf "$FIX/test.7z" -C "$FIX" payload.txt
+  fi
+  if command -v zip >/dev/null 2>&1; then
+    (cd "$FIX" && zip -q -P Secret123 test_enc.zip payload.txt)
+  fi
+  echo "NOTE: test_enc.7z skipped (no 7z binary installed to create encrypted 7z header)."
+fi
 
 # Programs: ELF64 via gcc
 cat >"$FIX/hello.c" <<'EOF'
