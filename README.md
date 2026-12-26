@@ -14,7 +14,7 @@ It runs locally with no network use, never modifies originals, and never execute
 - **Steganography and puzzle cues.** Extracts PNG, BMP, and TIFF LSB data, inspects image metadata and comments, and flags common puzzle encodings and single-byte XOR ciphertexts.
 - **Document, email, script, archive, binary, and network analysis.** Parses PDFs, Office/OOXML/OLE documents (including VBA macro extraction), EML messages (headers, Reply-To mismatch, links, attachments), shell/Python/JavaScript/PowerShell scripts, ZIP/TAR/GZIP/BZIP2/XZ/Zstd/7z/CAB archives, ELF/PE/Mach-O/WASM/Java class/LNK binaries, and PCAP/PCAPNG captures.
 - **YARA-style detection rules.** Scans artifacts with built-in and user-supplied custom rules via `yara-x` (loaded from `$XDG_CONFIG_HOME/viewpoint/rules/`).
-- **Offline CRACK section (TUI).** Recovers weak passwords for encrypted ZIP (ZipCrypto, WinZip AES-128/192/256), 7z (7zAES), PDF (R2–R6), and Office (Agile, Standard, legacy RC4) files. Supports wordlist attacks, bijective mask/brute-force patterns, composable `.rule` chains (`RuleChain`), runtime-trained Markov-chain candidate ordering (`MarkovModel`), and SHA-256-bound session pause/save/resume (`[p]` to pause and save, `[R]` to resume). When a password is found, pressing Enter shows an **"Analyzing decrypted contents..."** step and runs the decrypted contents back through the full inspection pipeline.
+- **Offline CRACK section (TUI).** Recovers weak passwords for encrypted ZIP (ZipCrypto, WinZip AES-128/192/256), 7z (7zAES), PDF (R2–R6), and Office (Agile, Standard, legacy RC4) files. Supports dictionary attacks using your own **external wordlist file** (no wordlists are bundled), bijective mask/brute-force patterns, composable `.rule` chains (`RuleChain`), runtime-trained Markov-chain candidate ordering (`MarkovModel`), and SHA-256-bound session pause/save/resume (`[p]` to pause and save, `[R]` to resume). When a password is found, pressing Enter shows an **"Analyzing decrypted contents..."** step and runs the decrypted contents back through the full inspection pipeline.
 - **Evidence-based verdicts.** Summarizes every investigation as `DANGEROUS`, `SUSPICIOUS`, `INCOMPLETE CHECK`, or `NO THREATS FOUND` with plain-English reasons and offsets.
 - **Reports and interactive TUI.** Prints concise CLI summaries, compares two files, writes `HTML`, `Markdown`, and `JSON` report bundles (or JSON to stdout), and provides a keyboard-driven terminal UI with Overview, Structure, Metadata, Contents, Decode, Findings, Hex, Report, and CRACK tabs.
 
@@ -60,7 +60,7 @@ cargo install --path crates/viewpoint-cli
 ### 3. Crack a password on an encrypted file
 
 1. Open an encrypted ZIP, 7z, PDF, or Office file inside the TUI and press `9` to open the **CRACK** tab.
-2. Press `b` to pick a wordlist (optionally press `Space` to toggle built-in mangling rules, `r` to load a `.rule` file, or `M` to toggle Markov ranking), or press `m` to switch to mask/brute-force mode.
+2. Press `b` to pick your own **external wordlist file** from disk (optionally press `Space` to toggle built-in mangling rules, `r` to load a `.rule` file, or `M` to toggle Markov ranking), or press `m` to switch to mask/brute-force mode.
 3. Press `Enter` (or `s` in mask mode) to start; press `p` to pause and save a session checkpoint, `R` to resume a saved session later, or `c`/`Esc` to cancel.
 4. When `PASSWORD FOUND` appears, press `Enter` to run full post-crack analysis and view the decrypted artifact tree, findings, flags, and updated verdict on **Overview**.
 
