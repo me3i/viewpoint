@@ -16,7 +16,7 @@
 
 ---
 
-**VIEWPOINT** takes any digital artifact and automatically identifies, analyzes, extracts, decodes recursively, correlates evidence, and explains what is inside — without requiring you to guess which tool or flag to run. Originals are never modified, nothing analyzed is ever executed, and all processing runs locally with zero network use or telemetry.
+**VIEWPOINT** takes any digital artifact and automatically identifies, analyzes, extracts, decodes recursively, correlates evidence, and explains what is inside — without requiring you to guess which tool or flag to run. For encrypted **ZIP, 7z, PDF, and Office** files, it also includes a built-in, offline **CRACK** tab (external wordlists, mask/brute-force, rule chains, Markov ranking, and pause/resume) that decrypts and continues inspecting what was inside. Originals are never modified, nothing analyzed is ever executed, and all processing runs locally with zero network use or telemetry.
 
 ## Quick Install (Linux x86_64)
 
@@ -90,22 +90,31 @@ Honors `NO_COLOR` and automatically disables color when stdout is not a TTY.
 
 - **Theme:** Blush pink (`#F4A7B9`) accents fading to white with crimson (`#C0303A`) borders.
 - **Screens:** `[h]` Home · `[b]`/`[i]` Browse · `[c]` Can Scan · `[w]` Workspaces · `[y]` History · Investigation view with tabs `[1]`–`[8]` (plus `[9]` **CRACK** when an encrypted ZIP, 7z, PDF, or Office file is loaded).
-- **Offline CRACK tab (TUI only, no new CLI command):** Appears directly in the Investigation tab row as tab `[9]` for encrypted ZIP (ZipCrypto, WinZip AES-128/192/256), 7z (7zAES encrypted header/streams), PDF (R2–R6 including ISO 32000-2 Algorithm 2.B), and Office (Agile, Standard AES/RC4 CryptoAPI, legacy Office 97–2003 RC4 verification) files; omitted for unencrypted files. No network, no bundled wordlists — bring your own **external wordlist file**. Uses all CPU cores, reports real measured attempts/sec and ETA, caps the scrolling attempt log to the last 200 lines, and stops immediately on success. Includes built-in mangling rules (332 variants/word), composable `.rule` files (`RuleChain`), runtime-trained **Markov-chain** candidate ranking (`MarkovModel`), and SHA-256-bound **session pause/save/resume** (`[p]` to pause & save, `[R]` to resume). Unsupported ciphers are reported honestly instead of hanging.
-- **Cracking an encrypted file (step-by-step):**
-  1. Launch `viewpoint` and open your encrypted ZIP, 7z, PDF, or Office file using the arrow keys and `Enter`.
-  2. Switch to the **CRACK** tab by pressing `9` (or cycling with `Tab` / `Left` / `Right` arrows).
-  3. Press `b` (or `Enter`) on **Select wordlist file [b]** to open the file browser, highlight your external wordlist file, and press `Enter`. Optional: press `Space` to toggle built-in mangling rules, `r` to load a `.rule` file, `M` to toggle Markov ranking, or `m` to switch to **Mask / brute-force** mode.
-  4. Confirm the selected wordlist path appears and press `Enter` on **Start cracking [Enter]** (or `s` in Mask mode).
-  5. Watch the live **Cracking... testing passwords** progress, attempts/sec, and scrolling red/green attempt log. Press `p` to pause & save a session checkpoint (`R` resumes later, even across restarts), `c`/`Esc` to cancel, or `Up`/`Down` to scroll the log.
-  6. When **PASSWORD FOUND** appears, VIEWPOINT stops and decrypts the contents. Press `Enter` to run the visible **"Analyzing decrypted contents..."** step (full identification, analyzers, discovery, flags) and land on **OVERVIEW** with the updated verdict and artifact tree.
-- **Keybindings:**
-  - `j`/`k` or `Up`/`Down` — move / scroll · `PgUp`/`PgDn`/`Home` — jump
-  - `Tab`/`Shift+Tab`, `Left`/`Right`/`l`, or `1`–`9` — switch investigation tabs (`9` is CRACK when encrypted)
-  - `CRACK` tab: `b` pick wordlist · `m` mask mode · `Space` built-in rules · `r` load `.rule` file · `M` Markov ranking · `p` pause & save · `R` resume · `c`/`Esc` cancel
-  - `[` / `]` — switch artifact in Hex view
-  - `/` — search across all artifacts · `e` — export artifact or report bundle
-  - `.` — toggle hidden files (Browse) · `r` — re-open report (Home)
-  - `?` — help overlay · `Esc` — clear / back · `q` / `Ctrl+C` — quit
+- **Offline CRACK tab (TUI only, no new CLI command):** Appears as tab `[9]` for encrypted **ZIP** (ZipCrypto, WinZip AES-128/192/256), **7z** (7zAES), **PDF** (R2–R6), and **Office** (Agile, Standard, legacy 97–2003 RC4 verification) files. Runs offline across all CPU cores with real attempts/sec, ETA, a 200-line attempt log, and no bundled wordlists (bring your own external wordlist file). Unsupported ciphers are reported honestly instead of hanging.
+
+#### Cracking an encrypted file
+
+1. Open an encrypted ZIP, 7z, PDF, or Office file inside the TUI and press `9` to switch to **CRACK**.
+2. Press `b` (or `Enter`) to pick your **external wordlist file** (or press `m` for **Mask / brute-force** mode).
+3. Press `Enter` (or `s` in Mask mode) to start; press `p` to pause & save a session checkpoint, `R` to resume later, or `c`/`Esc` to cancel.
+4. When **PASSWORD FOUND** appears, press `Enter` to run **"Analyzing decrypted contents..."** and view the decrypted files, findings, flags, and updated verdict in **OVERVIEW**.
+
+#### Keybindings
+
+| Keys | Action |
+|---|---|
+| `j`/`k`, `Up`/`Down` · `PgUp`/`PgDn`/`Home` | Move, scroll, or jump |
+| `1`–`9`, `Tab`/`Shift+Tab`, `Left`/`Right`/`l` | Switch tabs (`9` is **CRACK** when encrypted) |
+| `[` / `]` | Switch artifact in Hex view |
+| `/` · `e` · `.` · `r` | Search · Export · Hidden files (Browse) · Re-open (Home) |
+| `?` · `Esc` · `q` / `Ctrl+C` | Help · Clear / back · Quit |
+
+| CRACK tab key | Action |
+|---|---|
+| `b` | Pick external wordlist file |
+| `m` | Toggle Wordlist / Mask mode |
+| `Space` · `r` · `M` | Toggle built-in rules (332/word) · Load `.rule` file · Toggle Markov ranking |
+| `p` · `R` · `c`/`Esc` | Pause & save session · Resume saved session · Cancel |
 
 ---
 
