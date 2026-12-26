@@ -49,8 +49,120 @@ pub use zip_crack::ZipCrackTarget;
 const MAX_WORD_LINE_BYTES: usize = 512;
 const LOG_CHANNEL_CAP: usize = 512;
 const WORK_QUEUE_BATCHES_PER_THREAD: usize = 4;
+/// Maximum number of rule lines loaded from a user-supplied `.rule` file.
+pub const MAX_RULE_LINES: usize = 4096;
+/// Maximum wordlist lines sampled when training a runtime Markov model.
+const MAX_MARKOV_TRAIN_LINES: usize = 50_000;
+
+/// Compute the default per-target session file path under `XDG_DATA_HOME`
+/// (or `$HOME/.local/share/viewpoint/sessions`, falling back to temp dir).
+#[must_use]
+pub fn default_session_path(target_sha256: &str) -> std::path::PathBuf {
+    let prefix: String = target_sha256
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .take(16)
+        .collect();
+    let name = if prefix.is_empty() {
+        "session.json".to_string()
+    } else {
+        format!("{prefix}.session.json")
+    };
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("viewpoint").join("sessions").join(name)
+}
+
+/// Load and parse a user-supplied `.rule` file into bounded [`RuleChain`]s.
+/// Empty lines and lines starting with `#` are skipped.
+pub fn load_rule_file(path: &std::path::Path) -> Result<Vec<RuleChain>, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open rule file '{}': {e}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut chains = Vec::new();
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line =
+            line_res.map_err(|e| format!("failed to read rule file line {}: {e}", idx + 1))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let chain = RuleChain::parse_rule_line(trimmed)
+            .map_err(|e| format!("rule file line {}: {e}", idx + 1))?;
+        chains.push(chain);
+        if chains.len() >= MAX_RULE_LINES {
+            break;
+        }
+    }
+    if chains.is_empty() {
+        return Err("rule file contains no valid rules".to_string());
+    }
+    Ok(chains)
+}
 
 impl CrackHandle {
+    /// Build a deterministic [`CrackSession`] checkpoint from the current cursor.
+    /// Returns `None` if no target SHA-256 was supplied in [`CrackConfig`].
+    #[must_use]
+    pub fn snapshot_session(&self) -> Option<CrackSession> {
+        let target_sha256 = self.target_sha256.clone()?;
+        let attempts = self.attempts.load(Ordering::Relaxed);
+        let elapsed_secs = self
+            .finished_elapsed
+            .unwrap_or_else(|| self.started_at.elapsed().as_secs_f64())
+            + self.prior_elapsed_secs;
+        let mode = match &self.job_spec {
+            types::SessionJobSpec::Wordlist { path, apply_rules } => SessionMode::Wordlist {
+                path: path.clone(),
+                apply_rules: *apply_rules,
+                line_offset: self.wordlist_line_offset.load(Ordering::Acquire),
+                byte_offset: self.wordlist_byte_offset.load(Ordering::Acquire),
+            },
+            types::SessionJobSpec::Mask {
+                charset,
+                pattern,
+                max_length,
+            } => {
+                let next_idx = match self.mask_next_index.lock() {
+                    Ok(g) => *g,
+                    Err(p) => *p.into_inner(),
+                };
+                SessionMode::Mask {
+                    charset: charset.clone(),
+                    pattern: pattern.clone(),
+                    max_length: *max_length,
+                    next_index: next_idx.to_string(),
+                }
+            }
+        };
+        Some(CrackSession {
+            version: session::SESSION_VERSION,
+            target_sha256,
+            mode,
+            attempts,
+            elapsed_secs,
+        })
+    }
+
+    /// Persist a [`CrackSession`] checkpoint to `path` (creating parent directories).
+    pub fn save_session(&self, path: &std::path::Path) -> Result<CrackSession, String> {
+        let session = self
+            .snapshot_session()
+            .ok_or_else(|| "cannot save session without target_sha256".to_string())?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create session directory: {e}"))?;
+        }
+        session.save_to_path(path)?;
+        Ok(session)
+    }
+
     /// Request immediate cooperative cancellation of all worker threads.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
@@ -112,7 +224,8 @@ impl CrackHandle {
         let attempts = self.attempts.load(Ordering::Relaxed);
         let elapsed_secs = self
             .finished_elapsed
-            .unwrap_or_else(|| self.started_at.elapsed().as_secs_f64());
+            .unwrap_or_else(|| self.started_at.elapsed().as_secs_f64())
+            + self.prior_elapsed_secs;
         let attempts_per_sec = if elapsed_secs > 0.000_1 {
             attempts as f64 / elapsed_secs
         } else {
@@ -296,24 +409,82 @@ pub fn spawn_crack_job(
         .unwrap_or(available)
         .clamp(1, available.max(1));
 
+    let mut prior_attempts = 0u64;
+    let mut prior_elapsed_secs = 0.0f64;
+    let mut resume_line = 0u64;
+    let mut resume_byte = 0u64;
+    let mut resume_mask_idx = 0u128;
+
+    if let Some(ref sess) = config.resume_from {
+        sess.validate().map_err(CrackError::Malformed)?;
+        if let Some(ref expected) = config.target_sha256 {
+            sess.ensure_matches_target(expected)
+                .map_err(CrackError::Malformed)?;
+        }
+        prior_attempts = sess.attempts;
+        prior_elapsed_secs = sess.elapsed_secs;
+        match &sess.mode {
+            SessionMode::Wordlist {
+                line_offset,
+                byte_offset,
+                ..
+            } => {
+                resume_line = *line_offset;
+                resume_byte = *byte_offset;
+            }
+            SessionMode::Mask { next_index, .. } => {
+                resume_mask_idx = next_index.parse::<u128>().unwrap_or(0);
+            }
+        }
+    }
+
     let cancel = Arc::new(AtomicBool::new(false));
-    let attempts = Arc::new(AtomicU64::new(0));
+    let attempts = Arc::new(AtomicU64::new(prior_attempts));
+    let wordlist_line_offset = Arc::new(AtomicU64::new(resume_line));
+    let wordlist_byte_offset = Arc::new(AtomicU64::new(resume_byte));
+    let mask_next_index = Arc::new(Mutex::new(resume_mask_idx));
     let (log_tx, log_rx) = mpsc::sync_channel::<String>(LOG_CHANNEL_CAP);
     let (outcome_tx, outcome_rx) = mpsc::channel::<CrackState>();
     let started_at = Instant::now();
 
-    let (total_estimate, worker) = match config.mode {
-        CrackMode::Wordlist { path, apply_rules } => {
+    let (total_estimate, job_spec, worker) = match config.mode {
+        CrackMode::Wordlist {
+            path,
+            apply_rules,
+            rule_file,
+            use_markov,
+        } => {
             if !path.is_file() {
                 return Err(CrackError::Io(format!(
                     "wordlist path is not a readable file: {}",
                     path.display()
                 )));
             }
+            let extra_rules = match &rule_file {
+                Some(rp) => Some(load_rule_file(rp).map_err(CrackError::Malformed)?),
+                None => None,
+            };
+            let markov = if use_markov {
+                File::open(&path)
+                    .ok()
+                    .and_then(|f| {
+                        MarkovModel::train_from_reader(BufReader::new(f), MAX_MARKOV_TRAIN_LINES)
+                            .ok()
+                    })
+                    .map(Arc::new)
+            } else {
+                None
+            };
             // Quick line count estimate for ETA (capped to avoid stalling on huge files).
             let estimate = estimate_wordlist_total(&path, apply_rules);
+            let spec_for_sess = types::SessionJobSpec::Wordlist {
+                path: path.clone(),
+                apply_rules,
+            };
             let cancel_c = Arc::clone(&cancel);
             let attempts_c = Arc::clone(&attempts);
+            let line_off_c = Arc::clone(&wordlist_line_offset);
+            let byte_off_c = Arc::clone(&wordlist_byte_offset);
             let handle = thread::Builder::new()
                 .name("viewpoint-crack".to_string())
                 .spawn(move || {
@@ -321,6 +492,12 @@ pub fn spawn_crack_job(
                         verifier,
                         &path,
                         apply_rules,
+                        extra_rules,
+                        markov,
+                        resume_line,
+                        resume_byte,
+                        line_off_c,
+                        byte_off_c,
                         num_threads,
                         cancel_c,
                         attempts_c,
@@ -329,7 +506,7 @@ pub fn spawn_crack_job(
                     );
                 })
                 .map_err(|e| CrackError::Io(format!("failed to spawn crack coordinator: {e}")))?;
-            (estimate, handle)
+            (estimate, spec_for_sess, handle)
         }
         CrackMode::Mask {
             charset,
@@ -341,8 +518,14 @@ pub fn spawn_crack_job(
             let total_u128 = spec.total_keyspace();
             let estimate = spec.total_keyspace_u64();
             let chunk_size = choose_mask_chunk_size(verifier.info());
+            let spec_for_sess = types::SessionJobSpec::Mask {
+                charset,
+                pattern,
+                max_length,
+            };
             let cancel_c = Arc::clone(&cancel);
             let attempts_c = Arc::clone(&attempts);
+            let mask_idx_c = Arc::clone(&mask_next_index);
             let handle = thread::Builder::new()
                 .name("viewpoint-crack".to_string())
                 .spawn(move || {
@@ -351,6 +534,8 @@ pub fn spawn_crack_job(
                         spec,
                         total_u128,
                         chunk_size,
+                        resume_mask_idx,
+                        mask_idx_c,
                         num_threads,
                         cancel_c,
                         attempts_c,
@@ -359,7 +544,7 @@ pub fn spawn_crack_job(
                     );
                 })
                 .map_err(|e| CrackError::Io(format!("failed to spawn crack coordinator: {e}")))?;
-            (estimate, handle)
+            (estimate, spec_for_sess, handle)
         }
     };
 
@@ -370,9 +555,15 @@ pub fn spawn_crack_job(
         log_rx,
         outcome_rx,
         started_at,
+        prior_elapsed_secs,
         finished: None,
         finished_elapsed: None,
         worker: Some(worker),
+        target_sha256: config.target_sha256,
+        job_spec,
+        wordlist_line_offset,
+        wordlist_byte_offset,
+        mask_next_index,
     })
 }
 
@@ -433,13 +624,21 @@ fn run_wordlist_job(
     verifier: Arc<dyn PasswordVerifier>,
     path: &std::path::Path,
     apply_rules: bool,
+    extra_rules: Option<Vec<RuleChain>>,
+    markov: Option<Arc<MarkovModel>>,
+    start_line: u64,
+    start_byte: u64,
+    line_offset: Arc<AtomicU64>,
+    byte_offset: Arc<AtomicU64>,
     num_threads: usize,
     cancel: Arc<AtomicBool>,
     attempts: Arc<AtomicU64>,
     log_tx: SyncSender<String>,
     outcome_tx: mpsc::Sender<CrackState>,
 ) {
-    let file = match File::open(path) {
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
             let _ = outcome_tx.send(CrackState::Failed(format!(
@@ -449,6 +648,15 @@ fn run_wordlist_job(
             return;
         }
     };
+    if start_byte > 0
+        && let Err(e) = file.seek(SeekFrom::Start(start_byte))
+    {
+        let _ = outcome_tx.send(CrackState::Failed(format!(
+            "failed to seek wordlist '{}' to offset {start_byte}: {e}",
+            path.display()
+        )));
+        return;
+    }
 
     let batch_size = if apply_rules {
         64usize
@@ -539,12 +747,15 @@ fn run_wordlist_job(
         }
 
         // Producer thread reads lines, deduplicates base words and mangled variants
-        // via `WordDeduper` (exact up to 64 MiB), and feeds bounded batches with backpressure.
+        // via `WordDeduper` (exact up to 64 MiB), optionally applies user RuleChains
+        // and Markov ranking, and feeds bounded batches with backpressure.
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut raw_line = Vec::with_capacity(128);
         let mut deduper = WordDeduper::new();
-        let mut variants = Vec::with_capacity(320);
+        let mut variants = Vec::with_capacity(384);
         let mut batch = Vec::with_capacity(batch_size);
+        let mut cur_line = start_line;
+        let mut cur_byte = start_byte;
 
         while !cancel.load(Ordering::Acquire) {
             raw_line.clear();
@@ -571,6 +782,11 @@ fn run_wordlist_job(
             if n == 0 {
                 break;
             }
+            cur_line = cur_line.saturating_add(1);
+            cur_byte = cur_byte.saturating_add(n as u64);
+            line_offset.store(cur_line, Ordering::Release);
+            byte_offset.store(cur_byte, Ordering::Release);
+
             while raw_line.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
                 raw_line.pop();
             }
@@ -578,9 +794,19 @@ fn run_wordlist_job(
                 continue;
             }
             let word = String::from_utf8_lossy(&raw_line);
-            if apply_rules {
+            if apply_rules || extra_rules.is_some() {
                 variants.clear();
-                mangle_word_if(&word, true, &mut variants);
+                if apply_rules {
+                    mangle_word_if(&word, true, &mut variants);
+                } else {
+                    variants.push(word.clone().into_owned());
+                }
+                if let Some(ref chains) = extra_rules {
+                    apply_rule_chains(&word, chains, &mut variants);
+                }
+                if let Some(ref model) = markov {
+                    model.rank_candidates(&mut variants);
+                }
                 for v in variants.drain(..) {
                     if !deduper.insert(&v) {
                         continue;
@@ -670,6 +896,8 @@ fn run_mask_job(
     spec: MaskSpec,
     total_keyspace: Option<u128>,
     chunk_size: u128,
+    start_index: u128,
+    cursor_out: Arc<Mutex<u128>>,
     num_threads: usize,
     cancel: Arc<AtomicBool>,
     attempts: Arc<AtomicU64>,
@@ -677,7 +905,14 @@ fn run_mask_job(
     outcome_tx: mpsc::Sender<CrackState>,
 ) {
     let spec = Arc::new(spec);
-    let cursor = Arc::new(Mutex::new(0u128));
+    {
+        let mut cur = match cursor_out.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *cur = start_index;
+    }
+    let cursor = cursor_out;
     let found_pw: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     thread::scope(|scope| {

@@ -182,8 +182,16 @@ fn crack_tab_wordlist_flow_runs_end_to_end_and_decrypts() {
         "Expected clear wordlist prompt:\n{idle}"
     );
     assert!(
-        idle.contains("Mask / brute-force"),
+        idle.contains("[m] Mask"),
         "Expected secondary mask toggle:\n{idle}"
+    );
+    assert!(
+        idle.contains("[r] .rule"),
+        "Expected rule file control:\n{idle}"
+    );
+    assert!(
+        idle.contains("[M] Markov:"),
+        "Expected Markov ranking control:\n{idle}"
     );
 
     // Open file browser with [b], navigate to words.txt, select with Enter.

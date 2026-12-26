@@ -701,8 +701,12 @@ fn cracks_zip_zipcrypto_wordlist_rules_and_mask_and_continues_investigation() {
             mode: CrackMode::Wordlist {
                 path: wl.clone(),
                 apply_rules: true,
+                rule_file: None,
+                use_markov: false,
             },
             threads: None,
+            target_sha256: None,
+            resume_from: None,
         },
     )
     .expect("spawn");
@@ -745,6 +749,8 @@ fn cracks_zip_zipcrypto_wordlist_rules_and_mask_and_continues_investigation() {
                 max_length: 4,
             },
             threads: None,
+            target_sha256: None,
+            resume_from: None,
         },
     )
     .expect("spawn mask");
@@ -768,6 +774,8 @@ fn cracks_zip_winzip_aes256_mask_mode() {
                 max_length: 2,
             },
             threads: None,
+            target_sha256: None,
+            resume_from: None,
         },
     )
     .expect("spawn");
@@ -793,8 +801,12 @@ fn cracks_7z_encrypted_header_and_decrypts() {
             mode: CrackMode::Wordlist {
                 path: wl.clone(),
                 apply_rules: true,
+                rule_file: None,
+                use_markov: false,
             },
             threads: None,
+            target_sha256: None,
+            resume_from: None,
         },
     )
     .expect("spawn");
@@ -826,8 +838,12 @@ fn cracks_pdf_r3_and_r6_and_decrypts_streams() {
             mode: CrackMode::Wordlist {
                 path: wl.clone(),
                 apply_rules: true,
+                rule_file: None,
+                use_markov: false,
             },
             threads: None,
+            target_sha256: None,
+            resume_from: None,
         },
     )
     .expect("spawn pdf r3");
@@ -849,6 +865,8 @@ fn cracks_pdf_r3_and_r6_and_decrypts_streams() {
                 max_length: 2,
             },
             threads: None,
+            target_sha256: None,
+            resume_from: None,
         },
     )
     .expect("spawn pdf r6");
@@ -875,8 +893,12 @@ fn cracks_office_agile_aes256_and_decrypts_package() {
             mode: CrackMode::Wordlist {
                 path: wl.clone(),
                 apply_rules: true,
+                rule_file: None,
+                use_markov: false,
             },
             threads: None,
+            target_sha256: None,
+            resume_from: None,
         },
     )
     .expect("spawn office");
@@ -901,6 +923,8 @@ fn cancellation_mid_run_and_exhaustion_and_deduplication() {
                 max_length: 4,
             },
             threads: None,
+            target_sha256: None,
+            resume_from: None,
         },
     )
     .expect("spawn cancel test");
@@ -922,8 +946,12 @@ fn cancellation_mid_run_and_exhaustion_and_deduplication() {
             mode: CrackMode::Wordlist {
                 path: dup_wl.clone(),
                 apply_rules: false,
+                rule_file: None,
+                use_markov: false,
             },
             threads: None,
+            target_sha256: None,
+            resume_from: None,
         },
     )
     .expect("spawn dup test");
@@ -1012,6 +1040,8 @@ fn measure_release_throughput() {
             CrackConfig {
                 mode,
                 threads: None,
+                target_sha256: None,
+                resume_from: None,
             },
         )
         .expect("spawn");
@@ -1023,4 +1053,98 @@ fn measure_release_throughput() {
             snap.attempts, snap.elapsed_secs, snap.attempts_per_sec
         );
     }
+}
+
+#[test]
+fn session_pause_save_resume_and_rule_file_and_markov() {
+    // 1. Mask job: pause, save session, load, resume, and finish finding target.
+    let zip = build_zip_winzip_aes256("s.txt", b"FLAG{resume_ok}", "z99");
+    let sha = viewpoint_core::hash::compute_hashes(&zip).sha256;
+    let sess_path = temp_file("mask_resume.session.json", b"");
+    let _ = fs::remove_file(&sess_path);
+
+    let v1 = extract_target(&zip).expect("extract");
+    let mut h1 = spawn_crack_job(
+        v1,
+        CrackConfig {
+            mode: CrackMode::Mask {
+                charset: "abcxyz".to_string(),
+                pattern: "?c?d?d".to_string(),
+                max_length: 3,
+            },
+            threads: Some(1),
+            target_sha256: Some(sha.clone()),
+            resume_from: None,
+        },
+    )
+    .expect("spawn 1");
+    std::thread::sleep(Duration::from_millis(15));
+    h1.cancel();
+    let _ = h1.wait();
+    let saved = h1.save_session(&sess_path).expect("save session");
+    assert_eq!(saved.target_sha256, sha);
+
+    let loaded =
+        viewpoint_analyzers::crack::CrackSession::load_from_path(&sess_path).expect("load session");
+    // Mismatched target SHA must be rejected.
+    let v_bad = extract_target(&zip).expect("extract");
+    let err = spawn_crack_job(
+        v_bad,
+        CrackConfig {
+            mode: CrackMode::Mask {
+                charset: "abcxyz".to_string(),
+                pattern: "?c?d?d".to_string(),
+                max_length: 3,
+            },
+            threads: Some(1),
+            target_sha256: Some("0".repeat(64)),
+            resume_from: Some(loaded.clone()),
+        },
+    );
+    assert!(err.is_err());
+
+    let v2 = extract_target(&zip).expect("extract");
+    let mut h2 = spawn_crack_job(
+        v2,
+        CrackConfig {
+            mode: CrackMode::Mask {
+                charset: "abcxyz".to_string(),
+                pattern: "?c?d?d".to_string(),
+                max_length: 3,
+            },
+            threads: Some(1),
+            target_sha256: Some(sha),
+            resume_from: Some(loaded),
+        },
+    )
+    .expect("spawn resumed");
+    let snap2 = h2.wait();
+    assert_eq!(snap2.state, CrackState::Found("z99".to_string()));
+    assert!(snap2.attempts >= saved.attempts);
+    let _ = fs::remove_file(&sess_path);
+
+    // 2. Wordlist + custom .rule file (RuleChain) + Markov ranking.
+    let zip_rule = build_zip_zipcrypto("r.txt", b"FLAG{rule_chain}", "M4ngl3_x");
+    let wl = temp_file("wl_rule_markov.txt", b"alpha\nmangle\nomega\n");
+    let rf = temp_file("custom.rule", b"# comment\nsa4 se3 c $_ $x\n");
+    let vr = extract_target(&zip_rule).expect("extract rule zip");
+    let mut hr = spawn_crack_job(
+        vr,
+        CrackConfig {
+            mode: CrackMode::Wordlist {
+                path: wl.clone(),
+                apply_rules: false,
+                rule_file: Some(rf.clone()),
+                use_markov: true,
+            },
+            threads: None,
+            target_sha256: None,
+            resume_from: None,
+        },
+    )
+    .expect("spawn rule+markov");
+    let sr = hr.wait();
+    assert_eq!(sr.state, CrackState::Found("M4ngl3_x".to_string()));
+    let _ = fs::remove_file(wl);
+    let _ = fs::remove_file(rf);
 }

@@ -164,6 +164,7 @@ pub struct App {
     store_path: Option<PathBuf>,
     crack: Option<CrackUiState>,
     picking_wordlist: bool,
+    picking_rule_file: bool,
     #[allow(clippy::type_complexity)]
     post_crack_pending: Option<(CrackFormat, Vec<(String, Vec<u8>)>)>,
     post_crack_drawn: bool,
@@ -204,6 +205,7 @@ impl App {
             store_path: default_history_path(),
             crack: None,
             picking_wordlist: false,
+            picking_rule_file: false,
             post_crack_pending: None,
             post_crack_drawn: false,
             should_quit: false,
@@ -704,6 +706,12 @@ impl App {
                     }
                     CrackUiAction::OpenWordlistBrowser => {
                         self.picking_wordlist = true;
+                        self.picking_rule_file = false;
+                        self.screen = Screen::Browser;
+                    }
+                    CrackUiAction::OpenRuleFileBrowser => {
+                        self.picking_rule_file = true;
+                        self.picking_wordlist = false;
                         self.screen = Screen::Browser;
                     }
                     CrackUiAction::StatusMessage(msg) => {
@@ -823,14 +831,28 @@ impl App {
                         ));
                         self.screen = Screen::Investigation;
                         self.tab = Tab::Crack;
+                    } else if self.picking_rule_file {
+                        self.picking_rule_file = false;
+                        let msg = if let Some(crack) = self.crack.as_mut() {
+                            match crack.set_rule_file_path(path.clone()) {
+                                Ok(n) => format!("Loaded {n} rule(s) from {}", path.display()),
+                                Err(e) => format!("[!] Invalid rule file: {e}"),
+                            }
+                        } else {
+                            "No active CRACK target.".to_string()
+                        };
+                        self.set_status(msg);
+                        self.screen = Screen::Investigation;
+                        self.tab = Tab::Crack;
                     } else {
                         self.investigate(&path);
                     }
                 }
             }
             KeyCode::Esc => {
-                if self.picking_wordlist {
+                if self.picking_wordlist || self.picking_rule_file {
                     self.picking_wordlist = false;
+                    self.picking_rule_file = false;
                     self.screen = Screen::Investigation;
                     self.tab = Tab::Crack;
                 } else {
@@ -1214,6 +1236,7 @@ impl App {
             let screen_label = match self.screen {
                 Screen::Home => "HOME",
                 Screen::Browser if self.picking_wordlist => "PICK WORDLIST",
+                Screen::Browser if self.picking_rule_file => "PICK RULE FILE",
                 Screen::Browser => "BROWSER",
                 Screen::Investigation if self.tab == Tab::Crack => "INVESTIGATION // CRACK",
                 Screen::Investigation => "INVESTIGATION",

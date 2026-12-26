@@ -1,8 +1,10 @@
 //! Shared types for the VIEWPOINT offline password-recovery engine.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex};
+
+use crate::crack::session::CrackSession;
 
 /// Supported encrypted container formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +44,15 @@ pub struct CrackTargetInfo {
 #[derive(Debug, Clone)]
 pub enum CrackMode {
     /// Dictionary wordlist file with built-in JtR-style mangling rules.
-    Wordlist { path: PathBuf, apply_rules: bool },
+    Wordlist {
+        path: PathBuf,
+        apply_rules: bool,
+        /// Optional user-supplied `.rule` file parsed via [`crate::crack::RuleChain`].
+        rule_file: Option<PathBuf>,
+        /// When `true`, train a [`crate::crack::MarkovModel`] on a sample of the
+        /// wordlist and rank each word's variants so likelier guesses run first.
+        use_markov: bool,
+    },
     /// Mask / brute-force mode.
     ///
     /// If `pattern` is non-empty, JtR-style tokens are parsed:
@@ -64,6 +74,10 @@ pub struct CrackConfig {
     pub mode: CrackMode,
     /// Optional thread cap; `None` uses all available CPU cores.
     pub threads: Option<usize>,
+    /// Optional SHA-256 hex digest of the target artifact (binds saved sessions).
+    pub target_sha256: Option<String>,
+    /// Optional checkpoint to resume from (wordlist offset or mask index).
+    pub resume_from: Option<CrackSession>,
 }
 
 /// Live telemetry snapshot read by the TUI loop.
@@ -87,6 +101,19 @@ pub enum CrackState {
     Failed(String),
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum SessionJobSpec {
+    Wordlist {
+        path: PathBuf,
+        apply_rules: bool,
+    },
+    Mask {
+        charset: String,
+        pattern: String,
+        max_length: usize,
+    },
+}
+
 /// Thread-safe handle returned when spawning a crack job.
 pub struct CrackHandle {
     pub(crate) cancel: Arc<AtomicBool>,
@@ -95,9 +122,15 @@ pub struct CrackHandle {
     pub(crate) log_rx: std::sync::mpsc::Receiver<String>,
     pub(crate) outcome_rx: std::sync::mpsc::Receiver<CrackState>,
     pub(crate) started_at: std::time::Instant,
+    pub(crate) prior_elapsed_secs: f64,
     pub(crate) finished: Option<CrackState>,
     pub(crate) finished_elapsed: Option<f64>,
     pub(crate) worker: Option<std::thread::JoinHandle<()>>,
+    pub(crate) target_sha256: Option<String>,
+    pub(crate) job_spec: SessionJobSpec,
+    pub(crate) wordlist_line_offset: Arc<AtomicU64>,
+    pub(crate) wordlist_byte_offset: Arc<AtomicU64>,
+    pub(crate) mask_next_index: Arc<Mutex<u128>>,
 }
 
 /// Errors produced when inspecting or extracting an encrypted target.

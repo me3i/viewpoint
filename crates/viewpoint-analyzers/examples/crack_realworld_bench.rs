@@ -436,8 +436,12 @@ fn run_case(label: &str, data: &[u8], wl: &Path, apply_rules: bool, expected: Op
             mode: CrackMode::Wordlist {
                 path: wl.to_path_buf(),
                 apply_rules,
+                rule_file: None,
+                use_markov: false,
             },
             threads: None,
+            target_sha256: None,
+            resume_from: None,
         },
     )
     .expect("spawn");

@@ -10,10 +10,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use viewpoint_analyzers::crack::{
-    CrackConfig, CrackFormat, CrackHandle, CrackMode, CrackSnapshot, CrackState, CrackTargetInfo,
-    MaskSpec, decrypt_with_password, extract_target, spawn_crack_job,
+    CrackConfig, CrackFormat, CrackHandle, CrackMode, CrackSession, CrackSnapshot, CrackState,
+    CrackTargetInfo, MaskSpec, SessionMode, decrypt_with_password, default_session_path,
+    extract_target, load_rule_file, spawn_crack_job,
 };
 use viewpoint_core::brand::ColorSupport;
+use viewpoint_core::hash::compute_hashes;
 
 /// Hard cap on scrolling attempt log lines retained in memory and displayed.
 pub const MAX_LOG_LINES: usize = 200;
@@ -91,6 +93,7 @@ pub enum CrackUiAction {
     NextTab,
     PrevTab,
     OpenWordlistBrowser,
+    OpenRuleFileBrowser,
     OpenInvestigation,
     StartPostCrackAnalysis,
     StatusMessage(String),
@@ -102,12 +105,18 @@ pub struct CrackUiState {
     pub target_path: Option<PathBuf>,
     pub target_info: CrackTargetInfo,
     pub target_bytes: Vec<u8>,
+    pub target_sha256: String,
+    pub session_path: PathBuf,
+    pub saved_session: Option<CrackSession>,
 
     pub mode: CrackModeChoice,
     pub focused: CrackField,
     pub editing: bool,
 
     pub wordlist_path: String,
+    pub rule_file_path: String,
+    pub rule_count: usize,
+    pub use_markov: bool,
     pub apply_rules: bool,
 
     pub charset: String,
@@ -136,15 +145,26 @@ impl CrackUiState {
         target_info: CrackTargetInfo,
         target_bytes: Vec<u8>,
     ) -> Self {
+        let target_sha256 = compute_hashes(&target_bytes).sha256;
+        let session_path = default_session_path(&target_sha256);
+        let saved_session = CrackSession::load_from_path(&session_path)
+            .ok()
+            .filter(|s| s.ensure_matches_target(&target_sha256).is_ok());
         Self {
             target_name,
             target_path,
             target_info,
             target_bytes,
+            target_sha256,
+            session_path,
+            saved_session,
             mode: CrackModeChoice::Wordlist,
             focused: CrackField::WordlistPath,
             editing: false,
             wordlist_path: String::new(),
+            rule_file_path: String::new(),
+            rule_count: 0,
+            use_markov: false,
             apply_rules: true,
             charset: "abcdefghijklmnopqrstuvwxyz0123456789".to_string(),
             pattern: String::new(),
@@ -187,6 +207,59 @@ impl CrackUiState {
         if self.found_password.is_some() {
             self.found_password = None;
         }
+    }
+
+    /// Set and validate a user `.rule` file loaded via `RuleChain`.
+    pub fn set_rule_file_path(&mut self, path: PathBuf) -> Result<usize, String> {
+        let chains = load_rule_file(&path)?;
+        let count = chains.len();
+        self.rule_file_path = path.display().to_string();
+        self.rule_count = count;
+        self.last_error = None;
+        Ok(count)
+    }
+
+    /// Pause the running crack job and persist a `CrackSession` checkpoint to disk.
+    pub fn pause_and_save(&mut self) -> Result<CrackSession, String> {
+        let Some(handle) = self.handle.as_mut() else {
+            return Err("No running crack job to pause.".to_string());
+        };
+        handle.cancel();
+        let snap = handle.wait();
+        let session = handle.save_session(&self.session_path)?;
+        self.snapshot = Some(snap);
+        self.handle = None;
+        self.saved_session = Some(session.clone());
+        Ok(session)
+    }
+
+    /// Resume a previously saved `CrackSession` checkpoint.
+    pub fn resume_saved(&mut self) -> Result<(), String> {
+        let Some(session) = self.saved_session.clone() else {
+            return Err("No saved session to resume.".to_string());
+        };
+        session.ensure_matches_target(&self.target_sha256)?;
+        match &session.mode {
+            SessionMode::Wordlist {
+                path, apply_rules, ..
+            } => {
+                self.mode = CrackModeChoice::Wordlist;
+                self.wordlist_path = path.display().to_string();
+                self.apply_rules = *apply_rules;
+            }
+            SessionMode::Mask {
+                charset,
+                pattern,
+                max_length,
+                ..
+            } => {
+                self.mode = CrackModeChoice::Mask;
+                self.charset = charset.clone();
+                self.pattern = pattern.clone();
+                self.max_length = max_length.to_string();
+            }
+        }
+        self.start_internal(Some(session))
     }
 
     /// Append a failed attempt to the capped 200-line log (ignored once frozen on success).
@@ -278,6 +351,10 @@ impl CrackUiState {
 
     /// Build `CrackConfig` and start the multi-threaded crack engine.
     pub fn start(&mut self) -> Result<(), String> {
+        self.start_internal(None)
+    }
+
+    fn start_internal(&mut self, resume_from: Option<CrackSession>) -> Result<(), String> {
         if self.is_running() {
             return Err("Crack job is already running.".to_string());
         }
@@ -295,9 +372,16 @@ impl CrackUiState {
                 if trimmed.is_empty() {
                     return Err("Select a wordlist file first ([b] Browse).".to_string());
                 }
+                let rule_file = if self.rule_file_path.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(self.rule_file_path.trim()))
+                };
                 CrackMode::Wordlist {
                     path: PathBuf::from(trimmed),
                     apply_rules: self.apply_rules,
+                    rule_file,
+                    use_markov: self.use_markov,
                 }
             }
             CrackModeChoice::Mask => {
@@ -322,11 +406,15 @@ impl CrackUiState {
         };
 
         let verifier = extract_target(&self.target_bytes).map_err(|e| e.to_string())?;
+        let prior_attempts = resume_from.as_ref().map_or(0, |s| s.attempts);
+        let prior_elapsed = resume_from.as_ref().map_or(0.0, |s| s.elapsed_secs);
         let handle = spawn_crack_job(
             verifier,
             CrackConfig {
                 mode,
                 threads: None,
+                target_sha256: Some(self.target_sha256.clone()),
+                resume_from,
             },
         )
         .map_err(|e| e.to_string())?;
@@ -341,10 +429,10 @@ impl CrackUiState {
         self.decrypt_applied = false;
         self.last_error = None;
         self.snapshot = Some(CrackSnapshot {
-            attempts: 0,
+            attempts: prior_attempts,
             total_estimate: None,
             attempts_per_sec: 0.0,
-            elapsed_secs: 0.0,
+            elapsed_secs: prior_elapsed,
             eta_secs: None,
             state: CrackState::Running,
         });
@@ -383,6 +471,16 @@ impl CrackUiState {
 
         if self.is_running() {
             match key.code {
+                KeyCode::Char('p') => {
+                    return match self.pause_and_save() {
+                        Ok(s) => CrackUiAction::StatusMessage(format!(
+                            "Paused & saved session ({} attempts) to {}",
+                            s.attempts,
+                            self.session_path.display()
+                        )),
+                        Err(e) => CrackUiAction::StatusMessage(format!("[!] {e}")),
+                    };
+                }
                 KeyCode::Esc | KeyCode::Char('c') => {
                     self.cancel();
                     return CrackUiAction::StatusMessage("Cancelling crack job…".to_string());
@@ -420,6 +518,28 @@ impl CrackUiState {
                     return CrackUiAction::StartPostCrackAnalysis;
                 }
                 return CrackUiAction::OpenInvestigation;
+            }
+            KeyCode::Char('R') if self.saved_session.is_some() => {
+                return match self.resume_saved() {
+                    Ok(()) => CrackUiAction::StatusMessage(
+                        "Resumed saved crack session (press p to pause & save, c/Esc to cancel)"
+                            .to_string(),
+                    ),
+                    Err(e) => {
+                        self.last_error = Some(e.clone());
+                        CrackUiAction::StatusMessage(format!("[!] {e}"))
+                    }
+                };
+            }
+            KeyCode::Char('r') if self.mode == CrackModeChoice::Wordlist => {
+                return CrackUiAction::OpenRuleFileBrowser;
+            }
+            KeyCode::Char('M') if self.mode == CrackModeChoice::Wordlist => {
+                self.use_markov = !self.use_markov;
+                return CrackUiAction::StatusMessage(format!(
+                    "Markov candidate ranking: {}",
+                    if self.use_markov { "ON" } else { "OFF" }
+                ));
             }
             KeyCode::Char('s') => {
                 return self.start_with_status();
@@ -724,11 +844,22 @@ impl CrackUiState {
                     } else {
                         text_style
                     };
-                    cfg_lines.push(Line::from(vec![
-                        Span::styled(" Action:    ", dim_style),
-                        Span::styled(" Select wordlist file [b] ", browse_style),
-                        Span::styled("  (or press Enter)", dim_style),
-                    ]));
+                    if let Some(ref s) = self.saved_session {
+                        cfg_lines.push(Line::from(vec![
+                            Span::styled(" Action:    ", dim_style),
+                            Span::styled(" Select wordlist [b] ", browse_style),
+                            Span::styled(
+                                format!("  Resume [R] ({} tries) ", s.attempts),
+                                yellow_style,
+                            ),
+                        ]));
+                    } else {
+                        cfg_lines.push(Line::from(vec![
+                            Span::styled(" Action:    ", dim_style),
+                            Span::styled(" Select wordlist file [b] ", browse_style),
+                            Span::styled("  (or press Enter)", dim_style),
+                        ]));
+                    }
                 } else {
                     cfg_lines.push(Line::from(vec![
                         Span::styled(" Wordlist:  ", dim_style),
@@ -737,7 +868,8 @@ impl CrackUiState {
                     if self.is_running() {
                         cfg_lines.push(Line::from(vec![
                             Span::styled(" Action:    ", dim_style),
-                            Span::styled(" Cancel cracking [c / Esc] ", red_style),
+                            Span::styled(" Pause & save [p] ", yellow_style),
+                            Span::styled("  Cancel [c / Esc] ", red_style),
                         ]));
                     } else if !self.target_info.supported {
                         cfg_lines.push(Line::from(vec![
@@ -750,6 +882,16 @@ impl CrackUiState {
                             Span::styled(" View decrypted contents [Enter] ", neon_green_style),
                             Span::styled("   [b] Change wordlist", dim_style),
                         ]));
+                    } else if let Some(ref s) = self.saved_session {
+                        cfg_lines.push(Line::from(vec![
+                            Span::styled(" Action:    ", dim_style),
+                            Span::styled(" Start [Enter] ", highlight_style),
+                            Span::styled(
+                                format!("  Resume [R] ({} tries) ", s.attempts),
+                                yellow_style,
+                            ),
+                            Span::styled("  [b] Change", dim_style),
+                        ]));
                     } else {
                         cfg_lines.push(Line::from(vec![
                             Span::styled(" Action:    ", dim_style),
@@ -760,13 +902,18 @@ impl CrackUiState {
                 }
 
                 let rules_state = if self.apply_rules { "ON" } else { "OFF" };
+                let markov_state = if self.use_markov { "ON" } else { "OFF" };
+                let rf_info = if self.rule_count > 0 {
+                    format!(" ({} rules)", self.rule_count)
+                } else {
+                    String::new()
+                };
                 cfg_lines.push(Line::from(vec![
                     Span::styled(" Other:     ", dim_style),
-                    Span::styled("[m] Mask / brute-force", text_style),
-                    Span::styled(
-                        format!("   |   [Space] Mangle rules: {rules_state}"),
-                        dim_style,
-                    ),
+                    Span::styled("[m] Mask  ", text_style),
+                    Span::styled(format!("[Space] Rules:{rules_state}  "), dim_style),
+                    Span::styled(format!("[r] .rule{rf_info}  "), dim_style),
+                    Span::styled(format!("[M] Markov:{markov_state}"), dim_style),
                 ]));
             }
             CrackModeChoice::Mask => {
@@ -850,9 +997,11 @@ impl CrackUiState {
                 ]));
 
                 let action_label = if self.is_running() {
-                    " [ Cancel (c / Esc) ] "
+                    " [ Pause & save [p]  |  Cancel (c / Esc) ] "
                 } else if !self.target_info.supported {
                     " [ Unavailable — Unsupported Cipher ] "
+                } else if self.saved_session.is_some() {
+                    " [ Start [Enter / s]  |  Resume [R] ] "
                 } else {
                     " [ Start cracking [Enter / s] ] "
                 };
