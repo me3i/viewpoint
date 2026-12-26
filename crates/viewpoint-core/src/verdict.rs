@@ -219,6 +219,9 @@ pub fn compute_verdict(report: &InvestigationReport) -> Verdict {
 
     // 4. Encrypted/unreadable findings where inner active content could not be inspected.
     for f in &report.findings {
+        if f.status == crate::model::EvidenceStatus::Decoded {
+            continue;
+        }
         let t_lc = f.title.to_ascii_lowercase();
         let d_lc = f.description.to_ascii_lowercase();
         if t_lc.contains("encrypted")

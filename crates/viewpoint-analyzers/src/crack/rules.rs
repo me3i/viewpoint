@@ -32,7 +32,7 @@ const MAX_MASK_LEN: usize = 32;
 const MAX_POSITION_CHARS: usize = 4096;
 
 /// Approximate mangled candidates emitted per lowercase alpha word (for ETA estimates).
-const ESTIMATED_RULE_VARIANTS: usize = 299;
+const ESTIMATED_RULE_VARIANTS: usize = 332;
 
 /// Multi-digit popular suffixes not already covered by `00..=99`.
 const POPULAR_DIGIT_SUFFIXES: &[&str] = &[
@@ -43,17 +43,22 @@ const POPULAR_DIGIT_SUFFIXES: &[&str] = &[
 /// Common separator and symbol suffixes appended to the base word.
 const SYMBOL_SUFFIXES: &[&str] = &[
     "!", "@", "#", "$", "*", "?", ".", "-", "_", "!!", "!1", "!@", "1!", "@123", "_1", "_123",
-    "-1", "-123", ".1", "2024!", "2025!", "2026!",
+    "-1", "-123", ".1", "2024!", "2025!", "2026!", "123!", "1234!", "!123", "_2025", "_2026",
+    ".2025", ".2026", "@1", "#1", "$1",
 ];
 
 /// Common prefixes prepended to the base word.
-const COMMON_PREFIXES: &[&str] = &["!", "@", "_", "1", "123"];
+const COMMON_PREFIXES: &[&str] = &[
+    "!", "@", "#", "$", "_", "0", "1", "123", "2024", "2025", "2026", "my", "the",
+];
 
 /// Suffixes combined with the capitalized form.
-const CAP_COMBO_SUFFIXES: &[&str] = &["!", "@", "#", "$", "123", "1234", "!1", "!!"];
+const CAP_COMBO_SUFFIXES: &[&str] = &[
+    "!", "@", "#", "$", "123", "1234", "!1", "!!", "123!", "2025!", "2026!",
+];
 
 /// Suffixes combined with the full-leet form.
-const LEET_COMBO_SUFFIXES: &[&str] = &["!", "1", "123", "2024", "2025", "2026"];
+const LEET_COMBO_SUFFIXES: &[&str] = &["!", "1", "123", "2024", "2025", "2026", "123!"];
 
 /// Suffixes combined with the uppercase form.
 const UPPER_COMBO_SUFFIXES: &[&str] = &["!", "1", "123"];
@@ -62,13 +67,280 @@ const UPPER_COMBO_SUFFIXES: &[&str] = &["!", "1", "123"];
 const SINGLE_LEET_RULES: &[(char, char, char)] = &[
     ('a', 'A', '4'),
     ('a', 'A', '@'),
+    ('b', 'B', '8'),
     ('e', 'E', '3'),
+    ('g', 'G', '9'),
     ('i', 'I', '1'),
+    ('l', 'L', '1'),
     ('o', 'O', '0'),
     ('s', 'S', '5'),
     ('s', 'S', '$'),
     ('t', 'T', '7'),
+    ('z', 'Z', '2'),
 ];
+
+/// Maximum number of operations allowed in a single [`RuleChain`].
+pub const MAX_RULE_OPS: usize = 32;
+
+/// A single composable word-mangling transform inspired by published
+/// rule-based password-mangling DSLs (clean-room pure-Rust implementation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleOp {
+    Noop,
+    Lower,
+    Upper,
+    Capitalize,
+    InvertCapitalize,
+    ToggleAll,
+    ToggleAt(usize),
+    TitleCase,
+    Reverse,
+    Duplicate,
+    DuplicateWord(usize),
+    Reflect,
+    RotateLeft,
+    RotateRight,
+    DeleteFirst,
+    DeleteLast,
+    Truncate(usize),
+    Append(char),
+    Prepend(char),
+    Replace(char, char),
+    Purge(char),
+    SwapFront,
+    SwapBack,
+    DuplicateFirst(usize),
+    DuplicateLast(usize),
+}
+
+/// Ordered chain of [`RuleOp`] transforms applied sequentially to a base word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleChain {
+    ops: Vec<RuleOp>,
+}
+
+impl RuleChain {
+    /// Create a rule chain directly from operations (bounded by [`MAX_RULE_OPS`]).
+    pub fn from_ops(ops: Vec<RuleOp>) -> Result<Self, String> {
+        if ops.len() > MAX_RULE_OPS {
+            return Err(format!("rule chain exceeds {MAX_RULE_OPS} operations"));
+        }
+        Ok(Self { ops })
+    }
+
+    /// Parse a single rule line (e.g. `c $! $1`, `u r`, `sa4 se3 c $!`, `f`, `{`, `}`).
+    /// Whitespace separates optional readability tokens and is ignored outside operands.
+    pub fn parse_rule_line(line: &str) -> Result<Self, String> {
+        let mut ops = Vec::new();
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch.is_ascii_whitespace() {
+                continue;
+            }
+            let op = match ch {
+                ':' => RuleOp::Noop,
+                'l' => RuleOp::Lower,
+                'u' => RuleOp::Upper,
+                'c' => RuleOp::Capitalize,
+                'C' => RuleOp::InvertCapitalize,
+                't' => RuleOp::ToggleAll,
+                'E' => RuleOp::TitleCase,
+                'r' => RuleOp::Reverse,
+                'd' => RuleOp::Duplicate,
+                'f' => RuleOp::Reflect,
+                '{' => RuleOp::RotateLeft,
+                '}' => RuleOp::RotateRight,
+                '[' => RuleOp::DeleteFirst,
+                ']' => RuleOp::DeleteLast,
+                'k' => RuleOp::SwapFront,
+                'K' => RuleOp::SwapBack,
+                'T' => {
+                    let n = parse_rule_index(&mut chars)?;
+                    RuleOp::ToggleAt(n)
+                }
+                'p' => {
+                    let n = parse_rule_index(&mut chars)?;
+                    RuleOp::DuplicateWord(n.min(8))
+                }
+                '\'' => {
+                    let n = parse_rule_index(&mut chars)?;
+                    RuleOp::Truncate(n)
+                }
+                'z' => {
+                    let n = parse_rule_index(&mut chars)?;
+                    RuleOp::DuplicateFirst(n.min(8))
+                }
+                'Z' => {
+                    let n = parse_rule_index(&mut chars)?;
+                    RuleOp::DuplicateLast(n.min(8))
+                }
+                '$' => {
+                    let c = chars
+                        .next()
+                        .ok_or_else(|| "missing char after '$'".to_string())?;
+                    RuleOp::Append(c)
+                }
+                '^' => {
+                    let c = chars
+                        .next()
+                        .ok_or_else(|| "missing char after '^'".to_string())?;
+                    RuleOp::Prepend(c)
+                }
+                '@' => {
+                    let c = chars
+                        .next()
+                        .ok_or_else(|| "missing char after '@'".to_string())?;
+                    RuleOp::Purge(c)
+                }
+                's' => {
+                    let from = chars
+                        .next()
+                        .ok_or_else(|| "missing source char after 's'".to_string())?;
+                    let to = chars
+                        .next()
+                        .ok_or_else(|| "missing target char after 's'".to_string())?;
+                    RuleOp::Replace(from, to)
+                }
+                other => return Err(format!("unknown rule op '{other}'")),
+            };
+            ops.push(op);
+            if ops.len() > MAX_RULE_OPS {
+                return Err(format!("rule chain exceeds {MAX_RULE_OPS} operations"));
+            }
+        }
+        Ok(Self { ops })
+    }
+
+    /// Number of operations in this chain.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Returns `true` if this chain has no operations.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Apply this chain to `word`, writing the result into `out`.
+    /// Returns `false` if the result would be empty or exceed [`MAX_WORD_BYTES`].
+    pub fn apply(&self, word: &str, out: &mut String) -> bool {
+        if word.is_empty() || word.len() > MAX_WORD_BYTES {
+            return false;
+        }
+        let mut cur = word.to_owned();
+        for &op in &self.ops {
+            if cur.is_empty() {
+                return false;
+            }
+            cur = match op {
+                RuleOp::Noop => cur,
+                RuleOp::Lower => cur.to_lowercase(),
+                RuleOp::Upper => cur.to_uppercase(),
+                RuleOp::Capitalize => capitalize(&cur),
+                RuleOp::InvertCapitalize => invert_capitalize(&cur),
+                RuleOp::ToggleAll => toggle_all(&cur),
+                RuleOp::ToggleAt(idx) => toggle_at(&cur, idx),
+                RuleOp::TitleCase => title_split(&cur),
+                RuleOp::Reverse => cur.chars().rev().collect(),
+                RuleOp::Duplicate => {
+                    if cur.len().saturating_mul(2) > MAX_WORD_BYTES {
+                        return false;
+                    }
+                    let mut s = String::with_capacity(cur.len() * 2);
+                    s.push_str(&cur);
+                    s.push_str(&cur);
+                    s
+                }
+                RuleOp::DuplicateWord(n) => {
+                    let copies = n.saturating_add(1);
+                    if cur.len().saturating_mul(copies) > MAX_WORD_BYTES {
+                        return false;
+                    }
+                    cur.repeat(copies)
+                }
+                RuleOp::Reflect => {
+                    if cur.len().saturating_mul(2) > MAX_WORD_BYTES {
+                        return false;
+                    }
+                    let mut s = String::with_capacity(cur.len() * 2);
+                    s.push_str(&cur);
+                    for ch in cur.chars().rev() {
+                        s.push(ch);
+                    }
+                    s
+                }
+                RuleOp::RotateLeft => rotate_left(&cur),
+                RuleOp::RotateRight => rotate_right(&cur),
+                RuleOp::DeleteFirst => cur.chars().skip(1).collect(),
+                RuleOp::DeleteLast => {
+                    let mut s = cur;
+                    s.pop();
+                    s
+                }
+                RuleOp::Truncate(n) => cur.chars().take(n).collect(),
+                RuleOp::Append(c) => {
+                    if cur.len().saturating_add(c.len_utf8()) > MAX_WORD_BYTES {
+                        return false;
+                    }
+                    let mut s = cur;
+                    s.push(c);
+                    s
+                }
+                RuleOp::Prepend(c) => {
+                    if cur.len().saturating_add(c.len_utf8()) > MAX_WORD_BYTES {
+                        return false;
+                    }
+                    let mut s = String::with_capacity(cur.len() + c.len_utf8());
+                    s.push(c);
+                    s.push_str(&cur);
+                    s
+                }
+                RuleOp::Replace(from, to) => cur
+                    .chars()
+                    .map(|ch| if ch == from { to } else { ch })
+                    .collect(),
+                RuleOp::Purge(target) => cur.chars().filter(|&ch| ch != target).collect(),
+                RuleOp::SwapFront => swap_front(&cur),
+                RuleOp::SwapBack => swap_back(&cur),
+                RuleOp::DuplicateFirst(n) => dup_first(&cur, n),
+                RuleOp::DuplicateLast(n) => dup_last(&cur, n),
+            };
+            if cur.len() > MAX_WORD_BYTES {
+                return false;
+            }
+        }
+        if cur.is_empty() {
+            return false;
+        }
+        out.clear();
+        out.push_str(&cur);
+        true
+    }
+}
+
+/// Apply a slice of [`RuleChain`]s to `word`, appending deduplicated non-empty results.
+pub fn apply_rule_chains(word: &str, chains: &[RuleChain], out: &mut Vec<String>) {
+    let mut seen: HashSet<String> = HashSet::with_capacity(chains.len());
+    let mut buf = String::with_capacity(word.len().saturating_add(16));
+    for chain in chains {
+        if chain.apply(word, &mut buf) && seen.insert(buf.clone()) {
+            out.push(buf.clone());
+        }
+    }
+}
+
+fn parse_rule_index(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<usize, String> {
+    let ch = chars
+        .next()
+        .ok_or_else(|| "missing numeric index in rule op".to_string())?;
+    if let Some(d) = ch.to_digit(36) {
+        Ok(d as usize)
+    } else {
+        Err(format!("invalid rule index character '{ch}'"))
+    }
+}
 
 /// Approximate number of variants emitted per word for ETA estimation.
 ///
@@ -149,11 +421,31 @@ pub fn mangle_word(word: &str, out: &mut Vec<String>) {
     emit(lower_rev);
     emit(cap_rev);
 
-    // 4. Duplication.
+    // 4. Duplication, reflection, rotation, edge trims, and swaps.
     let mut dup = String::with_capacity(word.len().saturating_mul(2));
     dup.push_str(word);
     dup.push_str(word);
     emit(dup);
+
+    emit(invert_capitalize(word));
+    let mut reflect = String::with_capacity(word.len().saturating_mul(2));
+    reflect.push_str(word);
+    for ch in word.chars().rev() {
+        reflect.push(ch);
+    }
+    emit(reflect);
+    if word.chars().count() >= 2 {
+        emit(rotate_left(word));
+        emit(rotate_right(word));
+        emit(swap_front(word));
+        emit(swap_back(word));
+    }
+    if word.chars().count() >= 4 {
+        emit(word.chars().skip(1).collect());
+        let mut drop_last = word.to_owned();
+        drop_last.pop();
+        emit(drop_last);
+    }
 
     // 5. Leetspeak variants.
     let leet_full = apply_leet_full(word);
@@ -164,7 +456,12 @@ pub fn mangle_word(word: &str, out: &mut Vec<String>) {
     emit(leet_full.clone());
     emit(leet_alt);
     emit(leet_full_alt);
-    emit(leet_cap);
+    emit(leet_cap.clone());
+    if leet_cap != cap {
+        emit(concat_str(&leet_cap, "!"));
+        emit(concat_str(&leet_cap, "1"));
+        emit(concat_str(&leet_cap, "123"));
+    }
 
     for &(from_lower, from_upper, replacement) in SINGLE_LEET_RULES {
         if let Some(variant) = replace_single_char(word, from_lower, from_upper, replacement) {
@@ -585,6 +882,109 @@ fn toggle_all(word: &str) -> String {
     out
 }
 
+fn toggle_at(word: &str, idx: usize) -> String {
+    let mut out = String::with_capacity(word.len());
+    for (i, ch) in word.chars().enumerate() {
+        if i == idx {
+            if ch.is_uppercase() {
+                for c in ch.to_lowercase() {
+                    out.push(c);
+                }
+            } else if ch.is_lowercase() {
+                for c in ch.to_uppercase() {
+                    out.push(c);
+                }
+            } else {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn invert_capitalize(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut chars = word.chars();
+    if let Some(first) = chars.next() {
+        for c in first.to_lowercase() {
+            out.push(c);
+        }
+        for ch in chars {
+            for c in ch.to_uppercase() {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+fn rotate_left(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(word.len());
+    out.push_str(chars.as_str());
+    out.push(first);
+    out
+}
+
+fn rotate_right(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(last) = chars.next_back() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(word.len());
+    out.push(last);
+    out.push_str(chars.as_str());
+    out
+}
+
+fn swap_front(word: &str) -> String {
+    let mut chars: Vec<char> = word.chars().collect();
+    if chars.len() >= 2 {
+        chars.swap(0, 1);
+    }
+    chars.into_iter().collect()
+}
+
+fn swap_back(word: &str) -> String {
+    let mut chars: Vec<char> = word.chars().collect();
+    let len = chars.len();
+    if len >= 2 {
+        chars.swap(len - 2, len - 1);
+    }
+    chars.into_iter().collect()
+}
+
+fn dup_first(word: &str, n: usize) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(word.len() + n * first.len_utf8());
+    for _ in 0..=n {
+        out.push(first);
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+fn dup_last(word: &str, n: usize) -> String {
+    let mut chars = word.chars();
+    let Some(last) = chars.next_back() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(word.len() + n * last.len_utf8());
+    out.push_str(chars.as_str());
+    for _ in 0..=n {
+        out.push(last);
+    }
+    out
+}
+
 fn toggle_first(word: &str) -> String {
     let mut out = String::with_capacity(word.len());
     let mut chars = word.chars();
@@ -953,5 +1353,73 @@ mod tests {
             assert!(m.candidate_at(0, &mut buf));
             assert_eq!(buf.len(), 20);
         }
+    }
+
+    #[test]
+    fn rule_chain_parses_and_chains_transforms() {
+        let mut buf = String::new();
+        let c1 = RuleChain::parse_rule_line("c sa4 so0 $! $1").unwrap();
+        assert!(c1.apply("password", &mut buf));
+        assert_eq!(buf, "P4ssw0rd!1");
+
+        let c2 = RuleChain::parse_rule_line("r u").unwrap();
+        assert!(c2.apply("hello", &mut buf));
+        assert_eq!(buf, "OLLEH");
+
+        let c3 = RuleChain::parse_rule_line("f").unwrap();
+        assert!(c3.apply("abc", &mut buf));
+        assert_eq!(buf, "abccba");
+
+        let c4 = RuleChain::parse_rule_line("{").unwrap();
+        assert!(c4.apply("abcd", &mut buf));
+        assert_eq!(buf, "bcda");
+
+        let c5 = RuleChain::parse_rule_line("}").unwrap();
+        assert!(c5.apply("abcd", &mut buf));
+        assert_eq!(buf, "dabc");
+
+        let c6 = RuleChain::parse_rule_line("k").unwrap();
+        assert!(c6.apply("abcd", &mut buf));
+        assert_eq!(buf, "bacd");
+
+        let c7 = RuleChain::parse_rule_line("K").unwrap();
+        assert!(c7.apply("abcd", &mut buf));
+        assert_eq!(buf, "abdc");
+
+        let c8 = RuleChain::parse_rule_line("C").unwrap();
+        assert!(c8.apply("password", &mut buf));
+        assert_eq!(buf, "pASSWORD");
+
+        let c9 = RuleChain::parse_rule_line("@s").unwrap();
+        assert!(c9.apply("pass", &mut buf));
+        assert_eq!(buf, "pa");
+
+        let c10 = RuleChain::parse_rule_line("z2").unwrap();
+        assert!(c10.apply("hi", &mut buf));
+        assert_eq!(buf, "hhhi");
+
+        let c11 = RuleChain::parse_rule_line("Z1").unwrap();
+        assert!(c11.apply("hi", &mut buf));
+        assert_eq!(buf, "hii");
+
+        // Error cases.
+        assert!(RuleChain::parse_rule_line("$").is_err());
+        assert!(RuleChain::parse_rule_line("s").is_err());
+        assert!(RuleChain::parse_rule_line("sa").is_err());
+        assert!(RuleChain::parse_rule_line("?").is_err());
+        assert!(RuleChain::parse_rule_line(&"l".repeat(MAX_RULE_OPS + 1)).is_err());
+
+        // Deduplicated batch apply.
+        let mut out = Vec::new();
+        apply_rule_chains(
+            "abc",
+            &[
+                RuleChain::parse_rule_line("l").unwrap(),
+                RuleChain::parse_rule_line(":").unwrap(),
+                RuleChain::parse_rule_line("u").unwrap(),
+            ],
+            &mut out,
+        );
+        assert_eq!(out, vec!["abc".to_string(), "ABC".to_string()]);
     }
 }

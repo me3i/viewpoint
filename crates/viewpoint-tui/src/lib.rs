@@ -164,6 +164,9 @@ pub struct App {
     store_path: Option<PathBuf>,
     crack: Option<CrackUiState>,
     picking_wordlist: bool,
+    #[allow(clippy::type_complexity)]
+    post_crack_pending: Option<(CrackFormat, Vec<(String, Vec<u8>)>)>,
+    post_crack_drawn: bool,
     pub should_quit: bool,
 }
 
@@ -201,6 +204,8 @@ impl App {
             store_path: default_history_path(),
             crack: None,
             picking_wordlist: false,
+            post_crack_pending: None,
+            post_crack_drawn: false,
             should_quit: false,
         };
         app.reload_dir();
@@ -287,16 +292,52 @@ impl App {
         self.crack.as_ref().is_some_and(CrackUiState::is_running)
     }
 
-    /// Advance background crack telemetry, drain failed attempt logs, and merge decrypted
-    /// contents into the active investigation report as soon as a password is found.
+    /// Return `true` when post-crack full-pipeline analysis is queued or running.
+    #[must_use]
+    pub fn is_analyzing_decrypted(&self) -> bool {
+        self.post_crack_pending.is_some()
+    }
+
+    /// Advance background crack telemetry, drain failed attempt logs, and run full
+    /// post-crack analysis once the `"Analyzing decrypted contents..."` frame has rendered.
     pub fn tick(&mut self) {
-        let ready = self.crack.as_mut().and_then(CrackUiState::tick);
-        if let Some((format, entries)) = ready {
+        let found_status = if let Some(crack) = self.crack.as_mut() {
+            let had_found = crack.found_password.is_some();
+            crack.tick();
+            if !had_found && crack.found_password.is_some() {
+                if let Some(err) = &crack.decrypt_error {
+                    Some(format!("[!] Password found, decrypt note: {err}"))
+                } else {
+                    let count = crack.decrypted_entries.as_ref().map_or(0, Vec::len);
+                    Some(format!(
+                        "[ok] Password found! {count} item(s) ready — press Enter to analyze contents"
+                    ))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(msg) = found_status {
+            self.set_status(msg);
+        }
+
+        if self.post_crack_drawn
+            && let Some((format, entries)) = self.post_crack_pending.take()
+        {
+            self.post_crack_drawn = false;
             let count = entries.len();
             self.merge_decrypted_entries(format, entries);
+            self.tab = Tab::Overview;
+            self.scroll = 0;
             if count > 0 {
+                let (arts, finds) = self
+                    .report
+                    .as_ref()
+                    .map_or((0, 0), |r| (r.artifacts.len(), r.findings.len()));
                 self.set_status(format!(
-                    "[ok] Password found! Decrypted {count} item(s) — press Enter to view contents"
+                    "[ok] Analyzed {count} decrypted item(s) ({arts} artifacts, {finds} findings)"
                 ));
             } else {
                 self.set_status(
@@ -310,13 +351,16 @@ impl App {
         let Some(report) = self.report.as_mut() else {
             return;
         };
+        let root_id = report
+            .artifacts
+            .first()
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| viewpoint_core::ArtifactId("A0001".to_string()));
         let engine = default_engine();
         let origin = report.root_path.clone();
         let mode = self.mode;
-        let next_art_start = report.artifacts.len();
-        let next_find_start = report.findings.len();
-        let mut art_offset = next_art_start;
-        let mut find_offset = next_find_start;
+        let mut art_offset = report.artifacts.len();
+        let mut find_offset = report.findings.len();
 
         for (entry_name, entry_bytes) in entries {
             let mut child_report = engine.investigate_bytes(
@@ -327,20 +371,20 @@ impl App {
                 None,
                 None,
             );
-            // Remap artifact and finding IDs so merged records never collide.
-            let mut id_map = std::collections::HashMap::new();
+            // Pass 1: assign collision-free artifact IDs and build map.
+            let mut id_map = std::collections::HashMap::with_capacity(child_report.artifacts.len());
             for (idx, a) in child_report.artifacts.iter_mut().enumerate() {
                 let new_id = viewpoint_core::ArtifactId(format!("A{:04}", art_offset + idx + 1));
                 id_map.insert(a.id.clone(), new_id.clone());
                 a.id = new_id;
-                if a.parent_id.is_none() {
-                    a.parent_id = Some(viewpoint_core::ArtifactId("A0001".to_string()));
-                } else if let Some(pid) = &a.parent_id
-                    && let Some(mapped) = id_map.get(pid)
-                {
-                    a.parent_id = Some(mapped.clone());
-                }
                 a.depth = a.depth.saturating_add(1);
+            }
+            // Pass 2: remap parent references regardless of artifact ordering.
+            for a in &mut child_report.artifacts {
+                a.parent_id = match a.parent_id.as_ref().and_then(|pid| id_map.get(pid)) {
+                    Some(mapped) => Some(mapped.clone()),
+                    None => Some(root_id.clone()),
+                };
             }
             art_offset += child_report.artifacts.len();
             for (idx, f) in child_report.findings.iter_mut().enumerate() {
@@ -638,6 +682,15 @@ impl App {
                 match action {
                     CrackUiAction::None => {}
                     CrackUiAction::Back | CrackUiAction::OpenInvestigation => {
+                        self.tab = Tab::Overview;
+                        self.scroll = 0;
+                    }
+                    CrackUiAction::StartPostCrackAnalysis => {
+                        if let Some(payload) = crack.take_decrypted_for_analysis() {
+                            self.post_crack_pending = Some(payload);
+                            self.post_crack_drawn = false;
+                            self.set_status("Analyzing decrypted contents...".to_string());
+                        }
                         self.tab = Tab::Overview;
                         self.scroll = 0;
                     }
@@ -1198,11 +1251,44 @@ impl App {
             frame.render_widget(footer, chunks[2]);
         }
 
-        if self.show_help {
+        if self.post_crack_pending.is_some() {
+            self.render_analyzing_overlay(frame, area);
+            self.post_crack_drawn = true;
+        } else if self.show_help {
             self.render_help_overlay(frame, area);
         } else if self.show_export {
             self.render_export_overlay(frame, area);
         }
+    }
+
+    fn render_analyzing_overlay(&self, frame: &mut Frame<'_>, area: Rect) {
+        let w = area.width.clamp(30, 58);
+        let h = 7u16.min(area.height);
+        let x = area.x + area.width.saturating_sub(w) / 2;
+        let y = area.y + area.height.saturating_sub(h) / 2;
+        let popup = Rect::new(x, y, w, h);
+        frame.render_widget(Clear, popup);
+        let item_count = self
+            .post_crack_pending
+            .as_ref()
+            .map_or(0, |(_, entries)| entries.len());
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Analyzing decrypted contents...",
+                self.accent_style().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!("  Running full pipeline on {item_count} decrypted item(s):"),
+                self.text_style(),
+            )),
+            Line::from(Span::styled(
+                "  identification, analyzers, discovery, flags",
+                self.dim_style(),
+            )),
+        ];
+        let widget = Paragraph::new(lines).block(self.rounded_block(" Post-Crack Analysis "));
+        frame.render_widget(widget, popup);
     }
 
     fn screen_footer_hint(&self, width: usize) -> &'static str {
@@ -2441,7 +2527,11 @@ pub fn run_tui(initial_path: Option<PathBuf>, mode: InvestigationMode) -> io::Re
     while !app.should_quit {
         app.tick();
         terminal.draw(|f| app.render(f))?;
-        let poll_ms = if app.is_crack_running() { 50 } else { 100 };
+        let poll_ms = if app.is_crack_running() || app.is_analyzing_decrypted() {
+            50
+        } else {
+            100
+        };
         if event::poll(Duration::from_millis(poll_ms))?
             && let Event::Key(key) = event::read()?
         {

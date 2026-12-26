@@ -92,6 +92,7 @@ pub enum CrackUiAction {
     PrevTab,
     OpenWordlistBrowser,
     OpenInvestigation,
+    StartPostCrackAnalysis,
     StatusMessage(String),
 }
 
@@ -225,10 +226,10 @@ impl CrackUiState {
     }
 
     /// Poll running crack worker, drain failed attempt logs, and detect completion.
-    /// Returns `Some((format, entries))` once when a decrypted payload is ready to merge
-    /// into the active `InvestigationReport`.
-    #[allow(clippy::type_complexity)]
-    pub fn tick(&mut self) -> Option<(CrackFormat, Vec<(String, Vec<u8>)>)> {
+    /// Does not silently merge decrypted contents until the user presses Enter on
+    /// `PASSWORD FOUND`, so the TUI can show the visible `"Analyzing decrypted contents..."`
+    /// step before landing on Overview.
+    pub fn tick(&mut self) {
         if let Some(handle) = self.handle.as_mut() {
             // Drain logs BEFORE polling so if outcome arrived we check state carefully.
             let snap = handle.poll();
@@ -254,14 +255,18 @@ impl CrackUiState {
                 }
             }
         }
+    }
 
-        if !self.decrypt_applied
-            && let Some(entries) = self.decrypted_entries.take()
-        {
-            self.decrypt_applied = true;
-            return Some((self.target_info.format, entries));
+    /// Take the decrypted payload entries once the user presses Enter to begin
+    /// full post-crack analysis.
+    #[allow(clippy::type_complexity)]
+    pub fn take_decrypted_for_analysis(&mut self) -> Option<(CrackFormat, Vec<(String, Vec<u8>)>)> {
+        if self.decrypt_applied {
+            return None;
         }
-        None
+        let entries = self.decrypted_entries.take()?;
+        self.decrypt_applied = true;
+        Some((self.target_info.format, entries))
     }
 
     /// Cancel any active crack job immediately.
@@ -411,6 +416,9 @@ impl CrackUiState {
         match key.code {
             KeyCode::Esc => return CrackUiAction::Back,
             KeyCode::Char('v') if self.found_password.is_some() => {
+                if !self.decrypt_applied && self.decrypted_entries.is_some() {
+                    return CrackUiAction::StartPostCrackAnalysis;
+                }
                 return CrackUiAction::OpenInvestigation;
             }
             KeyCode::Char('s') => {
@@ -459,7 +467,11 @@ impl CrackUiState {
                 KeyCode::BackTab | KeyCode::Left => CrackUiAction::PrevTab,
                 KeyCode::Enter => {
                     if self.found_password.is_some() {
-                        CrackUiAction::OpenInvestigation
+                        if !self.decrypt_applied && self.decrypted_entries.is_some() {
+                            CrackUiAction::StartPostCrackAnalysis
+                        } else {
+                            CrackUiAction::OpenInvestigation
+                        }
                     } else if !self.has_wordlist() {
                         CrackUiAction::OpenWordlistBrowser
                     } else {
@@ -487,6 +499,9 @@ impl CrackUiState {
                 }
                 KeyCode::Enter => {
                     if self.found_password.is_some() {
+                        if !self.decrypt_applied && self.decrypted_entries.is_some() {
+                            return CrackUiAction::StartPostCrackAnalysis;
+                        }
                         return CrackUiAction::OpenInvestigation;
                     }
                     match self.focused {
@@ -952,7 +967,10 @@ impl CrackUiState {
                 } else {
                     tel_lines.push(Line::from(vec![
                         Span::styled(format!(" PASSWORD FOUND: {pw} "), neon_green_style),
-                        Span::styled("  — Decrypted! Press [Enter] to view contents", text_style),
+                        Span::styled(
+                            "  — Decrypted! Press [Enter] to analyze contents",
+                            text_style,
+                        ),
                     ]));
                 }
             } else if let Some(err) = &self.last_error {

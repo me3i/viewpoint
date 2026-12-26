@@ -233,10 +233,21 @@ fn crack_tab_wordlist_flow_runs_end_to_end_and_decrypts() {
     );
     assert!(found_txt.contains("STOPPED"));
 
-    // Open decrypted investigation with Enter.
+    // Open decrypted investigation with Enter -> visible "Analyzing decrypted contents..." step.
     app.handle_key_event(KeyEvent::from(KeyCode::Enter));
     assert_eq!(app.screen, Screen::Investigation);
     assert_eq!(app.tab, Tab::Overview);
+    assert!(app.is_analyzing_decrypted());
+    terminal.draw(|f| app.render(f)).expect("draw analyzing");
+    let analyzing_txt = buffer_text(&terminal);
+    assert!(
+        analyzing_txt.contains("Analyzing decrypted contents..."),
+        "expected visible analyzing step:\n{analyzing_txt}"
+    );
+
+    // Next tick runs full pipeline and lands on Overview with real results.
+    app.tick();
+    assert!(!app.is_analyzing_decrypted());
     terminal.draw(|f| app.render(f)).expect("draw inv");
     let inv_txt = buffer_text(&terminal);
     assert!(
@@ -372,4 +383,143 @@ fn attempt_log_caps_at_200_and_freezes_after_found() {
             })
             .expect("render");
     }
+}
+
+fn build_stored_zip_plain(entry_name: &str, payload: &[u8]) -> Vec<u8> {
+    let crc = ieee_crc32(payload);
+    let name = entry_name.as_bytes();
+    let mut z = Vec::new();
+    z.extend_from_slice(b"PK\x03\x04");
+    z.extend_from_slice(&20u16.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes()); // unencrypted
+    z.extend_from_slice(&0u16.to_le_bytes()); // stored
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&crc.to_le_bytes());
+    z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(name);
+    z.extend_from_slice(payload);
+
+    let cd_off = z.len() as u32;
+    z.extend_from_slice(b"PK\x01\x02");
+    z.extend_from_slice(&20u16.to_le_bytes());
+    z.extend_from_slice(&20u16.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&crc.to_le_bytes());
+    z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&0u32.to_le_bytes());
+    z.extend_from_slice(&0u32.to_le_bytes());
+    z.extend_from_slice(name);
+    let cd_size = (z.len() as u32) - cd_off;
+
+    z.extend_from_slice(b"PK\x05\x06");
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z.extend_from_slice(&1u16.to_le_bytes());
+    z.extend_from_slice(&1u16.to_le_bytes());
+    z.extend_from_slice(&cd_size.to_le_bytes());
+    z.extend_from_slice(&cd_off.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    z
+}
+
+#[test]
+fn post_crack_full_pipeline_finds_flag_and_nested_archive() {
+    let inner_zip = build_stored_zip_plain(
+        "deep_flag.txt",
+        b"note: FLAG{nested_inside_decrypted_zip}\n",
+    );
+    let outer_zip = build_stored_zipcrypto("inner.zip", &inner_zip, "ab12");
+
+    let dir = std::env::temp_dir().join(format!("vp_tui_post_crack_nested_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let zip_path = dir.join("outer.zip");
+    fs::write(&zip_path, &outer_zip).expect("write outer zip");
+
+    let backend = TestBackend::new(110, 32);
+    let mut terminal = Terminal::new(backend).expect("term");
+    let mut app = App::new(Some(zip_path), InvestigationMode::Default);
+    assert!(app.has_crack_target());
+
+    // Switch to CRACK, select Mask mode, pattern "ab?d?d", start.
+    app.handle_key_event(KeyEvent::from(KeyCode::Char('9')));
+    app.handle_key_event(KeyEvent::from(KeyCode::Char('m')));
+    app.handle_key_event(KeyEvent::from(KeyCode::Tab)); // Charset
+    app.handle_key_event(KeyEvent::from(KeyCode::Tab)); // Pattern
+    app.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    for c in "ab?d?d".chars() {
+        app.handle_key_event(KeyEvent::from(KeyCode::Char(c)));
+    }
+    app.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    app.handle_key_event(KeyEvent::from(KeyCode::Tab)); // Max len
+    app.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    app.handle_key_event(KeyEvent::from(KeyCode::Backspace));
+    app.handle_key_event(KeyEvent::from(KeyCode::Char('4')));
+    app.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    app.handle_key_event(KeyEvent::from(KeyCode::Char('s')));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        app.tick();
+        if !app.is_crack_running() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.tick();
+    terminal.draw(|f| app.render(f)).expect("draw found");
+    assert!(buffer_text(&terminal).contains("PASSWORD FOUND: ab12"));
+
+    // Press Enter -> must show visible "Analyzing decrypted contents..." overlay first.
+    app.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    assert!(app.is_analyzing_decrypted());
+    terminal.draw(|f| app.render(f)).expect("draw analyzing");
+    let overlay = buffer_text(&terminal);
+    assert!(
+        overlay.contains("Analyzing decrypted contents..."),
+        "missing post-crack analyzing overlay:\n{overlay}"
+    );
+
+    // Next tick runs full pipeline (identification, analyzers, nested archive discovery, flags).
+    app.tick();
+    assert!(!app.is_analyzing_decrypted());
+    assert_eq!(app.tab, Tab::Overview);
+
+    terminal.draw(|f| app.render(f)).expect("draw overview");
+    let overview = buffer_text(&terminal);
+    assert!(
+        overview.contains("FLAG{nested_inside_decrypted_zip}"),
+        "Overview must show flag found inside nested archive after decryption:\n{overview}"
+    );
+    assert!(
+        overview.contains("inner.zip"),
+        "Overview must show decrypted inner.zip artifact:\n{overview}"
+    );
+    assert!(
+        overview.contains("NO THREATS FOUND"),
+        "Decrypted benign archive should not stay stuck on INCOMPLETE CHECK:\n{overview}"
+    );
+
+    // Verify full artifact tree was extracted (outer.zip -> inner.zip -> deep_flag.txt).
+    app.handle_key_event(KeyEvent::from(KeyCode::Char('2'))); // Structure tab
+    terminal.draw(|f| app.render(f)).expect("draw structure");
+    let structure = buffer_text(&terminal);
+    assert!(
+        structure.contains("inner.zip") && structure.contains("deep_flag.txt"),
+        "Structure tab must show nested archive tree (inner.zip -> deep_flag.txt):\n{structure}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

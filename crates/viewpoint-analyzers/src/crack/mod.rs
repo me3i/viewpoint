@@ -12,10 +12,12 @@
 //! Designed for local forensic recovery of user-supplied files so VIEWPOINT can
 //! decrypt and continue inspecting their contents.
 
+pub mod markov;
 pub mod office_crack;
 pub mod pdf_crack;
 pub mod primitives;
 pub mod rules;
+pub mod session;
 pub mod sevenz_crack;
 pub mod types;
 pub mod zip_crack;
@@ -29,9 +31,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
 
+pub use markov::MarkovModel;
 pub use office_crack::{OfficeCrackTarget, decrypt_office_package};
 pub use pdf_crack::{PdfCrackTarget, decrypt_pdf_streams};
-pub use rules::{MaskSpec, WordDeduper, estimated_variants_per_word, mangle_word, mangle_word_if};
+pub use rules::{
+    MaskSpec, RuleChain, RuleOp, WordDeduper, apply_rule_chains, estimated_variants_per_word,
+    mangle_word, mangle_word_if,
+};
+pub use session::{CrackSession, SessionMode};
 pub use sevenz_crack::{SevenZipCrackTarget, decrypt_7z_entries};
 pub use types::{
     CrackConfig, CrackError, CrackFormat, CrackHandle, CrackMode, CrackSnapshot, CrackState,

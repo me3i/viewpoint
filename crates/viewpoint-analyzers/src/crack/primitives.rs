@@ -437,6 +437,313 @@ impl Rc4 {
     }
 }
 
+/// Standard SHA-256 round constants (FIPS 180-4 §4.2.2).
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// SIMD-friendly 4-lane Structure-of-Arrays (SoA) SHA-1 compression in pure safe Rust.
+///
+/// Laying out each working variable as `[u32; 4]` enables LLVM auto-vectorization
+/// across 4 independent candidates without `unsafe` or platform-specific intrinsics.
+pub fn sha1_compress_4x(states: &mut [[u32; 5]; 4], blocks: &[[u8; 64]; 4]) {
+    let mut w = [[0u32; 4]; 80];
+    for (t, wt) in w.iter_mut().enumerate().take(16) {
+        let o = t * 4;
+        for lane in 0..4 {
+            let b = &blocks[lane];
+            wt[lane] = u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        }
+    }
+    for t in 16..80 {
+        for lane in 0..4 {
+            w[t][lane] = (w[t - 3][lane] ^ w[t - 8][lane] ^ w[t - 14][lane] ^ w[t - 16][lane])
+                .rotate_left(1);
+        }
+    }
+
+    let mut a = [states[0][0], states[1][0], states[2][0], states[3][0]];
+    let mut b = [states[0][1], states[1][1], states[2][1], states[3][1]];
+    let mut c = [states[0][2], states[1][2], states[2][2], states[3][2]];
+    let mut d = [states[0][3], states[1][3], states[2][3], states[3][3]];
+    let mut e = [states[0][4], states[1][4], states[2][4], states[3][4]];
+
+    for (t, wt) in w.iter().enumerate() {
+        let (f, k): ([u32; 4], u32) = if t < 20 {
+            (
+                core::array::from_fn(|l| (b[l] & c[l]) | ((!b[l]) & d[l])),
+                0x5a82_7999,
+            )
+        } else if t < 40 {
+            (core::array::from_fn(|l| b[l] ^ c[l] ^ d[l]), 0x6ed9_eba1)
+        } else if t < 60 {
+            (
+                core::array::from_fn(|l| (b[l] & c[l]) | (b[l] & d[l]) | (c[l] & d[l])),
+                0x8f1b_bcdc,
+            )
+        } else {
+            (core::array::from_fn(|l| b[l] ^ c[l] ^ d[l]), 0xca62_c1d6)
+        };
+        let mut temp = [0u32; 4];
+        for l in 0..4 {
+            temp[l] = a[l]
+                .rotate_left(5)
+                .wrapping_add(f[l])
+                .wrapping_add(e[l])
+                .wrapping_add(k)
+                .wrapping_add(wt[l]);
+            e[l] = d[l];
+            d[l] = c[l];
+            c[l] = b[l].rotate_left(30);
+            b[l] = a[l];
+            a[l] = temp[l];
+        }
+    }
+
+    for l in 0..4 {
+        states[l][0] = states[l][0].wrapping_add(a[l]);
+        states[l][1] = states[l][1].wrapping_add(b[l]);
+        states[l][2] = states[l][2].wrapping_add(c[l]);
+        states[l][3] = states[l][3].wrapping_add(d[l]);
+        states[l][4] = states[l][4].wrapping_add(e[l]);
+    }
+}
+
+/// SIMD-friendly 4-lane Structure-of-Arrays (SoA) SHA-256 compression in pure safe Rust.
+pub fn sha256_compress_4x(states: &mut [[u32; 8]; 4], blocks: &[[u8; 64]; 4]) {
+    let mut w = [[0u32; 4]; 64];
+    for (t, wt) in w.iter_mut().enumerate().take(16) {
+        let o = t * 4;
+        for l in 0..4 {
+            let b = &blocks[l];
+            wt[l] = u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        }
+    }
+    for t in 16..64 {
+        for l in 0..4 {
+            let x = w[t - 15][l];
+            let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let y = w[t - 2][l];
+            let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            w[t][l] = w[t - 16][l]
+                .wrapping_add(s0)
+                .wrapping_add(w[t - 7][l])
+                .wrapping_add(s1);
+        }
+    }
+
+    let mut a = [states[0][0], states[1][0], states[2][0], states[3][0]];
+    let mut b = [states[0][1], states[1][1], states[2][1], states[3][1]];
+    let mut c = [states[0][2], states[1][2], states[2][2], states[3][2]];
+    let mut d = [states[0][3], states[1][3], states[2][3], states[3][3]];
+    let mut e = [states[0][4], states[1][4], states[2][4], states[3][4]];
+    let mut f = [states[0][5], states[1][5], states[2][5], states[3][5]];
+    let mut g = [states[0][6], states[1][6], states[2][6], states[3][6]];
+    let mut h = [states[0][7], states[1][7], states[2][7], states[3][7]];
+
+    for t in 0..64 {
+        let k = SHA256_K[t];
+        let wt = w[t];
+        for l in 0..4 {
+            let big_s1 = e[l].rotate_right(6) ^ e[l].rotate_right(11) ^ e[l].rotate_right(25);
+            let ch = (e[l] & f[l]) ^ ((!e[l]) & g[l]);
+            let t1 = h[l]
+                .wrapping_add(big_s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(wt[l]);
+            let big_s0 = a[l].rotate_right(2) ^ a[l].rotate_right(13) ^ a[l].rotate_right(22);
+            let maj = (a[l] & b[l]) ^ (a[l] & c[l]) ^ (b[l] & c[l]);
+            let t2 = big_s0.wrapping_add(maj);
+
+            h[l] = g[l];
+            g[l] = f[l];
+            f[l] = e[l];
+            e[l] = d[l].wrapping_add(t1);
+            d[l] = c[l];
+            c[l] = b[l];
+            b[l] = a[l];
+            a[l] = t1.wrapping_add(t2);
+        }
+    }
+
+    for l in 0..4 {
+        states[l][0] = states[l][0].wrapping_add(a[l]);
+        states[l][1] = states[l][1].wrapping_add(b[l]);
+        states[l][2] = states[l][2].wrapping_add(c[l]);
+        states[l][3] = states[l][3].wrapping_add(d[l]);
+        states[l][4] = states[l][4].wrapping_add(e[l]);
+        states[l][5] = states[l][5].wrapping_add(f[l]);
+        states[l][6] = states[l][6].wrapping_add(g[l]);
+        states[l][7] = states[l][7].wrapping_add(h[l]);
+    }
+}
+
+const SHA1_IV: [u32; 5] = [
+    0x6745_2301,
+    0xefcd_ab89,
+    0x98ba_dcfe,
+    0x1032_5476,
+    0xc3d2_e1f0,
+];
+
+fn sha1_hmac_pad_state(key_block: &[u8; 64], pad: u8) -> [u32; 5] {
+    let mut padded = [0u8; 64];
+    for i in 0..64 {
+        padded[i] = key_block[i] ^ pad;
+    }
+    let mut states = [SHA1_IV; 4];
+    let blocks = [padded; 4];
+    sha1_compress_4x(&mut states, &blocks);
+    states[0]
+}
+
+/// 4-lane batched PBKDF2-HMAC-SHA1 (block 1, 20 bytes per candidate) using
+/// pre-computed ipad/opad midstates and [`sha1_compress_4x`].
+#[must_use]
+pub fn pbkdf2_hmac_sha1_4x(
+    passwords: [&[u8]; 4],
+    salt: &[u8],
+    iterations: u32,
+    out: &mut [[u8; 20]; 4],
+) -> bool {
+    if iterations == 0 {
+        return false;
+    }
+    let mut ipad_states = [[0u32; 5]; 4];
+    let mut opad_states = [[0u32; 5]; 4];
+    let mut u_blocks = [[0u8; 64]; 4];
+    let mut t_acc = [[0u32; 5]; 4];
+
+    for l in 0..4 {
+        let mut key_block = [0u8; 64];
+        if passwords[l].len() <= 64 {
+            key_block[..passwords[l].len()].copy_from_slice(passwords[l]);
+        } else {
+            use sha1::Digest;
+            let digest = sha1::Sha1::digest(passwords[l]);
+            key_block[..20].copy_from_slice(&digest);
+        }
+        ipad_states[l] = sha1_hmac_pad_state(&key_block, 0x36);
+        opad_states[l] = sha1_hmac_pad_state(&key_block, 0x5c);
+
+        // Compute U_1 = HMAC(password, salt || BE32(1))
+        let mut mac = match HmacSha1::new_from_slice(passwords[l]) {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        mac.update(salt);
+        mac.update(&1u32.to_be_bytes());
+        let u1 = mac.finalize().into_bytes();
+        let mut blk = [0u8; 64];
+        blk[..20].copy_from_slice(&u1);
+        blk[20] = 0x80;
+        // Total inner message length = 64 (ipad) + 20 (digest) = 84 bytes = 672 bits.
+        blk[56..64].copy_from_slice(&672u64.to_be_bytes());
+        u_blocks[l] = blk;
+        for w in 0..5 {
+            t_acc[l][w] =
+                u32::from_be_bytes([u1[w * 4], u1[w * 4 + 1], u1[w * 4 + 2], u1[w * 4 + 3]]);
+        }
+    }
+
+    let mut outer_blocks = [[0u8; 64]; 4];
+    for blk in &mut outer_blocks {
+        blk[20] = 0x80;
+        blk[56..64].copy_from_slice(&672u64.to_be_bytes());
+    }
+
+    for _ in 1..iterations {
+        let mut inner_states = ipad_states;
+        sha1_compress_4x(&mut inner_states, &u_blocks);
+        for l in 0..4 {
+            for w in 0..5 {
+                let b = inner_states[l][w].to_be_bytes();
+                outer_blocks[l][w * 4..w * 4 + 4].copy_from_slice(&b);
+            }
+        }
+        let mut outer_states = opad_states;
+        sha1_compress_4x(&mut outer_states, &outer_blocks);
+        for l in 0..4 {
+            for w in 0..5 {
+                t_acc[l][w] ^= outer_states[l][w];
+                let b = outer_states[l][w].to_be_bytes();
+                u_blocks[l][w * 4..w * 4 + 4].copy_from_slice(&b);
+            }
+        }
+    }
+
+    for l in 0..4 {
+        for w in 0..5 {
+            out[l][w * 4..w * 4 + 4].copy_from_slice(&t_acc[l][w].to_be_bytes());
+        }
+    }
+    true
+}
+
 /// Fast PBKDF2-HMAC-SHA1 that clones the pre-keyed HMAC state once per candidate
 /// instead of re-deriving ipad/opad on every iteration.
 #[must_use]
@@ -658,5 +965,72 @@ mod tests {
         }
         let mut dec_k = ZipCryptoKeys::from_password(pw);
         assert_eq!(dec_k.decrypt_header(&enc_hdr), 0xAB);
+    }
+
+    #[test]
+    fn sha1_sha256_and_pbkdf2_4x_match_reference() {
+        use sha1::Digest as _;
+
+        // SHA-1 4x on single-block padded messages
+        let msgs: [&[u8]; 4] = [b"", b"abc", b"password", b"viewpoint-4x-lane"];
+        let mut sha1_states = [SHA1_IV; 4];
+        let mut blocks = [[0u8; 64]; 4];
+        for l in 0..4 {
+            blocks[l][..msgs[l].len()].copy_from_slice(msgs[l]);
+            blocks[l][msgs[l].len()] = 0x80;
+            let bit_len = (msgs[l].len() as u64) * 8;
+            blocks[l][56..64].copy_from_slice(&bit_len.to_be_bytes());
+        }
+        sha1_compress_4x(&mut sha1_states, &blocks);
+        for l in 0..4 {
+            let mut got = [0u8; 20];
+            for w in 0..5 {
+                got[w * 4..w * 4 + 4].copy_from_slice(&sha1_states[l][w].to_be_bytes());
+            }
+            let expected = sha1::Sha1::digest(msgs[l]);
+            assert_eq!(&got[..], expected.as_slice(), "sha1_4x mismatch lane {l}");
+        }
+
+        // SHA-256 4x on the same single-block padded messages
+        let sha256_iv: [u32; 8] = [
+            0x6a09_e667,
+            0xbb67_ae85,
+            0x3c6e_f372,
+            0xa54f_f53a,
+            0x510e_527f,
+            0x9b05_688c,
+            0x1f83_d9ab,
+            0x5be0_cd19,
+        ];
+        let mut sha256_states = [sha256_iv; 4];
+        sha256_compress_4x(&mut sha256_states, &blocks);
+        for l in 0..4 {
+            let mut got = [0u8; 32];
+            for w in 0..8 {
+                got[w * 4..w * 4 + 4].copy_from_slice(&sha256_states[l][w].to_be_bytes());
+            }
+            let expected = sha2::Sha256::digest(msgs[l]);
+            assert_eq!(&got[..], expected.as_slice(), "sha256_4x mismatch lane {l}");
+        }
+
+        // PBKDF2-HMAC-SHA1 4x (RFC 6070 + 1000-iteration WinZip AES case)
+        let pws: [&[u8]; 4] = [b"password", b"letmein", b"123456", b"ViewPoint!"];
+        let mut out_4x = [[0u8; 20]; 4];
+        assert!(pbkdf2_hmac_sha1_4x(
+            pws,
+            b"salt1234salt5678",
+            1000,
+            &mut out_4x
+        ));
+        for l in 0..4 {
+            let mut expected = [0u8; 20];
+            assert!(pbkdf2_hmac_sha1_fast(
+                pws[l],
+                b"salt1234salt5678",
+                1000,
+                &mut expected
+            ));
+            assert_eq!(out_4x[l], expected, "pbkdf2_4x mismatch lane {l}");
+        }
     }
 }
