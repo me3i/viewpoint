@@ -11,7 +11,7 @@ use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crack_ui::{CrackUiAction, CrackUiState};
+use crack_ui::{CrackModeChoice, CrackUiAction, CrackUiState};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -45,7 +45,6 @@ pub enum Screen {
     Workspaces,
     History,
     CanScan,
-    Crack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +57,7 @@ pub enum Tab {
     Findings,
     Hex,
     Report,
+    Crack,
 }
 
 impl Tab {
@@ -72,6 +72,27 @@ impl Tab {
         Tab::Report,
     ];
 
+    pub const WITH_CRACK: [Tab; 9] = [
+        Tab::Overview,
+        Tab::Structure,
+        Tab::Metadata,
+        Tab::Contents,
+        Tab::Decode,
+        Tab::Findings,
+        Tab::Hex,
+        Tab::Report,
+        Tab::Crack,
+    ];
+
+    #[must_use]
+    pub fn visible(has_crack: bool) -> &'static [Tab] {
+        if has_crack {
+            &Self::WITH_CRACK
+        } else {
+            &Self::ALL
+        }
+    }
+
     #[must_use]
     pub fn title(self) -> &'static str {
         match self {
@@ -83,21 +104,27 @@ impl Tab {
             Tab::Findings => "FINDINGS",
             Tab::Hex => "HEX",
             Tab::Report => "REPORT",
+            Tab::Crack => "CRACK",
         }
     }
 
-    fn index(self) -> usize {
-        Self::ALL.iter().position(|&t| t == self).unwrap_or(0)
+    fn index(self, has_crack: bool) -> usize {
+        Self::visible(has_crack)
+            .iter()
+            .position(|&t| t == self)
+            .unwrap_or(0)
     }
 
     #[must_use]
-    pub fn next(self) -> Self {
-        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    pub fn next(self, has_crack: bool) -> Self {
+        let tabs = Self::visible(has_crack);
+        tabs[(self.index(has_crack) + 1) % tabs.len()]
     }
 
     #[must_use]
-    pub fn prev(self) -> Self {
-        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    pub fn prev(self, has_crack: bool) -> Self {
+        let tabs = Self::visible(has_crack);
+        tabs[(self.index(has_crack) + tabs.len() - 1) % tabs.len()]
     }
 }
 
@@ -137,7 +164,6 @@ pub struct App {
     store_path: Option<PathBuf>,
     crack: Option<CrackUiState>,
     picking_wordlist: bool,
-    crack_return_screen: Screen,
     pub should_quit: bool,
 }
 
@@ -175,7 +201,6 @@ impl App {
             store_path: default_history_path(),
             crack: None,
             picking_wordlist: false,
-            crack_return_screen: Screen::Home,
             should_quit: false,
         };
         app.reload_dir();
@@ -271,7 +296,7 @@ impl App {
             self.merge_decrypted_entries(format, entries);
             if count > 0 {
                 self.set_status(format!(
-                    "[ok] Decrypted {count} item(s) — press [Enter] or [v] to open investigation"
+                    "[ok] Password found! Decrypted {count} item(s) — press Enter to view contents"
                 ));
             } else {
                 self.set_status(
@@ -562,31 +587,78 @@ impl App {
             return;
         }
 
-        if self.screen == Screen::Crack {
+        // When typing inside a mask text field on the CRACK tab, route all keys there
+        // so letters like 'q', 'h', 'b', '?', '1'-'9' type into the input cleanly.
+        if self.screen == Screen::Investigation
+            && self.tab == Tab::Crack
+            && self.crack.as_ref().is_some_and(|c| c.editing)
+        {
             if let Some(crack) = self.crack.as_mut() {
+                crack.handle_key(key);
+            }
+            return;
+        }
+
+        if self.screen == Screen::Investigation && self.tab == Tab::Crack {
+            if let Some(crack) = self.crack.as_mut() {
+                self.status_dirty = false;
+                match key.code {
+                    KeyCode::Char('q') => {
+                        self.should_quit = true;
+                        return;
+                    }
+                    KeyCode::Char('?') => {
+                        self.show_help = true;
+                        return;
+                    }
+                    KeyCode::Char('h') => {
+                        self.picking_wordlist = false;
+                        self.screen = Screen::Home;
+                        return;
+                    }
+                    KeyCode::Char(d @ '1'..='8') => {
+                        self.search_query.clear();
+                        self.scroll = 0;
+                        self.tab = match d {
+                            '1' => Tab::Overview,
+                            '2' => Tab::Structure,
+                            '3' => Tab::Metadata,
+                            '4' => Tab::Contents,
+                            '5' => Tab::Decode,
+                            '6' => Tab::Findings,
+                            '7' => Tab::Hex,
+                            _ => Tab::Report,
+                        };
+                        return;
+                    }
+                    KeyCode::Char('9') => return,
+                    _ => {}
+                }
                 let action = crack.handle_key(key);
                 match action {
                     CrackUiAction::None => {}
-                    CrackUiAction::Back => {
-                        self.screen = self.crack_return_screen;
+                    CrackUiAction::Back | CrackUiAction::OpenInvestigation => {
+                        self.tab = Tab::Overview;
+                        self.scroll = 0;
+                    }
+                    CrackUiAction::NextTab => {
+                        self.tab = self.tab.next(true);
+                        self.scroll = 0;
+                    }
+                    CrackUiAction::PrevTab => {
+                        self.tab = self.tab.prev(true);
+                        self.scroll = 0;
                     }
                     CrackUiAction::OpenWordlistBrowser => {
                         self.picking_wordlist = true;
                         self.screen = Screen::Browser;
-                    }
-                    CrackUiAction::OpenInvestigation => {
-                        if self.report.is_some() {
-                            self.screen = Screen::Investigation;
-                            self.tab = Tab::Overview;
-                            self.scroll = 0;
-                        }
                     }
                     CrackUiAction::StatusMessage(msg) => {
                         self.set_status(msg);
                     }
                 }
             } else {
-                self.screen = Screen::Home;
+                self.tab = Tab::Overview;
             }
             return;
         }
@@ -595,11 +667,20 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
-            KeyCode::Char('x') if self.crack.is_some() => {
-                self.crack_return_screen = self.screen;
-                self.screen = Screen::Crack;
+            KeyCode::Char('9')
+                if self.crack.is_some()
+                    && matches!(self.screen, Screen::Home | Screen::Investigation) =>
+            {
+                self.search_query.clear();
+                self.scroll = 0;
+                self.screen = Screen::Investigation;
+                self.tab = Tab::Crack;
             }
-            KeyCode::Char('e') if self.screen == Screen::Investigation && self.report.is_some() => {
+            KeyCode::Char('e')
+                if self.screen == Screen::Investigation
+                    && self.tab != Tab::Crack
+                    && self.report.is_some() =>
+            {
                 self.show_export = true;
             }
             KeyCode::Char('h') if self.screen != Screen::Home => {
@@ -625,7 +706,9 @@ impl App {
                 self.scroll = 0;
                 self.screen = Screen::CanScan;
             }
-            KeyCode::Char('/') if self.screen == Screen::Investigation => {
+            KeyCode::Char('/')
+                if self.screen == Screen::Investigation && self.tab != Tab::Crack =>
+            {
                 self.search_active = true;
                 self.search_query.clear();
                 self.scroll = 0;
@@ -636,7 +719,6 @@ impl App {
                 Screen::Investigation => self.handle_inv_key(key.code),
                 Screen::Workspaces | Screen::History => self.handle_history_key(key.code),
                 Screen::CanScan => self.handle_can_scan_key(key.code),
-                Screen::Crack => {}
             },
         }
     }
@@ -682,8 +764,12 @@ impl App {
                         if let Some(crack) = self.crack.as_mut() {
                             crack.set_wordlist_path(path.clone());
                         }
-                        self.set_status(format!("Selected wordlist: {}", path.display()));
-                        self.screen = Screen::Crack;
+                        self.set_status(format!(
+                            "Wordlist selected: {} — press Enter to start cracking",
+                            path.display()
+                        ));
+                        self.screen = Screen::Investigation;
+                        self.tab = Tab::Crack;
                     } else {
                         self.investigate(&path);
                     }
@@ -692,7 +778,8 @@ impl App {
             KeyCode::Esc => {
                 if self.picking_wordlist {
                     self.picking_wordlist = false;
-                    self.screen = Screen::Crack;
+                    self.screen = Screen::Investigation;
+                    self.tab = Tab::Crack;
                 } else {
                     self.screen = Screen::Home;
                 }
@@ -747,11 +834,11 @@ impl App {
     fn handle_inv_key(&mut self, code: KeyCode) {
         match code {
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
-                self.tab = self.tab.next();
+                self.tab = self.tab.next(self.crack.is_some());
                 self.scroll = 0;
             }
             KeyCode::BackTab | KeyCode::Left => {
-                self.tab = self.tab.prev();
+                self.tab = self.tab.prev(self.crack.is_some());
                 self.scroll = 0;
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -1075,11 +1162,11 @@ impl App {
                 Screen::Home => "HOME",
                 Screen::Browser if self.picking_wordlist => "PICK WORDLIST",
                 Screen::Browser => "BROWSER",
+                Screen::Investigation if self.tab == Tab::Crack => "INVESTIGATION // CRACK",
                 Screen::Investigation => "INVESTIGATION",
                 Screen::Workspaces => "WORKSPACES",
                 Screen::History => "HISTORY",
                 Screen::CanScan => "CAN SCAN",
-                Screen::Crack => "CRACK",
             };
             let header_line = if w < 46 {
                 Line::from(vec![
@@ -1105,19 +1192,6 @@ impl App {
                 Screen::Workspaces => self.render_workspaces(frame, chunks[1]),
                 Screen::History => self.render_history(frame, chunks[1]),
                 Screen::CanScan => self.render_can_scan(frame, chunks[1]),
-                Screen::Crack => {
-                    let cs = self.color_support;
-                    let crimson = self.crimson();
-                    let accent = self.accent();
-                    let danger = self.danger_red();
-                    if let Some(crack) = self.crack.as_mut() {
-                        crack.render(frame, chunks[1], cs, crimson, accent, danger);
-                    } else {
-                        let empty = Paragraph::new("  No encrypted file loaded.")
-                            .block(self.rounded_block(" CRACK "));
-                        frame.render_widget(empty, chunks[1]);
-                    }
-                }
             }
 
             let footer = Paragraph::new(Span::styled(clip_plain(&footer_text, w), footer_style));
@@ -1136,24 +1210,65 @@ impl App {
         match self.screen {
             Screen::Home | Screen::Browser => {
                 if self.picking_wordlist {
-                    " Enter select wordlist  . hidden  Esc back to CRACK"
+                    if width < 68 {
+                        " Enter select wordlist  Esc back to CRACK"
+                    } else {
+                        " Up/Down move   Enter selects wordlist file   . hidden   Esc cancels back to CRACK"
+                    }
                 } else if has_crack && width < 55 {
-                    " Enter open  x crack  ? help  q quit"
+                    " Enter open  9 CRACK tab  ? help  q quit"
                 } else if has_crack {
-                    " Enter open  x crack  c can scan  r report  ? help  q quit"
+                    " Enter open file   r reopen report   9 open CRACK tab   ? help   q quit"
                 } else if width < 55 {
                     " Enter open  c can scan  ? help  q quit"
                 } else if width < 78 {
                     " Enter open  c can scan  y hist  ? help  q quit"
                 } else {
-                    " Enter open  c can scan  . hidden  w workspaces  y history  ? help  q quit"
+                    " Enter open file   c can scan   . hidden   w workspaces   y history   ? help   q quit"
                 }
             }
             Screen::Investigation => {
-                if has_crack && width < 50 {
-                    " x crack  ? help  / find  h home  q quit"
+                if self.tab == Tab::Crack {
+                    let Some(crack) = &self.crack else {
+                        return " 1-8 switch tab   h home   ? help   q quit";
+                    };
+                    if crack.is_running() {
+                        if width < 68 {
+                            " c/Esc cancel   Up/Down scroll log"
+                        } else {
+                            " Cracking... c or Esc to cancel   Up/Down scroll attempt log   1-8 switch tab"
+                        }
+                    } else if crack.editing {
+                        " Typing mask value — press Enter or Esc when done"
+                    } else if crack.found_password.is_some() {
+                        if width < 68 {
+                            " Enter view decrypted   b new wordlist   1-8 tabs"
+                        } else {
+                            " Password found! Press Enter to view decrypted contents   b new wordlist   1-8 tabs"
+                        }
+                    } else if crack.mode == CrackModeChoice::Mask {
+                        if width < 76 {
+                            " Tab field  Enter edit  s start  m Wordlist"
+                        } else {
+                            " Tab next field   Enter edit/start   s start cracking   m Wordlist mode   1-8 tabs"
+                        }
+                    } else if !crack.has_wordlist() {
+                        if width < 76 {
+                            " b/Enter pick wordlist   m Mask   1-8 tabs"
+                        } else {
+                            " Press b (or Enter) to select a wordlist file   m Mask mode   Tab/1-8 switch tabs"
+                        }
+                    } else if width < 82 {
+                        " Enter start cracking   b wordlist   m Mask"
+                    } else {
+                        " Press Enter to start cracking   b change wordlist   Space rules   m Mask mode"
+                    }
+                } else if has_crack && width < 56 {
+                    " 9 CRACK tab  ? help  q quit"
+                } else if has_crack && width < 88 {
+                    " 9 CRACK tab   Tab/Arrows switch tabs   ? help   q quit"
                 } else if has_crack {
-                    " x crack   ? help   / search   e export   h home   q quit"
+                    " Press 9 (or Tab/Arrows) for CRACK tab   / search   e export   h home   ? help   q quit"
                 } else if width < 50 {
                     " ? help  / find  e exp  h home  q quit"
                 } else {
@@ -1179,15 +1294,6 @@ impl App {
                     " Up/Down scroll  h home  q quit"
                 } else {
                     " Up/Down/PgUp/PgDn scroll   h home   b browse   ? help   q quit"
-                }
-            }
-            Screen::Crack => {
-                if self.is_crack_running() {
-                    " c/Esc cancel   Up/Down scroll log   Ctrl+C quit"
-                } else if width < 60 {
-                    " m mode  b browse  s start  Esc back"
-                } else {
-                    " m mode   b browse wordlist   Tab field   s start   Up/Down log   Esc back"
                 }
             }
         }
@@ -1243,14 +1349,14 @@ impl App {
             frame.render_widget(banner, chunks[0]);
             let label = if crack.target_info.supported {
                 format!(
-                    " [x] CRACK: {} ({} — {}) ",
+                    " Encrypted file loaded: {} ({} — {}) — press 9 for CRACK tab or r to view ",
                     crack.target_name,
                     crack.target_info.format.label(),
                     crack.target_info.cipher
                 )
             } else {
                 format!(
-                    " [x] CRACK: {} ({} — unsupported cipher) ",
+                    " Encrypted file loaded: {} ({} — unsupported cipher) — press r to view ",
                     crack.target_name,
                     crack.target_info.format.label()
                 )
@@ -1497,18 +1603,29 @@ impl App {
         frame.render_widget(list, area);
     }
 
-    fn render_investigation(&self, frame: &mut Frame<'_>, area: Rect) {
+    fn render_investigation(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(3), Constraint::Min(1)])
             .split(area);
 
-        let compact_tabs = area.width < 88;
-        let titles: Vec<Line<'_>> = Tab::ALL
+        let has_crack = self.crack.is_some();
+        let visible_tabs = Tab::visible(has_crack);
+        let compact_tabs = if has_crack {
+            area.width < 94
+        } else {
+            area.width < 88
+        };
+        let numeric_tabs = if has_crack {
+            area.width < 66
+        } else {
+            area.width < 52
+        };
+        let titles: Vec<Line<'_>> = visible_tabs
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                let label = if area.width < 52 {
+                let label = if numeric_tabs {
                     format!("{}", i + 1)
                 } else if compact_tabs {
                     match t {
@@ -1520,6 +1637,7 @@ impl App {
                         Tab::Findings => "FIND",
                         Tab::Hex => "HEX",
                         Tab::Report => "RPT",
+                        Tab::Crack => "CRACK",
                     }
                     .to_string()
                 } else {
@@ -1528,19 +1646,38 @@ impl App {
                 Line::from(label)
             })
             .collect();
+        let tabs_title = if has_crack {
+            if area.width < 52 {
+                format!(" {} (1-9) ", self.tab.title())
+            } else {
+                " Tabs: 1-8 Inspect | 9 CRACK (Tab / Left-Right) ".to_string()
+            }
+        } else if area.width < 52 {
+            format!(" {} (1-8) ", self.tab.title())
+        } else {
+            " Tabs (1-8 / Tab) ".to_string()
+        };
         let tabs = Tabs::new(titles)
-            .select(self.tab.index())
-            .block(self.rounded_block(Span::styled(
-                if area.width < 52 {
-                    format!(" {} (1-8) ", self.tab.title())
-                } else {
-                    " Tabs (1-8 / Tab) ".to_string()
-                },
-                self.accent_style(),
-            )))
+            .select(self.tab.index(has_crack))
+            .block(self.rounded_block(Span::styled(tabs_title, self.accent_style())))
             .style(self.text_style())
             .highlight_style(self.highlight_style());
         frame.render_widget(tabs, chunks[0]);
+
+        if self.tab == Tab::Crack {
+            let cs = self.color_support;
+            let crimson = self.crimson();
+            let accent = self.accent();
+            let danger = self.danger_red();
+            if let Some(crack) = self.crack.as_mut() {
+                crack.render(frame, chunks[1], cs, crimson, accent, danger);
+            } else {
+                let empty = Paragraph::new("  No encrypted file loaded.")
+                    .block(self.rounded_block(" CRACK "));
+                frame.render_widget(empty, chunks[1]);
+            }
+            return;
+        }
 
         let Some(report) = &self.report else {
             let empty = Paragraph::new("  No investigation loaded.").block(self.rounded_block(""));
@@ -1761,6 +1898,16 @@ impl App {
                             self.text_style(),
                         )));
                     }
+                }
+                if let Some(crack) = &self.crack
+                    && !crack.decrypt_applied
+                {
+                    let hint = if crack.target_info.supported {
+                        "   -> Encrypted file: press 9 (or Tab) to open the CRACK tab."
+                    } else {
+                        "   -> Encrypted file (unsupported cipher): press 9 for CRACK tab details."
+                    };
+                    out.push(Line::from(Span::styled(clip_plain(hint, text_w), accent)));
                 }
 
                 // 2. Flags found (no extra box, directly under verdict when present)
@@ -2126,45 +2273,46 @@ impl App {
                     )));
                 }
             }
+            Tab::Crack => {}
         }
         out
     }
 
     fn render_help_overlay(&self, frame: &mut Frame<'_>, area: Rect) {
-        let popup = centered_rect(area, 68, 22);
+        let popup = centered_rect(area, 76, 25);
         frame.render_widget(Clear, popup);
         let lines = vec![
             Line::from(Span::styled(" Navigation", self.accent_style())),
-            Line::from("  [h] Home   [b]/[i] Browse   [c] Can Scan   [x] Crack (if encrypted)"),
-            Line::from("  [w] Workspaces   [y] History   [r] Re-open report (Home)"),
+            Line::from("  [h] Home   [b]/[i] Browse   [c] Can Scan   [w] Workspaces   [y] History"),
+            Line::from("  [r] Re-open report (Home)   [Enter] Open file / Jump   [.] Hidden files"),
             Line::from("  [j]/[k] or Up/Down Move / Scroll   [PgUp]/[PgDn]/[Home] Jump"),
-            Line::from("  [Left]/[Right]/[l] or Tab/Shift+Tab or [1]-[8] Tabs"),
-            Line::from("  [Enter] Open / Jump   [.] Toggle hidden files (Browse)"),
-            Line::from("  [ / ] Switch artifact in Hex view"),
-            Line::from(""),
-            Line::from(Span::styled(" Tools", self.accent_style())),
-            Line::from("  [/] Search across all artifacts   [Esc] Clear / Back"),
-            Line::from("  [e] Export selected artifact or full report bundle"),
-            Line::from("  [q] Quit   [Ctrl+C] Quit"),
-            Line::from(""),
-            Line::from(Span::styled(" Symbol Legend", self.accent_style())),
-            Line::from(vec![
-                Span::styled("  [!!] ", self.red_style()),
-                Span::raw("Critical / High    "),
-                Span::styled("[!] ", self.yellow_style()),
-                Span::raw("Medium / Warning"),
-            ]),
-            Line::from(vec![
-                Span::styled("  [i]  ", self.dim_style()),
-                Span::raw("Info / Note        "),
-                Span::styled("[ok] ", self.green_style()),
-                Span::raw("No threats / Passed"),
-            ]),
+            Line::from("  [Tab]/[Shift+Tab], [Left]/[Right] arrows, or [1]-[9] Switch tabs"),
+            Line::from("  [ / ] Switch artifact in Hex view   [/] Search   [e] Export"),
             Line::from(""),
             Line::from(Span::styled(
-                " Press [?] or [Esc] to close",
-                self.dim_style(),
+                " Cracking Encrypted Files (ZIP, 7z, PDF, Office)",
+                self.accent_style(),
             )),
+            Line::from("  1. Open an encrypted file — the CRACK tab appears as tab [9]."),
+            Line::from("  2. Press 9 (or Tab / Left / Right arrows) to switch to the CRACK tab."),
+            Line::from("  3. Press b (or Enter) to open the file browser and select a wordlist."),
+            Line::from("  4. Once a wordlist is shown, press Enter (or s) to start cracking."),
+            Line::from("  5. Optional: press m to switch to Mask / brute-force mode."),
+            Line::from("  6. While running: press c or Esc to cancel; Up/Down scroll attempt log."),
+            Line::from("  7. When password is found: press Enter (or 1) to view decrypted files."),
+            Line::from(""),
+            Line::from(Span::styled(" Symbol Legend & Exit", self.accent_style())),
+            Line::from(vec![
+                Span::styled("  [!!] ", self.red_style()),
+                Span::raw("Critical / High   "),
+                Span::styled("[!] ", self.yellow_style()),
+                Span::raw("Medium   "),
+                Span::styled("[i] ", self.dim_style()),
+                Span::raw("Info   "),
+                Span::styled("[ok] ", self.green_style()),
+                Span::raw("Passed"),
+            ]),
+            Line::from("  [?] or [Esc] Close help   [q] or [Ctrl+C] Quit"),
         ];
         let help = Paragraph::new(lines)
             .wrap(Wrap { trim: false })

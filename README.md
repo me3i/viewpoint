@@ -89,11 +89,18 @@ Honors `NO_COLOR` and automatically disables color when stdout is not a TTY.
 ## Interactive TUI
 
 - **Theme:** Blush pink (`#F4A7B9`) accents fading to white with crimson (`#C0303A`) borders.
-- **Screens:** `[h]` Home · `[b]`/`[i]` Browse · `[c]` Can Scan · `[w]` Workspaces · `[y]` History · `[x]` Crack (when an encrypted ZIP/7z/PDF/Office file is detected) · 8-tab Investigation view (`[1]`–`[8]`).
-- **Offline CRACK section (TUI only, no new CLI command):** Supports wordlist mode (user-supplied file picked via the existing browser, optional mangling rules) and mask/brute-force mode (`?l ?u ?d ?s ?a ?c` + literals + max length) across ZIP (ZipCrypto, WinZip AES-128/192/256), 7z (7zAES encrypted header/streams), PDF (R2–R6 including ISO 32000-2 Algorithm 2.B), and Office (Agile, Standard AES/RC4 CryptoAPI, legacy RC4 v1.1). No network, no bundled wordlists. Uses all CPU cores, reports real measured attempts/sec and ETA, caps the scrolling attempt log to the last 200 lines, stops immediately on success, decrypts, and continues investigating the unlocked contents. Unsupported ciphers are reported honestly instead of hanging.
+- **Screens:** `[h]` Home · `[b]`/`[i]` Browse · `[c]` Can Scan · `[w]` Workspaces · `[y]` History · Investigation view with tabs `[1]`–`[8]` (plus `[9]` **CRACK** when an encrypted ZIP, 7z, PDF, or Office file is loaded).
+- **Offline CRACK tab (TUI only, no new CLI command):** Appears directly in the Investigation tab row as tab `[9]` for encrypted ZIP (ZipCrypto, WinZip AES-128/192/256), 7z (7zAES encrypted header/streams), PDF (R2–R6 including ISO 32000-2 Algorithm 2.B), and Office (Agile, Standard AES/RC4 CryptoAPI, legacy RC4 v1.1) files; omitted for unencrypted files. No network, no bundled wordlists. Uses all CPU cores, reports real measured attempts/sec and ETA, caps the scrolling attempt log to the last 200 lines, stops immediately on success, decrypts, and continues investigating the unlocked contents. Unsupported ciphers are reported honestly instead of hanging.
+- **Cracking an encrypted file (step-by-step):**
+  1. Launch `viewpoint` and open your encrypted ZIP, 7z, PDF, or Office file using the arrow keys and `Enter`.
+  2. Switch to the **CRACK** tab by pressing `9` (or cycling with `Tab` / `Left` / `Right` arrows).
+  3. Press `b` (or `Enter`) on **Select wordlist file [b]** to open the file browser, highlight your wordlist file, and press `Enter`. (Optional: press `m` to switch to **Mask / brute-force** mode instead.)
+  4. Confirm the selected wordlist path appears and press `Enter` on **Start cracking [Enter]**.
+  5. Watch the live **Cracking... testing passwords** progress, attempts/sec, and scrolling red/green attempt log. Press `c` or `Esc` to cancel, or `Up`/`Down` to scroll the log.
+  6. When **PASSWORD FOUND** appears, VIEWPOINT stops, decrypts the contents automatically, and lets you press `Enter` to view the decrypted files in **OVERVIEW**.
 - **Keybindings:**
   - `j`/`k` or `Up`/`Down` — move / scroll · `PgUp`/`PgDn`/`Home` — jump
-  - `Tab`/`Shift+Tab`, `Left`/`Right`/`l`, or `1`–`8` — switch investigation tabs
+  - `Tab`/`Shift+Tab`, `Left`/`Right`/`l`, or `1`–`9` — switch investigation tabs (`9` is CRACK when encrypted)
   - `[` / `]` — switch artifact in Hex view
   - `/` — search across all artifacts · `e` — export artifact or report bundle
   - `.` — toggle hidden files (Browse) · `r` — re-open report (Home)

@@ -88,6 +88,8 @@ impl CrackField {
 pub enum CrackUiAction {
     None,
     Back,
+    NextTab,
+    PrevTab,
     OpenWordlistBrowser,
     OpenInvestigation,
     StatusMessage(String),
@@ -169,12 +171,21 @@ impl CrackUiState {
             )
     }
 
+    /// Return `true` when a wordlist path has been selected.
+    #[must_use]
+    pub fn has_wordlist(&self) -> bool {
+        !self.wordlist_path.trim().is_empty()
+    }
+
     /// Set the wordlist file path (called when returning from the file browser).
     pub fn set_wordlist_path(&mut self, path: PathBuf) {
         self.wordlist_path = path.display().to_string();
         self.mode = CrackModeChoice::Wordlist;
         self.focused = CrackField::Action;
         self.last_error = None;
+        if self.found_password.is_some() {
+            self.found_password = None;
+        }
     }
 
     /// Append a failed attempt to the capped 200-line log (ignored once frozen on success).
@@ -336,7 +347,7 @@ impl CrackUiState {
         Ok(())
     }
 
-    /// Handle a key event on the CRACK screen.
+    /// Handle a key event on the CRACK tab.
     pub fn handle_key(&mut self, key: KeyEvent) -> CrackUiAction {
         if self.editing {
             match key.code {
@@ -365,110 +376,150 @@ impl CrackUiState {
             return CrackUiAction::None;
         }
 
-        match key.code {
-            KeyCode::Esc => {
-                if self.is_running() {
+        if self.is_running() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('c') => {
                     self.cancel();
                     return CrackUiAction::StatusMessage("Cancelling crack job…".to_string());
                 }
-                return CrackUiAction::Back;
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.auto_follow = false;
+                    self.log_scroll = self.log_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.log_scroll = self.log_scroll.saturating_add(1);
+                    if self.log_scroll >= self.logs.len().saturating_sub(1) {
+                        self.auto_follow = true;
+                    }
+                }
+                KeyCode::PageUp => {
+                    self.auto_follow = false;
+                    self.log_scroll = self.log_scroll.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    self.log_scroll = self.log_scroll.saturating_add(10);
+                }
+                KeyCode::End => {
+                    self.auto_follow = true;
+                }
+                _ => {}
             }
-            KeyCode::Char('h') if !self.is_running() => {
-                return CrackUiAction::Back;
-            }
+            return CrackUiAction::None;
+        }
+
+        // Shared non-running navigation/scroll keys.
+        match key.code {
+            KeyCode::Esc => return CrackUiAction::Back,
             KeyCode::Char('v') if self.found_password.is_some() => {
                 return CrackUiAction::OpenInvestigation;
             }
-            KeyCode::Char('c') if self.is_running() => {
-                self.cancel();
-                return CrackUiAction::StatusMessage("Cancelling crack job…".to_string());
+            KeyCode::Char('s') => {
+                return self.start_with_status();
             }
-            KeyCode::Char('s') if !self.is_running() => {
-                return match self.start() {
-                    Ok(()) => CrackUiAction::StatusMessage("Crack job started.".to_string()),
-                    Err(e) => {
-                        self.last_error = Some(e.clone());
-                        CrackUiAction::StatusMessage(format!("[!] {e}"))
-                    }
-                };
-            }
-            KeyCode::Char('m') if !self.is_running() => {
+            KeyCode::Char('m') => {
                 self.toggle_mode();
-            }
-            KeyCode::Char('b') if !self.is_running() && self.mode == CrackModeChoice::Wordlist => {
-                return CrackUiAction::OpenWordlistBrowser;
-            }
-            KeyCode::Tab => {
-                self.focused = self.focused.next(self.mode);
-            }
-            KeyCode::BackTab => {
-                self.focused = self.focused.prev(self.mode);
-            }
-            KeyCode::Left | KeyCode::Right
-                if !self.is_running() && self.focused == CrackField::Mode =>
-            {
-                self.toggle_mode();
+                return CrackUiAction::None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.auto_follow = false;
                 self.log_scroll = self.log_scroll.saturating_sub(1);
+                return CrackUiAction::None;
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.log_scroll = self.log_scroll.saturating_add(1);
                 if self.log_scroll >= self.logs.len().saturating_sub(1) {
                     self.auto_follow = true;
                 }
+                return CrackUiAction::None;
             }
             KeyCode::PageUp => {
                 self.auto_follow = false;
                 self.log_scroll = self.log_scroll.saturating_sub(10);
+                return CrackUiAction::None;
             }
             KeyCode::PageDown => {
                 self.log_scroll = self.log_scroll.saturating_add(10);
+                return CrackUiAction::None;
             }
             KeyCode::End => {
                 self.auto_follow = true;
-            }
-            KeyCode::Char(' ') => {
-                if !self.is_running() {
-                    match self.focused {
-                        CrackField::Mode => self.toggle_mode(),
-                        CrackField::MangleRules => self.apply_rules = !self.apply_rules,
-                        _ => {}
-                    }
-                }
-            }
-            KeyCode::Enter => {
-                if self.found_password.is_some() && !self.is_running() {
-                    return CrackUiAction::OpenInvestigation;
-                }
-                if self.is_running() {
-                    self.cancel();
-                    return CrackUiAction::StatusMessage("Cancelling crack job…".to_string());
-                }
-                match self.focused {
-                    CrackField::Mode => self.toggle_mode(),
-                    CrackField::WordlistPath => return CrackUiAction::OpenWordlistBrowser,
-                    CrackField::MangleRules => self.apply_rules = !self.apply_rules,
-                    CrackField::Charset | CrackField::Pattern | CrackField::MaxLength => {
-                        self.editing = true;
-                    }
-                    CrackField::Action => {
-                        return match self.start() {
-                            Ok(()) => {
-                                CrackUiAction::StatusMessage("Crack job started.".to_string())
-                            }
-                            Err(e) => {
-                                self.last_error = Some(e.clone());
-                                CrackUiAction::StatusMessage(format!("[!] {e}"))
-                            }
-                        };
-                    }
-                }
+                return CrackUiAction::None;
             }
             _ => {}
         }
-        CrackUiAction::None
+
+        match self.mode {
+            CrackModeChoice::Wordlist => match key.code {
+                KeyCode::Char('b') => CrackUiAction::OpenWordlistBrowser,
+                KeyCode::Char(' ') => {
+                    self.apply_rules = !self.apply_rules;
+                    CrackUiAction::None
+                }
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => CrackUiAction::NextTab,
+                KeyCode::BackTab | KeyCode::Left => CrackUiAction::PrevTab,
+                KeyCode::Enter => {
+                    if self.found_password.is_some() {
+                        CrackUiAction::OpenInvestigation
+                    } else if !self.has_wordlist() {
+                        CrackUiAction::OpenWordlistBrowser
+                    } else {
+                        self.start_with_status()
+                    }
+                }
+                _ => CrackUiAction::None,
+            },
+            CrackModeChoice::Mask => match key.code {
+                KeyCode::Tab => {
+                    self.focused = self.focused.next(self.mode);
+                    CrackUiAction::None
+                }
+                KeyCode::BackTab => {
+                    self.focused = self.focused.prev(self.mode);
+                    CrackUiAction::None
+                }
+                KeyCode::Left | KeyCode::Right if self.focused == CrackField::Mode => {
+                    self.toggle_mode();
+                    CrackUiAction::None
+                }
+                KeyCode::Char(' ') if self.focused == CrackField::Mode => {
+                    self.toggle_mode();
+                    CrackUiAction::None
+                }
+                KeyCode::Enter => {
+                    if self.found_password.is_some() {
+                        return CrackUiAction::OpenInvestigation;
+                    }
+                    match self.focused {
+                        CrackField::Mode => {
+                            self.toggle_mode();
+                            CrackUiAction::None
+                        }
+                        CrackField::Charset | CrackField::Pattern | CrackField::MaxLength => {
+                            self.editing = true;
+                            CrackUiAction::None
+                        }
+                        CrackField::Action => self.start_with_status(),
+                        CrackField::WordlistPath | CrackField::MangleRules => {
+                            self.focused = CrackField::Charset;
+                            CrackUiAction::None
+                        }
+                    }
+                }
+                _ => CrackUiAction::None,
+            },
+        }
+    }
+
+    fn start_with_status(&mut self) -> CrackUiAction {
+        match self.start() {
+            Ok(()) => CrackUiAction::StatusMessage(
+                "Cracking... testing passwords (press c or Esc to cancel)".to_string(),
+            ),
+            Err(e) => {
+                self.last_error = Some(e.clone());
+                CrackUiAction::StatusMessage(format!("[!] {e}"))
+            }
+        }
     }
 
     fn toggle_mode(&mut self) {
@@ -476,7 +527,17 @@ impl CrackUiState {
             CrackModeChoice::Wordlist => CrackModeChoice::Mask,
             CrackModeChoice::Mask => CrackModeChoice::Wordlist,
         };
-        self.focused = CrackField::Mode;
+        self.focused = match self.mode {
+            CrackModeChoice::Wordlist => {
+                if self.has_wordlist() {
+                    CrackField::Action
+                } else {
+                    CrackField::WordlistPath
+                }
+            }
+            CrackModeChoice::Mask => CrackField::Mode,
+        };
+        self.editing = false;
         self.last_error = None;
     }
 
@@ -573,7 +634,7 @@ impl CrackUiState {
         let config_h = if self.mode == CrackModeChoice::Mask {
             7
         } else {
-            6
+            5
         };
         let layout = Layout::default()
             .direction(Direction::Vertical)
@@ -586,6 +647,11 @@ impl CrackUiState {
             .split(area);
 
         // 1. Target banner
+        let target_title = if self.is_running() {
+            " Cracking... testing passwords ".to_string()
+        } else {
+            " CRACK — Offline Password Recovery ".to_string()
+        };
         let target_line = if self.target_info.supported {
             Line::from(vec![
                 Span::styled(" Target: ", dim_style),
@@ -618,65 +684,86 @@ impl CrackUiState {
             ])
         };
         let target_widget = Paragraph::new(target_line)
-            .block(block(" CRACK — Offline Password Recovery ".to_string()))
+            .block(block(target_title))
             .wrap(Wrap { trim: false });
         frame.render_widget(target_widget, layout[0]);
 
-        // 2. Configuration panel
+        // 2. Configuration panel (wordlist-first, dead simple)
         let mut cfg_lines = Vec::new();
-        let wl_tag = if self.mode == CrackModeChoice::Wordlist {
-            "[*] Wordlist"
-        } else {
-            "[ ] Wordlist"
+        let cfg_title = match self.mode {
+            CrackModeChoice::Wordlist => " Wordlist Attack ",
+            CrackModeChoice::Mask => " Mask / Brute-force Attack ",
         };
-        let mk_tag = if self.mode == CrackModeChoice::Mask {
-            "[*] Mask / Brute-force"
-        } else {
-            "[ ] Mask / Brute-force"
-        };
-        let mode_style = if self.focused == CrackField::Mode {
-            highlight_style
-        } else {
-            text_style
-        };
-        cfg_lines.push(Line::from(vec![
-            Span::styled(" Mode [m]: ", dim_style),
-            Span::styled(format!(" {wl_tag}   {mk_tag} "), mode_style),
-        ]));
 
         match self.mode {
             CrackModeChoice::Wordlist => {
-                let path_display = if self.wordlist_path.is_empty() {
-                    "(press Enter or [b] to browse for a wordlist file)".to_string()
+                if !self.has_wordlist() {
+                    cfg_lines.push(Line::from(vec![
+                        Span::styled(" Wordlist:  ", dim_style),
+                        Span::styled("(none selected)", dim_style),
+                    ]));
+                    let browse_style = if !self.target_info.supported {
+                        dim_style
+                    } else if !self.is_running() {
+                        highlight_style
+                    } else {
+                        text_style
+                    };
+                    cfg_lines.push(Line::from(vec![
+                        Span::styled(" Action:    ", dim_style),
+                        Span::styled(" Select wordlist file [b] ", browse_style),
+                        Span::styled("  (or press Enter)", dim_style),
+                    ]));
                 } else {
-                    self.wordlist_path.clone()
-                };
-                let path_style = if self.focused == CrackField::WordlistPath {
-                    highlight_style
-                } else {
-                    text_style
-                };
-                cfg_lines.push(Line::from(vec![
-                    Span::styled(" Wordlist: ", dim_style),
-                    Span::styled(path_display, path_style),
-                ]));
+                    cfg_lines.push(Line::from(vec![
+                        Span::styled(" Wordlist:  ", dim_style),
+                        Span::styled(self.wordlist_path.clone(), text_style),
+                    ]));
+                    if self.is_running() {
+                        cfg_lines.push(Line::from(vec![
+                            Span::styled(" Action:    ", dim_style),
+                            Span::styled(" Cancel cracking [c / Esc] ", red_style),
+                        ]));
+                    } else if !self.target_info.supported {
+                        cfg_lines.push(Line::from(vec![
+                            Span::styled(" Action:    ", dim_style),
+                            Span::styled(" Unavailable — Unsupported Cipher ", dim_style),
+                        ]));
+                    } else if self.found_password.is_some() {
+                        cfg_lines.push(Line::from(vec![
+                            Span::styled(" Action:    ", dim_style),
+                            Span::styled(" View decrypted contents [Enter] ", neon_green_style),
+                            Span::styled("   [b] Change wordlist", dim_style),
+                        ]));
+                    } else {
+                        cfg_lines.push(Line::from(vec![
+                            Span::styled(" Action:    ", dim_style),
+                            Span::styled(" Start cracking [Enter] ", highlight_style),
+                            Span::styled("   [b] Change wordlist", dim_style),
+                        ]));
+                    }
+                }
 
-                let rules_label = if self.apply_rules {
-                    " [ON]  case, digits, years, leet, reverse, separators "
-                } else {
-                    " [OFF] exact wordlist lines only "
-                };
-                let rules_style = if self.focused == CrackField::MangleRules {
-                    highlight_style
-                } else {
-                    text_style
-                };
+                let rules_state = if self.apply_rules { "ON" } else { "OFF" };
                 cfg_lines.push(Line::from(vec![
-                    Span::styled(" Rules:    ", dim_style),
-                    Span::styled(rules_label, rules_style),
+                    Span::styled(" Other:     ", dim_style),
+                    Span::styled("[m] Mask / brute-force", text_style),
+                    Span::styled(
+                        format!("   |   [Space] Mangle rules: {rules_state}"),
+                        dim_style,
+                    ),
                 ]));
             }
             CrackModeChoice::Mask => {
+                let mode_style = if self.focused == CrackField::Mode {
+                    highlight_style
+                } else {
+                    text_style
+                };
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Mode [m]: ", dim_style),
+                    Span::styled(" [*] Mask / brute-force   [ ] Wordlist ", mode_style),
+                ]));
                 let cs_cursor = if self.editing && self.focused == CrackField::Charset {
                     "_"
                 } else {
@@ -746,35 +833,42 @@ impl CrackUiState {
                     ),
                     Span::styled(ks_summary, dim_style),
                 ]));
+
+                let action_label = if self.is_running() {
+                    " [ Cancel (c / Esc) ] "
+                } else if !self.target_info.supported {
+                    " [ Unavailable — Unsupported Cipher ] "
+                } else {
+                    " [ Start cracking [Enter / s] ] "
+                };
+                let action_style = if self.focused == CrackField::Action {
+                    highlight_style
+                } else if self.is_running() {
+                    red_style
+                } else if self.target_info.supported {
+                    accent_style
+                } else {
+                    dim_style
+                };
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Action:   ", dim_style),
+                    Span::styled(action_label, action_style),
+                    Span::styled("   Tab: next field   Enter: edit/start", dim_style),
+                ]));
             }
         }
 
-        let action_label = if self.is_running() {
-            " [ Cancel (c) ] "
-        } else if !self.target_info.supported {
-            " [ Unavailable — Unsupported Cipher ] "
-        } else {
-            " [ Start (s) ] "
-        };
-        let action_style = if self.focused == CrackField::Action {
-            highlight_style
-        } else if self.is_running() {
-            red_style
-        } else if self.target_info.supported {
-            accent_style
-        } else {
-            dim_style
-        };
-        cfg_lines.push(Line::from(vec![
-            Span::styled(" Action:   ", dim_style),
-            Span::styled(action_label, action_style),
-            Span::styled("   Tab: next field   Enter: edit/select", dim_style),
-        ]));
-
-        let cfg_widget = Paragraph::new(cfg_lines).block(block(" Attack Settings ".to_string()));
+        let cfg_widget = Paragraph::new(cfg_lines).block(block(cfg_title.to_string()));
         frame.render_widget(cfg_widget, layout[1]);
 
         // 3. Telemetry panel
+        let tel_title = if self.is_running() {
+            " Cracking... testing passwords ".to_string()
+        } else if self.found_password.is_some() {
+            " Live Progress — PASSWORD FOUND ".to_string()
+        } else {
+            " Live Progress ".to_string()
+        };
         let (state_label, state_style) = match self.snapshot.as_ref().map(|s| &s.state) {
             None => ("IDLE", dim_style),
             Some(CrackState::Running) => ("RUNNING", accent_style),
@@ -801,48 +895,88 @@ impl CrackUiState {
         let eta_str = eta.map(format_duration).unwrap_or_else(|| "--".to_string());
         let elapsed_str = format!("{elapsed:.1}s");
 
-        let mut tel_lines = vec![Line::from(vec![
-            Span::styled(" Status: ", dim_style),
-            Span::styled(state_label, state_style),
-            Span::styled("  |  Attempts: ", dim_style),
-            Span::styled(count_str, text_style),
-            Span::styled("  |  Rate: ", dim_style),
-            Span::styled(speed_str, text_style),
-            Span::styled("  |  ETA: ", dim_style),
-            Span::styled(eta_str, text_style),
-            Span::styled("  |  Elapsed: ", dim_style),
-            Span::styled(elapsed_str, text_style),
-        ])];
-
-        if let Some(pw) = &self.found_password {
-            if let Some(err) = &self.decrypt_error {
-                tel_lines.push(Line::from(vec![
-                    Span::styled(format!(" PASSWORD FOUND: {pw} "), neon_green_style),
-                    Span::styled(format!(" |  Decrypt note: {err}"), yellow_style),
-                ]));
-            } else {
-                tel_lines.push(Line::from(vec![
-                    Span::styled(format!(" PASSWORD FOUND: {pw} "), neon_green_style),
-                    Span::styled(
-                        "  — Decrypted! Press [Enter] or [v] to open investigation",
-                        text_style,
-                    ),
-                ]));
-            }
-        } else if let Some(err) = &self.last_error {
-            tel_lines.push(Line::from(Span::styled(
-                format!(" [!] {err}"),
-                red_line_style,
-            )));
+        let mut tel_lines = if self.is_running() {
+            vec![
+                Line::from(vec![
+                    Span::styled(" Status: ", dim_style),
+                    Span::styled(state_label, state_style),
+                    Span::styled("  |  Attempts: ", dim_style),
+                    Span::styled(count_str, text_style),
+                    Span::styled("  |  ", dim_style),
+                    Span::styled(speed_str, text_style),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Elapsed: ", dim_style),
+                    Span::styled(elapsed_str, text_style),
+                    Span::styled("  |  ETA: ", dim_style),
+                    Span::styled(eta_str, text_style),
+                    Span::styled("  |  Press [c] or [Esc] to stop", dim_style),
+                ]),
+            ]
+        } else if matches!(
+            self.snapshot.as_ref().map(|s| &s.state),
+            Some(CrackState::Found(_))
+        ) {
+            vec![Line::from(vec![
+                Span::styled(" Status: ", dim_style),
+                Span::styled(state_label, state_style),
+                Span::styled("  |  Attempts: ", dim_style),
+                Span::styled(count_str, text_style),
+                Span::styled("  |  ", dim_style),
+                Span::styled(speed_str, text_style),
+                Span::styled("  |  ", dim_style),
+                Span::styled(elapsed_str, text_style),
+            ])]
         } else {
-            tel_lines.push(Line::from(Span::styled(
-                " No network. No bundled wordlists. Real measured attempts/sec.",
-                dim_style,
-            )));
+            vec![Line::from(vec![
+                Span::styled(" Status: ", dim_style),
+                Span::styled(state_label, state_style),
+                Span::styled("  |  Attempts: ", dim_style),
+                Span::styled(count_str, text_style),
+                Span::styled("  |  ", dim_style),
+                Span::styled(speed_str, text_style),
+                Span::styled("  |  ETA: ", dim_style),
+                Span::styled(eta_str, text_style),
+                Span::styled("  |  ", dim_style),
+                Span::styled(elapsed_str, text_style),
+            ])]
+        };
+
+        if !self.is_running() {
+            if let Some(pw) = &self.found_password {
+                if let Some(err) = &self.decrypt_error {
+                    tel_lines.push(Line::from(vec![
+                        Span::styled(format!(" PASSWORD FOUND: {pw} "), neon_green_style),
+                        Span::styled(format!(" |  Decrypt note: {err}"), yellow_style),
+                    ]));
+                } else {
+                    tel_lines.push(Line::from(vec![
+                        Span::styled(format!(" PASSWORD FOUND: {pw} "), neon_green_style),
+                        Span::styled("  — Decrypted! Press [Enter] to view contents", text_style),
+                    ]));
+                }
+            } else if let Some(err) = &self.last_error {
+                tel_lines.push(Line::from(Span::styled(
+                    format!(" [!] {err}"),
+                    red_line_style,
+                )));
+            } else if self.mode == CrackModeChoice::Wordlist {
+                let hint = if !self.has_wordlist() {
+                    " Step 1: press [b] (or Enter) to select a wordlist file."
+                } else {
+                    " Step 2: press [Enter] to start cracking. Offline, no network."
+                };
+                tel_lines.push(Line::from(Span::styled(hint, dim_style)));
+            } else {
+                tel_lines.push(Line::from(Span::styled(
+                    " Configure mask fields above, then press [s] (or Enter on Start).",
+                    dim_style,
+                )));
+            }
         }
 
         let tel_widget = Paragraph::new(tel_lines)
-            .block(block(" Live Progress ".to_string()))
+            .block(block(tel_title))
             .wrap(Wrap { trim: false });
         frame.render_widget(tel_widget, layout[2]);
 
@@ -855,10 +989,16 @@ impl CrackUiState {
 
         let mut log_lines = Vec::with_capacity(log_inner_h);
         if self.logs.is_empty() {
-            log_lines.push(Line::from(Span::styled(
-                "  Waiting to start. Press [s] to begin.",
-                dim_style,
-            )));
+            let empty_msg = if self.is_running() {
+                "  Testing passwords..."
+            } else if self.mode == CrackModeChoice::Wordlist && !self.has_wordlist() {
+                "  Waiting for wordlist. Press [b] (or Enter) to select a wordlist file."
+            } else if self.mode == CrackModeChoice::Wordlist {
+                "  Ready. Press [Enter] to start cracking."
+            } else {
+                "  Ready. Press [s] to start cracking."
+            };
+            log_lines.push(Line::from(Span::styled(empty_msg, dim_style)));
         } else {
             for entry in self.logs.iter().skip(self.log_scroll).take(log_inner_h) {
                 match entry {
