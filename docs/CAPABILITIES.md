@@ -12,12 +12,12 @@ Support levels:
 
 | Format | Support | Notes |
 |---|---|---|
-| PNG | `FULL` | Chunks, metadata, zlib text, ICC/EXIF, CRC checks, and LSB extraction. |
-| JPEG | `FULL` | Segments, EXIF, XMP, comments, unusual APP3-APP15 extraction, DQT quality estimate, baseline DCT stats/PoV chi-square, JSteg LSB probe, scan framing, and trailing data. |
+| PNG | `FULL` | Chunks, CRC checks, tEXt/zTXt/iTXt, sRGB/gAMA, eXIf (full EXIF/GPS/MakerNote), XML:com.adobe.xmp, ICC, and LSB extraction. |
+| JPEG | `FULL` | Segments, full EXIF/ExifIFD/GPS (decimal degrees)/MakerNote/IFD1 thumbnail, XMP, IPTC-NAA, comments, unusual APP3-APP15 extraction, DQT quality estimate, baseline DCT stats/PoV chi-square, JSteg LSB probe, and trailing data. |
 | GIF | `FULL` | Header, comments, and trailing data carving. |
 | BMP | `FULL` | Header, LSB extraction, and trailing data. |
-| TIFF | `FULL` | Header, byte order, and LSB extraction. |
-| WebP | `FULL` | RIFF/WebP chunks and trailing data. |
+| TIFF | `FULL` | Header, byte order, full EXIF/ExifIFD/GPS/MakerNote/IFD1 thumbnail, XMP, and LSB extraction. |
+| WebP | `FULL` | RIFF/WebP chunks, full EXIF/GPS/MakerNote, XMP, and trailing data. |
 | AVIF / HEIC | `PARTIAL` | Container boxes and trailing data; no pixel decoding. |
 | ICO / PSD | `PARTIAL` | Header and icon entries only; no image or layer decoding. |
 | SVG | `PARTIAL` | Scanned as XML/script text; no rendering. |
@@ -27,8 +27,8 @@ Support levels:
 
 | Format | Support | Notes |
 |---|---|---|
-| PDF | `FULL` | Structure, FlateDecode streams, JS/OpenAction/AA, and embedded files. |
-| Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB) | `PARTIAL` | Metadata, text preview, external links, OOXML/OLE parsing, and VBA macro extraction (including compressed PowerPoint ExOleObjStg) verified on external DOC/XLS/PPT samples; XLM macro sheets and encrypted/DRM documents are not decoded. |
+| PDF | `FULL` | Structure, full /Info dictionary (standard/custom keys, UTF-16BE, dates), uncompressed XMP, incremental revisions, FlateDecode streams, JS/OpenAction/AA, and embedded files. |
+| Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB) | `PARTIAL` | Full OOXML core/app/custom properties, comments/tracked-changes/hidden-sheet flags, ODT meta.xml/user-defined props, EPUB OPF metadata, OLE2 SummaryInformation/DocumentSummaryInformation, text preview, external links, and VBA macro extraction; XLM macro sheets and encrypted/DRM documents are not decoded. |
 | JSON / XML / HTML | `FULL` | Structural parsing and embedded content inspection. |
 | SQLite 3 | `PARTIAL` | Header metadata only; table rows are not dumped. |
 | RTF / Markdown / YAML / CSV | `IDENTIFY ONLY` | Generic text fallback only. |
@@ -57,9 +57,9 @@ Support levels:
 
 | Format | Support | Notes |
 |---|---|---|
-| ELF (32/64) | `PARTIAL` | Headers, sections, RWX segments, and entropy; ELF64 proven on real system binary, ELF32 not yet verified on an external sample. |
-| PE / COFF | `FULL` | Headers, sections, RWX, entropy, and overlay extraction. |
-| Mach-O (thin & fat 32/64) | `PARTIAL` | Load commands, segments, dylibs, UUID, and signature presence; no disassembly. |
+| ELF (32/64) | `PARTIAL` | Headers, sections, RWX segments, entropy, GNU build-id, ABI tag, interpreter, compiler .comment, and .gnu_debuglink; no disassembly. |
+| PE / COFF | `FULL` | Headers, sections, RWX, entropy, COFF build timestamp, PE32/PE32+/linker/subsystem, CodeView RSDS PDB path, VS_VERSION_INFO strings, embedded RT_MANIFEST XML, Authenticode presence, and overlay extraction. |
+| Mach-O (thin & fat 32/64) | `PARTIAL` | Load commands, segments, dylibs, UUID, LC_SOURCE_VERSION, LC_BUILD_VERSION, LC_VERSION_MIN_*, and signature presence; no disassembly. |
 | WebAssembly (WASM) | `PARTIAL` | Sections, imports, exports, and custom sections; no disassembly. |
 | Java .class | `PARTIAL` | Version, JDK mapping, and constant pool count; no bytecode disassembly. |
 | JAR | `PARTIAL` | Scanned as ZIP archive; no manifest parser. |
@@ -76,9 +76,9 @@ Support levels:
 
 | Format | Support | Notes |
 |---|---|---|
-| WAV / AVI | `PARTIAL` | RIFF chunks, trailing data, and WAV PCM forensics (LSB probe, DTMF, Morse, ASCII spectrogram extraction); AVI not yet verified on an external sample. |
-| FLAC / OGG / MP3 | `PARTIAL` | Headers, ID3/Vorbis metadata, and framing; no audio decoding. |
-| MP4 / MOV / M4A | `PARTIAL` | ISOBMFF boxes and trailing data; no video or audio decoding. |
+| WAV / AVI | `PARTIAL` | RIFF chunks, LIST/INFO, embedded id3 chunk, trailing data, and WAV PCM forensics (LSB probe, DTMF, Morse, ASCII spectrogram extraction); AVI not yet verified on an external sample. |
+| FLAC / OGG / MP3 | `PARTIAL` | Headers, ID3v2 (T*/W*/COMM/USLT lyrics/APIC cover art), full ID3v1, FLAC Vorbis comments + PICTURE cover art, OGG Vorbis/OpusTags comments, and framing; no audio decoding. |
+| MP4 / MOV / M4A | `PARTIAL` | ISOBMFF boxes, mvhd duration, udta GPS (©xyz ISO 6709), meta/ilst atoms, covr cover art, ©lyr lyrics, and trailing data; no video or audio decoding. |
 | MKV / WebM | `PARTIAL` | EBML container structure; no video or audio decoding. |
 
 ## Scripts
