@@ -107,6 +107,109 @@ impl Analyzer for EmlAnalyzer {
             }
         }
 
+        // 1b. Record custom X-* headers and probe hex/base64 + cross-header repeating-key XOR.
+        let mut x_decoded_keys: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut x_decoded_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut x_count = 0usize;
+        for (hname, hval) in &headers {
+            if !hname.starts_with("x-") || x_count >= 32 {
+                continue;
+            }
+            let trimmed = hval.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            x_count += 1;
+            out.metadata.push(MetadataEntry {
+                group: "email_x_header".to_string(),
+                key: hname.clone(),
+                value: truncate_str(trimmed, 240),
+                offset: None,
+            });
+            // Try hex decode (even length, >= 8 hex chars).
+            if trimmed.len() >= 8
+                && trimmed.len() % 2 == 0
+                && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Some(raw) = decode_hex_bytes(trimmed)
+            {
+                if is_plausible_key(&raw) {
+                    x_decoded_keys.push((hname.clone(), raw.clone()));
+                }
+                x_decoded_blobs.push((hname.clone(), raw));
+            } else if trimmed.len() >= 16
+                && trimmed.len() <= 4096
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                && let Ok(raw) = STANDARD
+                    .decode(trimmed.as_bytes())
+                    .or_else(|_| STANDARD_NO_PAD.decode(trimmed.as_bytes()))
+            {
+                if is_plausible_key(&raw) {
+                    x_decoded_keys.push((hname.clone(), raw.clone()));
+                }
+                x_decoded_blobs.push((hname.clone(), raw));
+            }
+        }
+        // Cross-header repeating-key XOR check (bounded: keys <= 16, blobs <= 16).
+        let mut xor_found = false;
+        'xor_search: for (key_hdr, key_bytes) in x_decoded_keys.iter().take(16) {
+            for (blob_hdr, blob_bytes) in x_decoded_blobs.iter().take(16) {
+                if key_hdr == blob_hdr || blob_bytes.len() < 12 || key_bytes.is_empty() {
+                    continue;
+                }
+                let dec: Vec<u8> = blob_bytes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &b)| b ^ key_bytes[i % key_bytes.len()])
+                    .collect();
+                let printable = dec
+                    .iter()
+                    .filter(|&&c| (0x20..=0x7E).contains(&c) || matches!(c, b'\n' | b'\r' | b'\t'))
+                    .count();
+                if printable * 100 >= dec.len() * 95 {
+                    let s = String::from_utf8_lossy(&dec).into_owned();
+                    let has_flag = !viewpoint_core::strings::find_flags(&s).is_empty();
+                    let has_spaces = s.bytes().filter(|&b| b == b' ').count() >= 2;
+                    if has_flag || has_spaces {
+                        let key_str = String::from_utf8_lossy(key_bytes).into_owned();
+                        let child_name = format!("{}.x_header_xor.txt", ctx.name);
+                        out.findings.push(FindingDraft {
+                            title: format!(
+                                "Hidden message XOR-decoded from email header '{blob_hdr}' using '{key_hdr}'"
+                            ),
+                            category: "email_hidden".to_string(),
+                            severity: Severity::High,
+                            confidence: Confidence::High,
+                            status: EvidenceStatus::Extracted,
+                            description: format!(
+                                "Decoded '{blob_hdr}' (Base64/hex) with repeating-key XOR from '{key_hdr}' ('{key_str}')."
+                            ),
+                            evidence: s.chars().take(140).collect(),
+                            offset: None,
+                            extraction_hint: Some(child_name.clone()),
+                        });
+                        out.extracted.push(ExtractedArtifact {
+                            name: child_name,
+                            data: dec,
+                            step: TransformationStep {
+                                method: "email_x_header_xor".to_string(),
+                                detail: format!(
+                                    "Repeating-key XOR of header '{blob_hdr}' with key from '{key_hdr}'"
+                                ),
+                                offset: None,
+                                length: Some(blob_bytes.len() as u64),
+                            },
+                            is_decode_step: true,
+                        });
+                        xor_found = true;
+                        break 'xor_search;
+                    }
+                }
+            }
+        }
+        let _ = xor_found;
+
         // 2. Check From vs Reply-To / Return-Path domain mismatch.
         let from_domain = get_header(&headers, "from").and_then(extract_email_domain);
         let reply_domain = get_header(&headers, "reply-to").and_then(extract_email_domain);
@@ -489,6 +592,26 @@ fn sanitize_attachment_name(raw: &str, idx: usize) -> String {
     }
 }
 
+fn decode_hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn is_plausible_key(bytes: &[u8]) -> bool {
+    (4..=64).contains(&bytes.len()) && bytes.iter().all(|&b| (0x20..=0x7E).contains(&b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +689,34 @@ mod tests {
             out.indicators
                 .iter()
                 .any(|i| i.kind == "url" && i.value.contains("docs.example.org"))
+        );
+    }
+
+    #[test]
+    fn decodes_x_header_hex_key_xor_payload() {
+        let key = b"my-secret-key";
+        let plain = b"Meet at dawn flag{hdr_xor_ok}";
+        let xored: Vec<u8> = plain
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ key[i % key.len()])
+            .collect();
+        let b64 = STANDARD.encode(&xored);
+        let hex_key: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let eml = format!(
+            "From: a@example.org\r\nTo: b@example.org\r\nSubject: Hi\r\n\
+             X-Key: {hex_key}\r\nX-Data: {b64}\r\n\r\nBody.\r\n"
+        );
+        let out = run_eml("test.txt", &eml);
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.title.contains("XOR-decoded from email header"))
+        );
+        assert!(
+            out.extracted
+                .iter()
+                .any(|e| String::from_utf8_lossy(&e.data).contains("flag{hdr_xor_ok}"))
         );
     }
 
