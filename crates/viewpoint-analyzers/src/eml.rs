@@ -46,7 +46,29 @@ impl Analyzer for EmlAnalyzer {
     }
 
     fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
-        ctx.identification.primary.id == "eml"
+        if ctx.identification.primary.id == "eml" {
+            return true;
+        }
+        // Also recognize RFC 5322 email messages saved with generic extensions (e.g. .txt).
+        if ctx.identification.primary.category == viewpoint_core::FormatCategory::Text {
+            let head = &ctx.data[..ctx.data.len().min(4096)];
+            if let Ok(s) = std::str::from_utf8(head) {
+                let lc = s.to_ascii_lowercase();
+                let hits = [
+                    "delivered-to:",
+                    "received:",
+                    "from:",
+                    "to:",
+                    "subject:",
+                    "mime-version:",
+                ]
+                .iter()
+                .filter(|h| lc.contains(**h))
+                .count();
+                return hits >= 3;
+            }
+        }
+        false
     }
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {

@@ -605,10 +605,23 @@ pub enum DecompressResult {
     Invalid,
 }
 
+pub fn bounded_zlib_checked_ratio(data: &[u8], max_out: usize, max_ratio: u64) -> DecompressResult {
+    bounded_read_checked_ratio(ZlibDecoder::new(data), data.len(), max_out, max_ratio)
+}
+
 pub fn bounded_read_checked<R: Read>(
+    reader: R,
+    compressed_len: usize,
+    max_out: usize,
+) -> DecompressResult {
+    bounded_read_checked_ratio(reader, compressed_len, max_out, MAX_BOMB_RATIO)
+}
+
+pub fn bounded_read_checked_ratio<R: Read>(
     mut reader: R,
     compressed_len: usize,
     max_out: usize,
+    max_ratio: u64,
 ) -> DecompressResult {
     let mut out = Vec::new();
     let mut buf = [0u8; 32 * 1024];
@@ -625,7 +638,7 @@ pub fn bounded_read_checked<R: Read>(
         out.extend_from_slice(&buf[..n]);
         if out.len() >= MAX_BOMB_MIN_OUTPUT {
             let ratio = (out.len() as u64) / denom;
-            if ratio >= MAX_BOMB_RATIO {
+            if ratio >= max_ratio {
                 return DecompressResult::BombRatio {
                     expanded: out.len(),
                     compressed: compressed_len,

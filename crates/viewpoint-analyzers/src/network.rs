@@ -57,6 +57,11 @@ impl Analyzer for NetworkAnalyzer {
 
         let mut stats = CaptureStats::default();
         let mut flows: BTreeMap<FlowKey, TcpFlow> = BTreeMap::new();
+        type UdpFlowKey = (IpAddr, u16, IpAddr, u16);
+        type UdpPortKey = (IpAddr, IpAddr, u16);
+        let mut udp_flows: BTreeMap<UdpFlowKey, (u64, Vec<u8>)> = BTreeMap::new();
+        let mut udp_total_bytes: usize = 0;
+        let mut udp_port_seqs: BTreeMap<UdpPortKey, (u64, Vec<u16>)> = BTreeMap::new();
         let mut total_stream_bytes: usize = 0;
         let mut dns_count: usize = 0;
         let mut dns_seen: BTreeSet<String> = BTreeSet::new();
@@ -146,21 +151,53 @@ impl Analyzer for NetworkAnalyzer {
                 }
                 17 => {
                     *proto_counts.entry("UDP").or_insert(0) += 1;
-                    if let Some(udp) = parse_udp(l4_payload)
-                        && (udp.src_port == 53 || udp.dst_port == 53)
-                        && dns_count < MAX_DNS_MESSAGES
-                        && let Some(msg) = parse_dns(udp.payload)
-                    {
-                        *proto_counts.entry("DNS").or_insert(0) += 1;
-                        dns_count += 1;
-                        record_dns_message(
-                            &msg,
-                            src_ip,
-                            dst_ip,
-                            pkt.file_offset,
-                            &mut dns_seen,
-                            &mut out,
-                        );
+                    if let Some(udp) = parse_udp(l4_payload) {
+                        if (udp.src_port == 53 || udp.dst_port == 53)
+                            && dns_count < MAX_DNS_MESSAGES
+                            && let Some(msg) = parse_dns(udp.payload)
+                        {
+                            *proto_counts.entry("DNS").or_insert(0) += 1;
+                            dns_count += 1;
+                            record_dns_message(
+                                &msg,
+                                src_ip,
+                                dst_ip,
+                                pkt.file_offset,
+                                &mut dns_seen,
+                                &mut out,
+                            );
+                        } else if !udp.payload.is_empty()
+                            && udp.src_port != 53
+                            && udp.dst_port != 53
+                        {
+                            // Bounded non-DNS UDP payload reassembly for covert text / flags / C2.
+                            let ukey = (src_ip, udp.src_port, dst_ip, udp.dst_port);
+                            if udp_total_bytes < 512 * 1024
+                                && (udp_flows.contains_key(&ukey) || udp_flows.len() < 256)
+                            {
+                                let entry = udp_flows
+                                    .entry(ukey)
+                                    .or_insert_with(|| (pkt.file_offset, Vec::new()));
+                                let room = (64 * 1024usize)
+                                    .saturating_sub(entry.1.len())
+                                    .min((512 * 1024usize).saturating_sub(udp_total_bytes));
+                                let take = udp.payload.len().min(room);
+                                if take > 0 {
+                                    entry.1.extend_from_slice(&udp.payload[..take]);
+                                    udp_total_bytes += take;
+                                }
+                            }
+                            // Bounded UDP source-port sequence tracking (for port-encoded covert channels).
+                            let pkey = (src_ip, dst_ip, udp.dst_port);
+                            if udp_port_seqs.contains_key(&pkey) || udp_port_seqs.len() < 64 {
+                                let pentry = udp_port_seqs
+                                    .entry(pkey)
+                                    .or_insert_with(|| (pkt.file_offset, Vec::new()));
+                                if pentry.1.len() < 4096 {
+                                    pentry.1.push(udp.src_port);
+                                }
+                            }
+                        }
                     }
                 }
                 1 => {
@@ -480,6 +517,179 @@ impl Analyzer for NetworkAnalyzer {
         }
         if tls_count > 0 {
             push_meta(&mut out, "tls", "handshakes", tls_count.to_string(), None);
+        }
+
+        // Emit readable non-DNS UDP streams (e.g., flags, commands, plaintext protocols).
+        let mut udp_emitted = 0usize;
+        for (idx, ((src_ip, src_port, dst_ip, dst_port), (first_off, payload))) in
+            udp_flows.iter().enumerate()
+        {
+            if udp_emitted >= 16 || payload.len() < 8 {
+                break;
+            }
+            let printable = payload
+                .iter()
+                .filter(|&&b| (0x20..=0x7E).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t')
+                .count();
+            if printable * 10 < payload.len() * 8 {
+                continue;
+            }
+            let text = String::from_utf8_lossy(payload);
+            let has_flag = !viewpoint_core::strings::find_flags(&text).is_empty();
+            let interesting = has_flag
+                || text.contains("http://")
+                || text.contains("https://")
+                || (printable * 100 >= payload.len() * 95 && payload.len() >= 12);
+            if !interesting {
+                continue;
+            }
+            let name = format!("{}.udp_s{idx}.txt", ctx.name);
+            out.extracted.push(ExtractedArtifact {
+                name: name.clone(),
+                data: payload.clone(),
+                step: TransformationStep {
+                    method: "udp_stream".to_string(),
+                    detail: format!(
+                        "UDP flow {src_ip}:{src_port} -> {dst_ip}:{dst_port} ({} bytes)",
+                        payload.len()
+                    ),
+                    offset: Some(*first_off),
+                    length: Some(payload.len() as u64),
+                },
+                is_decode_step: false,
+            });
+            if has_flag {
+                out.findings.push(FindingDraft {
+                    title: "Flag pattern found in reassembled UDP stream".to_string(),
+                    category: "network".to_string(),
+                    severity: Severity::Medium,
+                    confidence: Confidence::High,
+                    status: EvidenceStatus::Extracted,
+                    description: format!(
+                        "UDP flow {src_ip}:{src_port} -> {dst_ip}:{dst_port} carries a readable flag pattern."
+                    ),
+                    evidence: text.chars().take(120).collect(),
+                    offset: Some(*first_off),
+                    extraction_hint: Some(name),
+                });
+            }
+            udp_emitted += 1;
+        }
+
+        // Detect UDP source-port covert channel (e.g., src_port = base + ascii_byte, picoCTF shark on wire 2).
+        for (idx, ((src_ip, dst_ip, dst_port), (first_off, ports))) in
+            udp_port_seqs.iter().enumerate()
+        {
+            if ports.len() < 12 {
+                continue;
+            }
+            let distinct: BTreeSet<u16> = ports.iter().copied().collect();
+            if distinct.len() < 6 {
+                continue;
+            }
+            // Try common fixed bases (e.g., 5000, 4000, 6000, 10000, 1024, 0) plus rounded min_port base.
+            let Some(&min_p) = ports.iter().min() else {
+                continue;
+            };
+            let candidate_bases = [
+                5000u16,
+                4000,
+                3000,
+                2000,
+                1000,
+                6000,
+                10000,
+                (min_p / 1000) * 1000,
+                (min_p / 100) * 100,
+                0,
+            ];
+            let mut found_port_msg: Option<(u16, String)> = None;
+            for &base in &candidate_bases {
+                let mut decoded = Vec::with_capacity(ports.len());
+                let mut valid = true;
+                for &p in ports {
+                    if p < base {
+                        valid = false;
+                        break;
+                    }
+                    let d = p - base;
+                    if (0x20..=0x7E).contains(&d) {
+                        decoded.push(d as u8);
+                    } else if d == 0 {
+                        // skip null marker
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid || decoded.len() < 10 {
+                    continue;
+                }
+                let s = String::from_utf8_lossy(&decoded).into_owned();
+                if !viewpoint_core::strings::find_flags(&s).is_empty() {
+                    found_port_msg = Some((base, s));
+                    break;
+                }
+            }
+            // Also try sliding window of packets within a narrow port band (>= 10 printable chars yielding a flag).
+            if found_port_msg.is_none() {
+                for base in [
+                    5000u16,
+                    4000,
+                    3000,
+                    6000,
+                    1000,
+                    10000,
+                    (min_p / 1000) * 1000,
+                ] {
+                    let filtered: Vec<u8> = ports
+                        .iter()
+                        .filter_map(|&p| {
+                            if p >= base && (0x20..=0x7E).contains(&(p - base)) {
+                                Some((p - base) as u8)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if filtered.len() >= 10 {
+                        let s = String::from_utf8_lossy(&filtered).into_owned();
+                        if !viewpoint_core::strings::find_flags(&s).is_empty() {
+                            found_port_msg = Some((base, s));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((base, msg)) = found_port_msg {
+                let child_name = format!("{}.udp_port_stego_{idx}.txt", ctx.name);
+                out.findings.push(FindingDraft {
+                    title: "UDP source-port covert channel decoded".to_string(),
+                    category: "covert_channel".to_string(),
+                    severity: Severity::High,
+                    confidence: Confidence::High,
+                    status: EvidenceStatus::Extracted,
+                    description: format!(
+                        "UDP packets {src_ip} -> {dst_ip}:{dst_port} encode ASCII text in source ports (offset base {base})."
+                    ),
+                    evidence: msg.chars().take(120).collect(),
+                    offset: Some(*first_off),
+                    extraction_hint: Some(child_name.clone()),
+                });
+                out.extracted.push(ExtractedArtifact {
+                    name: child_name,
+                    data: msg.into_bytes(),
+                    step: TransformationStep {
+                        method: "udp_port_stego".to_string(),
+                        detail: format!(
+                            "UDP source ports minus {base} ({src_ip} -> {dst_ip}:{dst_port})"
+                        ),
+                        offset: Some(*first_off),
+                        length: Some(ports.len() as u64),
+                    },
+                    is_decode_step: true,
+                });
+            }
         }
 
         // Fallback credential scan strictly for packets that did NOT decode as L2/L3

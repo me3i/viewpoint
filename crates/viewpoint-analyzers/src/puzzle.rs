@@ -87,6 +87,25 @@ impl Analyzer for PuzzleAnalyzer {
             emitted += 1;
         }
 
+        // 2b. Full-document Unicode/ASCII whitespace binary stego (e.g., U+2003 EM SPACE vs U+0020 SPACE).
+        if let Some((decoded, detail)) = decode_unicode_whitespace_stego(text)
+            && emitted < MAX_EMITTED_PER_ARTIFACT
+            && !seen.contains(&decoded)
+        {
+            seen.push(decoded.clone());
+            emit_puzzle(
+                ctx.name,
+                &mut out,
+                "unicode_ws_stego",
+                "Unicode whitespace binary hidden message decoded",
+                &detail,
+                decoded,
+                Some(0),
+                emitted,
+            );
+            emitted += 1;
+        }
+
         // 3. Reversed text (only report when reversal reveals a flag, URL, or script header not present forward).
         // Never report reversed text derived from a heuristic XOR guess.
         let from_xor_guess = ctx.name.contains(".xor_0x") || ctx.name.contains(".rxor_");
@@ -462,6 +481,81 @@ fn decode_whitespace_stego(text: &str) -> Option<(Vec<u8>, String)> {
     None
 }
 
+/// Decodes full-document binary steganography using pairs of whitespace characters
+/// (e.g., U+2003 EM SPACE vs U+0020 SPACE, as used in WhitePages-style challenges).
+fn decode_unicode_whitespace_stego(text: &str) -> Option<(Vec<u8>, String)> {
+    const PAIRS: &[(char, char, &str)] = &[
+        ('\u{2003}', ' ', "U+2003/SPACE"),
+        ('\u{2002}', ' ', "U+2002/SPACE"),
+        ('\u{00A0}', ' ', "NBSP/SPACE"),
+        ('\u{2009}', ' ', "THINSP/SPACE"),
+        ('\t', ' ', "TAB/SPACE"),
+    ];
+    let total_chars = text.chars().count();
+    if total_chars < 24 {
+        return None;
+    }
+    for &(a, b, label) in PAIRS {
+        let mut count_a = 0usize;
+        let mut count_b = 0usize;
+        let mut bits_ab: Vec<u8> = Vec::with_capacity(total_chars.min(16_384));
+        for ch in text.chars() {
+            if ch == a {
+                count_a += 1;
+                if bits_ab.len() < 16_384 {
+                    bits_ab.push(0);
+                }
+            } else if ch == b {
+                count_b += 1;
+                if bits_ab.len() < 16_384 {
+                    bits_ab.push(1);
+                }
+            }
+        }
+        let matched = count_a + count_b;
+        if count_a < 4 || count_b < 4 || matched * 10 < total_chars * 9 {
+            continue;
+        }
+        let usable = (bits_ab.len() / 8) * 8;
+        if usable < 24 {
+            continue;
+        }
+        for invert in [false, true] {
+            let bits: Vec<u8> = if invert {
+                bits_ab[..usable].iter().map(|&x| x ^ 1).collect()
+            } else {
+                bits_ab[..usable].to_vec()
+            };
+            for msb_first in [true, false] {
+                let bytes = bits_to_bytes(&bits, msb_first);
+                let printable = bytes
+                    .iter()
+                    .filter(|&&c| {
+                        (0x20..=0x7E).contains(&c) || c == b'\n' || c == b'\r' || c == b'\t'
+                    })
+                    .count();
+                let alpha = bytes.iter().filter(|&&c| c.is_ascii_alphanumeric()).count();
+                // Allow whitespace-heavy headers/padding as long as >= 90% printable and contains real text/flag.
+                if printable * 10 >= bytes.len() * 9 && alpha >= 4 {
+                    let s = String::from_utf8_lossy(&bytes);
+                    let has_flag = !find_flags(&s).is_empty();
+                    if has_flag || printable == bytes.len() {
+                        let pol = if invert { "1/0" } else { "0/1" };
+                        let order = if msb_first { "MSB" } else { "LSB" };
+                        return Some((
+                            bytes,
+                            format!(
+                                "Unicode whitespace binary steganography ({label}, {pol}, {order}-first)"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn bits_to_bytes(bits: &[u8], msb_first: bool) -> Vec<u8> {
     bits.chunks_exact(8)
         .map(|chunk| {
@@ -705,6 +799,24 @@ mod tests {
         let out_clean = run_puzzle("readme.txt", clean);
         assert!(out_clean.extracted.is_empty());
         assert!(out_clean.findings.is_empty());
+    }
+
+    #[test]
+    fn decodes_unicode_em_space_binary_stego() {
+        let msg = b"picoCTF{ws_test_1234}";
+        let mut encoded = String::new();
+        for &b in msg {
+            for bit in (0..8).rev() {
+                if ((b >> bit) & 1) == 0 {
+                    encoded.push('\u{2003}');
+                } else {
+                    encoded.push(' ');
+                }
+            }
+        }
+        let (dec, detail) = decode_unicode_whitespace_stego(&encoded).expect("decode");
+        assert_eq!(dec, msg);
+        assert!(detail.contains("U+2003/SPACE"));
     }
 
     #[test]

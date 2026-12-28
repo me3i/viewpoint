@@ -18,7 +18,71 @@ impl Analyzer for CryptoAnalyzer {
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
         let mut out = AnalyzerOutput::default();
 
+        // Raw OpenSSL salted encrypted blob (`Salted__` + 8-byte salt + ciphertext).
+        if ctx.data.len() >= 32 && ctx.data.starts_with(b"Salted__") {
+            let salt_hex: String = ctx.data[8..16].iter().map(|b| format!("{b:02x}")).collect();
+            let ct_len = ctx.data.len() - 16;
+            out.metadata.push(MetadataEntry {
+                group: "crypto".to_string(),
+                key: "openssl_salted_blob".to_string(),
+                value: format!("salt={salt_hex}, ciphertext_bytes={ct_len}"),
+                offset: Some(0),
+            });
+            out.findings.push(FindingDraft {
+                title: "OpenSSL salted encrypted payload detected".to_string(),
+                category: "crypto".to_string(),
+                severity: Severity::Medium,
+                confidence: Confidence::Confirmed,
+                status: EvidenceStatus::Confirmed,
+                description: format!(
+                    "Starts with OpenSSL 'Salted__' magic (8-byte salt {salt_hex}, {ct_len} ciphertext bytes). Decrypt requires the passphrase (e.g. openssl enc -d -aes-256-cbc -pbkdf2)."
+                ),
+                evidence: format!("Salted__ salt={salt_hex} len={}", ctx.data.len()),
+                offset: Some(0),
+                extraction_hint: None,
+            });
+        }
+
         if let Ok(text) = std::str::from_utf8(&ctx.data[..ctx.data.len().min(64 * 1024)]) {
+            // Base64-encoded OpenSSL salted encrypted blob (`U2FsdGVkX1...`).
+            if let Some(pos) = text.find("U2FsdGVkX1") {
+                let tok: String = text[pos..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+                    .take(2048)
+                    .collect();
+                if tok.len() >= 44
+                    && let Ok(raw) = base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        tok.as_bytes(),
+                    )
+                    && raw.len() >= 32
+                    && raw.starts_with(b"Salted__")
+                {
+                    let salt_hex: String = raw[8..16].iter().map(|b| format!("{b:02x}")).collect();
+                    let ct_len = raw.len() - 16;
+                    out.metadata.push(MetadataEntry {
+                        group: "crypto".to_string(),
+                        key: "openssl_salted_b64".to_string(),
+                        value: format!("salt={salt_hex}, ciphertext_bytes={ct_len}"),
+                        offset: Some(pos as u64),
+                    });
+                    out.findings.push(FindingDraft {
+                        title: "Base64 OpenSSL salted encrypted payload detected".to_string(),
+                        category: "crypto".to_string(),
+                        severity: Severity::Medium,
+                        confidence: Confidence::Confirmed,
+                        status: EvidenceStatus::Confirmed,
+                        description: format!(
+                            "Base64 token decodes to OpenSSL 'Salted__' magic (8-byte salt {salt_hex}, {ct_len} ciphertext bytes). Decrypt requires the passphrase."
+                        ),
+                        evidence: tok.chars().take(80).collect(),
+                        offset: Some(pos as u64),
+                        extraction_hint: None,
+                    });
+                }
+            }
+
             // PEM private key / certificate detection
             if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
                 out.findings.push(FindingDraft {
@@ -743,5 +807,49 @@ mod tests {
                 out.extracted.iter().map(|e| &e.name).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn detects_raw_and_b64_openssl_salted_blob() {
+        let mut raw = b"Salted__\x01\x02\x03\x04\x05\x06\x07\x08".to_vec();
+        raw.extend_from_slice(&[0xAA; 32]);
+        let id = ArtifactId("A0001".to_string());
+        let ident = identify(&raw, "secret.enc");
+        let limits = Limits::for_mode(InvestigationMode::Default);
+        let ctx = AnalyzerContext {
+            id: &id,
+            name: "secret.enc",
+            data: &raw,
+            identification: &ident,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out = CryptoAnalyzer.analyze(&ctx);
+        assert!(
+            out.findings
+                .iter()
+                .any(|f| f.title.contains("OpenSSL salted encrypted payload"))
+        );
+
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw);
+        let ident2 = identify(b64.as_bytes(), "comment.txt");
+        let ctx2 = AnalyzerContext {
+            id: &id,
+            name: "comment.txt",
+            data: b64.as_bytes(),
+            identification: &ident2,
+            depth: 0,
+            decode_depth: 0,
+            mode: InvestigationMode::Default,
+            limits: &limits,
+        };
+        let out2 = CryptoAnalyzer.analyze(&ctx2);
+        assert!(
+            out2.findings
+                .iter()
+                .any(|f| f.title.contains("Base64 OpenSSL salted"))
+        );
     }
 }

@@ -38,3 +38,40 @@ Rules:
 2. Proprietary encrypted audio steganography (`DeepSound`) without the passphrase.
 3. Clean images where the clue lives strictly in human visual perception (not metadata, trailing data, LSBs, or unencrypted DCT LSBs).
 4. Encrypted `multipart/encrypted` WinRM/PSRP traffic without session keys (reported honestly as `unresolved`).
+
+---
+
+## Round 2 — External Verified CTF Corpus (picoCTF 2019, DFIR Stego, Digital Forensics Lab, Steganography CTF)
+
+Cloned verified, benign public repositories into gitignored `testdata/external/`:
+- `kevinjycui/picoCTF-2019-writeup` (10 forensics challenges with published flags)
+- `phempshall/ctf-dfir-steganography` (6 challenges with `ANSWER.txt` & `HINT.txt`)
+- `jdtherobot/steganography-ctf` (3 challenges with `WRITEUP.md`)
+- `vonderchild/digital-forensics-lab` (12 lab artifacts: PNG, WAV, PPTX, ZIP, TAR, PCAPNG)
+
+### Round 2 Fixes Implemented
+1. **PNG `zsteg`-style LSB scanning (`crates/viewpoint-analyzers/src/png.rs`)**: added interleaved `RGB` (skipping alpha on RGBA PNGs), single-channel (`R`/`G`/`B` in deep mode), MSB-first and LSB-first ordering, non-NUL-terminated flag prefix matching, and a `distinct >= 4` guard to reject flat-color repeated-character noise (`wwww...`).
+2. **PNG ImageMagick raw EXIF profile parsing (`crates/viewpoint-analyzers/src/png.rs`)**: parses `Raw profile type exif` hex blobs inside `zTXt` chunks into full EXIF/GPS/thumbnail extraction via `image_meta::parse_exif_tiff`.
+3. **PNG IDAT bomb ratio false-positive fix (`crates/viewpoint-analyzers/src/decode.rs`, `png.rs`)**: added `bounded_zlib_checked_ratio` so PNG IDAT uses `1000x` (eliminating false positives on flat-color/PowerPoint slide PNGs at `100–254x`) while keeping `100x` for GZIP/ZIP/generic zlib bombs.
+4. **Unicode whitespace binary stego (`crates/viewpoint-analyzers/src/puzzle.rs`)**: added `decode_unicode_whitespace_stego` for `U+2003/SPACE`, `U+2002/SPACE`, `NBSP/SPACE`, `THINSP/SPACE`, and `TAB/SPACE` in both polarities and MSB/LSB order.
+5. **UDP stream reassembly & source-port covert channel (`crates/viewpoint-analyzers/src/network.rs`)**: bounded non-DNS UDP payload reassembly (`*.udp_s{idx}.txt`) plus UDP source-port ASCII covert channel decoding (`*.udp_port_stego_{idx}.txt`).
+6. **OpenSSL `Salted__` encrypted payload detection (`crates/viewpoint-analyzers/src/crypto.rs`)**: detects both raw `Salted__` and Base64 `U2FsdGVkX1...` blobs with exact salt hex and ciphertext length.
+7. **RFC-5322 email header detection for non-`.eml` files (`crates/viewpoint-analyzers/src/eml.rs`)**: allows `EmlAnalyzer` to run on `.txt` files carrying email headers.
+
+### Round 2 Benchmark Progression (19 labeled challenges)
+- **Baseline (before Round 2):** `3 / 19` exact HIT (`pico19_garden`, `pico19_so_meta`, `stegoctf_lvl3_honey`)
+- **Post-Round 2:** **`7 / 19` exact HIT** (real flags extracted directly from bytes!):
+  - **NEW SOLVED:** `pico19_what_lies_within` → `picoCTF{h1d1ng_1n_th3_b1t5}` (`rgb bit plane 0 msb`)
+  - **NEW SOLVED:** `pico19_whitepages` → `picoCTF{not_all_spaces_are_created_equal_3bf40b869ee984866e67f3057f006a92}` (`U+2003/SPACE`)
+  - **NEW SOLVED:** `pico19_shark1` → `picoCTF{StaT31355_636f6e6e}` (reassembled UDP stream)
+  - **NEW SOLVED:** `pico19_shark2` → `picoCTF{p1LLf3r3d_data_v1a_st3g0}` (UDP source-port covert channel — note writeup README had a typo `p1LLf3r3data`)
+- **Notable partial/UX wins:**
+  - `stegoctf_lvl1_eml`: now flags `Base64 OpenSSL salted encrypted payload detected` right beside `password: honeybadger4lyfe`
+  - `dfir_hit_a_brick_wall`: extracts embedded EXIF thumbnail (`5170 bytes`) from ImageMagick `zTXt Raw profile type exif`; false-positive IDAT bomb removed
+  - `digital-forensics-lab/Lab 03/files/Presentation.pptx`: went from 3× `high` false-positive IDAT bombs → `no_threats_found`
+  - `digital-forensics-lab/Lab 03/files/super_secret_audio.wav`: automatically detects structured 24-burst spectrogram (`2100–6000 Hz`) and renders `super_secret_audio.wav.spectrogram.txt`
+- **Honest remaining misses (OUT-OF-SCOPE for current pure-Rust static engine):**
+  - `pico19_extensions` & `pico19_unzip`: flag is rendered visually inside PNG pixels (requires OCR/vision)
+  - `pico19_m00nwalk` & `pico19_m00nwalk2`: SSTV audio image modulation
+  - `stegoctf_lvl2_steghide`: requires pure-Rust `steghide 0.5.1` bitstream port (not yet bit-exact)
+  - `dfir_to_the_moon`, `dfir_turtles`, `dfir_hidden_dll`, `dfir_intercepted` (repeating-key XOR across custom email headers), `dfir_sequence` (Fibonacci-indexed word cipher): require puzzle-specific/external reasoning

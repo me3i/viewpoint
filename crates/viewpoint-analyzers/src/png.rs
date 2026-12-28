@@ -4,7 +4,11 @@ use viewpoint_core::{
     UnresolvedDraft,
 };
 
-use crate::decode::{DecompressResult, MAX_DECOMPRESS_BOMB_RATIO, bounded_zlib_checked};
+use crate::decode::{
+    DecompressResult, MAX_DECOMPRESS_BOMB_RATIO, bounded_zlib_checked, bounded_zlib_checked_ratio,
+};
+
+const MAX_PNG_IDAT_BOMB_RATIO: u64 = 1000;
 
 const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_CHUNKS: usize = 2048;
@@ -253,6 +257,18 @@ impl Analyzer for PngAnalyzer {
                                     value: v.clone(),
                                     offset: Some(off as u64),
                                 });
+                                if k.eq_ignore_ascii_case("Raw profile type exif")
+                                    && let Some(raw_exif) = parse_imagemagick_raw_profile(&inflated)
+                                {
+                                    let exif_slice = raw_exif
+                                        .windows(6)
+                                        .position(|w| w == b"Exif\0\0")
+                                        .map(|p| &raw_exif[p + 6..])
+                                        .unwrap_or(&raw_exif);
+                                    crate::image_meta::parse_exif_tiff(
+                                        exif_slice, off as u64, ctx.name, &mut out,
+                                    );
+                                }
                                 let child_name = format!("{}.zTXt_{}", ctx.name, sanitize(&k));
                                 out.extracted.push(ExtractedArtifact {
                                     name: child_name,
@@ -607,7 +623,7 @@ fn inspect_lsb(
         Some(e) if e <= MAX_IDAT_INFLATE => e,
         _ => return,
     };
-    let raw = match bounded_zlib_checked(idat, MAX_IDAT_INFLATE) {
+    let raw = match bounded_zlib_checked_ratio(idat, MAX_IDAT_INFLATE, MAX_PNG_IDAT_BOMB_RATIO) {
         DecompressResult::Ok(r) => r,
         DecompressResult::BombRatio {
             expanded,
@@ -621,7 +637,7 @@ fn inspect_lsb(
                 confidence: Confidence::Confirmed,
                 status: EvidenceStatus::Confirmed,
                 description: format!(
-                    "PNG IDAT stopped after expanding {compressed} bytes to {expanded} bytes (ratio {ratio}x >= {MAX_DECOMPRESS_BOMB_RATIO}x)."
+                    "PNG IDAT stopped after expanding {compressed} bytes to {expanded} bytes (ratio {ratio}x >= {MAX_PNG_IDAT_BOMB_RATIO}x)."
                 ),
                 evidence: format!("ratio={ratio}:1"),
                 offset: None,
@@ -672,55 +688,154 @@ fn inspect_lsb(
         &[0]
     };
 
-    for &plane in planes {
-        let mut lsb_bytes = Vec::with_capacity((pixels.len() / 8).min(8192));
-        let mut acc = 0u8;
-        let mut bits = 0u8;
-        for &p in pixels.iter().take(8192 * 8) {
-            let bit = (p >> plane) & 1;
-            acc = (acc << 1) | bit;
-            bits += 1;
-            if bits == 8 {
-                lsb_bytes.push(acc);
-                acc = 0;
-                bits = 0;
-            }
-        }
-        // Check if the leading LSB stream starts with a strong printable ASCII prefix or known magic.
-        if let Some(nul) = lsb_bytes.iter().position(|&b| b == 0) {
-            let candidate = &lsb_bytes[..nul];
-            if candidate.len() >= 6 && candidate.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
-                let text = String::from_utf8_lossy(candidate).into_owned();
-                let child_name = format!("{}.lsb_plane{plane}", ctx.name);
-                out.findings.push(FindingDraft {
-                    title: format!("Hidden ASCII payload in PNG bit plane {plane}"),
-                    category: "steganography".to_string(),
-                    severity: Severity::High,
-                    confidence: Confidence::High,
-                    status: EvidenceStatus::Extracted,
-                    description: format!(
-                        "Extracted NUL-terminated ASCII string ({} bytes) from interleaved channel bit plane {plane}.",
-                        candidate.len()
-                    ),
-                    evidence: text.chars().take(120).collect(),
-                    offset: None,
-                    extraction_hint: Some(child_name.clone()),
-                });
-                out.extracted.push(ExtractedArtifact {
-                    name: child_name,
-                    data: candidate.to_vec(),
-                    step: TransformationStep {
-                        method: format!("png_lsb_plane_{plane}"),
-                        detail: format!("Interleaved channel bit plane {plane} LSB extraction"),
-                        offset: None,
-                        length: Some(candidate.len() as u64),
-                    },
-                    is_decode_step: false,
-                });
+    // Build channel-extraction layouts (zsteg-compatible: RGB skipping alpha, RGBA, and single channels in deep mode).
+    let mut layouts: Vec<(&str, Vec<u8>)> = Vec::new();
+    let max_samples = 8192 * 8;
+    if bpp == 4 {
+        // RGB interleaved (skipping alpha — very common in RGBA PNG stego like picoCTF What Lies Within).
+        let mut rgb = Vec::with_capacity(max_samples.min(pixels.len()));
+        for px in pixels.chunks_exact(4) {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+            if rgb.len() >= max_samples {
                 break;
             }
         }
+        layouts.push(("rgb", rgb));
     }
+    layouts.push(("all", pixels.iter().copied().take(max_samples).collect()));
+    if ctx.mode == InvestigationMode::Deep {
+        for (ch_idx, ch_name) in [(0usize, "r"), (1usize, "g"), (2usize, "b")] {
+            let mut ch = Vec::with_capacity(max_samples.min(pixels.len() / bpp));
+            for px in pixels.chunks_exact(bpp) {
+                ch.push(px[ch_idx]);
+                if ch.len() >= max_samples {
+                    break;
+                }
+            }
+            layouts.push((ch_name, ch));
+        }
+    }
+
+    'outer: for &plane in planes {
+        for (layout_name, samples) in &layouts {
+            for msb_first in [true, false] {
+                let mut lsb_bytes = Vec::with_capacity((samples.len() / 8).min(8192));
+                let mut acc = 0u8;
+                let mut bits = 0u8;
+                for &p in samples {
+                    let bit = (p >> plane) & 1;
+                    if msb_first {
+                        acc = (acc << 1) | bit;
+                    } else {
+                        acc |= bit << bits;
+                    }
+                    bits += 1;
+                    if bits == 8 {
+                        lsb_bytes.push(acc);
+                        acc = 0;
+                        bits = 0;
+                    }
+                }
+                let extracted_slice: Option<&[u8]> =
+                    if let Some(nul) = lsb_bytes.iter().position(|&b| b == 0) {
+                        let cand = &lsb_bytes[..nul];
+                        if cand.len() >= 6 && cand.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+                            let mut seen = [false; 96];
+                            let mut distinct = 0usize;
+                            for &b in cand {
+                                let i = (b - 0x20) as usize;
+                                if !seen[i] {
+                                    seen[i] = true;
+                                    distinct += 1;
+                                }
+                            }
+                            if distinct >= 4 { Some(cand) } else { None }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                let candidate = extracted_slice.or_else(|| {
+                    // Also check for non-NUL-terminated flag prefixes right at offset 0.
+                    let printable_prefix = lsb_bytes
+                        .iter()
+                        .take_while(|&&b| (0x20..=0x7e).contains(&b))
+                        .count();
+                    if printable_prefix >= 10 {
+                        let s = String::from_utf8_lossy(&lsb_bytes[..printable_prefix]);
+                        if !viewpoint_core::strings::find_flags(&s).is_empty() {
+                            return Some(&lsb_bytes[..printable_prefix]);
+                        }
+                    }
+                    None
+                });
+                if let Some(cand) = candidate {
+                    let order = if msb_first { "msb" } else { "lsb" };
+                    let text = String::from_utf8_lossy(cand).into_owned();
+                    let child_name = format!("{}.lsb_{layout_name}_p{plane}_{order}", ctx.name);
+                    out.findings.push(FindingDraft {
+                        title: format!(
+                            "Hidden ASCII payload in PNG {layout_name} bit plane {plane} ({order})"
+                        ),
+                        category: "steganography".to_string(),
+                        severity: Severity::High,
+                        confidence: Confidence::High,
+                        status: EvidenceStatus::Extracted,
+                        description: format!(
+                            "Extracted ASCII string ({} bytes) from {layout_name} bit plane {plane} ({order}-first).",
+                            cand.len()
+                        ),
+                        evidence: text.chars().take(120).collect(),
+                        offset: None,
+                        extraction_hint: Some(child_name.clone()),
+                    });
+                    out.extracted.push(ExtractedArtifact {
+                        name: child_name,
+                        data: cand.to_vec(),
+                        step: TransformationStep {
+                            method: format!("png_lsb_{layout_name}_p{plane}_{order}"),
+                            detail: format!(
+                                "PNG {layout_name} channel bit plane {plane} ({order}-first) LSB extraction"
+                            ),
+                            offset: None,
+                            length: Some(cand.len() as u64),
+                        },
+                        is_decode_step: false,
+                    });
+                    break 'outer;
+                }
+            }
+        }
+    }
+}
+
+/// Parses ImageMagick's ASCII-hex `Raw profile type ...` format stored in PNG text chunks.
+fn parse_imagemagick_raw_profile(raw: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let _kind = lines.next()?;
+    let _declared_len = lines.next()?.parse::<usize>().ok()?;
+    let hex: String = lines
+        .flat_map(|l| l.chars())
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(512 * 1024)
+        .collect();
+    if hex.len() < 8 || hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let b = hex.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Some(out)
 }
 
 fn unfilter_png(raw: &[u8], stride: usize, height: usize, bpp: usize) -> Option<Vec<u8>> {
@@ -939,6 +1054,13 @@ mod tests {
                 .iter()
                 .any(|f| f.title.to_ascii_lowercase().contains("crc"))
         );
+    }
+
+    #[test]
+    fn parses_imagemagick_raw_profile_hex() {
+        let profile = b"\nexif\n    8\n45786966000049492a00\n";
+        let raw = parse_imagemagick_raw_profile(profile).expect("raw profile");
+        assert!(raw.starts_with(b"Exif\0\0II*\0"));
     }
 
     #[test]
