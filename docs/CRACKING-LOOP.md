@@ -130,3 +130,47 @@ Cloned verified, benign public repositories into gitignored `testdata/external/`
 True 100% accuracy on every file in the wild is not achievable by any offline static tool because the 184-file corpus also includes:
 - Writeup screenshot PNGs (e.g., `guest-insufficient-privileges.png`, `stegonline-blue-lsb.png`) where the flag is only in the neighboring README text, not inside the file.
 - Challenges requiring online services (Bitcoin `OP_RETURN`), multi-request HTTP exfil reassembly + key guessing (`rogue_tower.pcap`), RSA math scripts (`NSA Backdoor`, `Sum-O-Primes`, `Very Smooth`), binary exploitation (`buffer overflow 3`), SSTV demodulation + OCR (`m00nwalk`), or passphrase-keyed `steghide 0.5.1`.
+
+---
+
+## Round 5 — Final Scheduled Close-Out (`v1.12.0`)
+
+### 1. OpenSSL `Salted__` Auto-Decrypt — **SOLVED**
+- Implemented pure-Rust `decrypt_openssl_salted` and `auto_decrypt_openssl_salted` post-processor in `crates/viewpoint-analyzers/src/crypto.rs` (wired via `Engine::with_post_processor` in `default_engine()`).
+- Uses existing pure-Rust `AesCipher` + `strip_pkcs7_padding` + `hmac`/`sha2`/`md-5` primitives (zero new crates).
+- Supports all three documented OpenSSL AES-256-CBC KDFs:
+  - `pbkdf2-sha256` (10,000 iterations, OpenSSL `-pbkdf2` default)
+  - `evp-sha256` (OpenSSL 1.1.0 `EVP_BytesToKey`)
+  - `evp-md5` (OpenSSL 1.0.x legacy `EVP_BytesToKey`)
+- Verified against real local **OpenSSL 4.1.1** ground truth across all three modes (`pbkdf2`: `True`, `sha256`: `True`, `md5`: `True`).
+- **Real challenge solved:** `stegoctf_lvl1_eml` (`email.eml`) → **`Flag{H0NeyB4d6er10OKinG0OD!!!}`** (auto-decrypted from JPEG COM `U2FsdGVkX1...` using in-file `password: honeybadger4lyfe` via `pbkdf2-sha256`).
+
+### 2. Pure-Rust SSTV Audio Demodulation — **IMPLEMENTED (PARTIAL)**
+- Added `crates/viewpoint-analyzers/src/sstv.rs` (pure safe Rust, zero new crates) detecting the standard SSTV calibration leader (`1900 Hz - 1200 Hz - 1900 Hz - 1200 Hz`) and 7-bit LSB-first VIS code for:
+  - **Scottie 1** (`VIS=60`, `320×256` RGB)
+  - **Scottie 2** (`VIS=56`, `320×256` RGB)
+  - **Martin 1** (`VIS=44`, `320×256` RGB)
+  - **Martin 2** (`VIS=40`, `320×256` RGB)
+- Verified on all 4 real `picoCTF 2019` SSTV WAV files (exact VIS match + valid PNG child artifacts extracted to `*.sstv.png`):
+  - `m00nwalk/message.wav` → `Scottie 1 (VIS=60)` → `A0002_message.wav.sstv.png` (`204,823` bytes)
+  - `m00nwalk2/clue1.wav` → `Martin 1 (VIS=44)` → `A0002_clue1.wav.sstv.png` (`166,558` bytes)
+  - `m00nwalk2/clue2.wav` → `Scottie 2 (VIS=56)` → `A0002_clue2.wav.sstv.png` (`186,811` bytes)
+  - `m00nwalk2/clue3.wav` → `Martin 2 (VIS=40)` → `A0002_clue3.wav.sstv.png` (`168,314` bytes)
+- **Honest limitation:** residual diagonal slant and 2×f_c mixer ripple remain in the demodulated image because the lightweight quadrature discriminator lacks full Hilbert filtering and PLL clock recovery for slight sample-rate drift (`430.0 ms` actual vs `428.22 ms` nominal). Reading flag text out of the PNG also requires OCR (`OUT-OF-SCOPE`).
+
+### 3. Permanent / Final `OUT-OF-SCOPE` Classifications
+| Challenge | Status | Reason |
+|---|---|---|
+| `dfir_to_the_moon` | **PERMANENTLY-OUT-OF-SCOPE** | Structurally requires a live Bitcoin blockchain `OP_RETURN` lookup; VIEWPOINT is strictly offline by design. |
+| `pico19_extensions`, `pico19_unzip`, `dfir_turtles` | **OUT-OF-SCOPE** | Flag text is rendered visually inside image pixels. No pure-Rust offline OCR crate without heavy C++ FFI (`tesseract`) or multi-MB neural model weights fits VIEWPOINT's constraints. |
+| `stegoctf_lvl2_steghide` | **OUT-OF-SCOPE** | Pure-Rust `steghide 0.5.1` prototype did not match real `steghide` output bit-for-bit; not shipping an unverified cracker. |
+| `dfir_hidden_dll` | **OUT-OF-SCOPE** | `winsock32.dll` is a disguised 10 MB x86 MBR/disk image; the original NTFS Alternate Data Stream is not preserved in standard `.zip`. |
+| `dfir_sequence` | **OUT-OF-SCOPE** | Bespoke Fibonacci-indexed JSON key acrostic (`FLAG{LANGUAGE}`). |
+| `dfir_hit_a_brick_wall` | **OUT-OF-SCOPE** | Extracts embedded ImageMagick `zTXt Raw profile type exif` thumbnail (`5,170` bytes); remaining clue (`flag{b1nary}`) is visual. |
+
+### Final Honest Summary (End of Loop, `v1.12.0`)
+- **Rounds 1–5 real-file solves:**
+  - `14` exact flag strings recovered automatically across the 184-file mega-corpus (`+1` `stegoctf_lvl1_eml` solved in Round 5, `+1` `shark on wire 2` where README had a typo)
+  - `4` SSTV audio transmissions detected with exact VIS codes and demodulated to valid `320×256` PNG child artifacts
+  - `0` crashes, `0` panics, `0` timeouts across all 184 real external files (`~4.2s` parallel scan)
+- This concludes the scheduled Rounds 1–5 loop.

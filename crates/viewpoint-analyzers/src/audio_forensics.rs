@@ -167,6 +167,9 @@ pub fn analyze_pcm_wav(
         );
     }
 
+    // 1b. Check for SSTV image transmissions (Scottie 1/2, Martin 1/2).
+    crate::sstv::detect_and_decode_sstv(pcm, fmt, root_name, data_offset, out);
+
     // Skip spectral/burst analysis on silence.
     if rms < 1e-4 {
         return;

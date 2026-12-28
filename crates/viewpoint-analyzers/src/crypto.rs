@@ -557,6 +557,332 @@ fn find_best_repeating_xor(data: &[u8]) -> Option<(Vec<u8>, i32, Vec<u8>)> {
     best
 }
 
+/// Decrypts an OpenSSL `Salted__` AES-256-CBC blob using pure-Rust KDFs:
+/// - PBKDF2-HMAC-SHA256 (10,000 iterations, OpenSSL 1.1.1+ / 3.x / 4.x `-pbkdf2`)
+/// - EVP_BytesToKey with SHA-256 (OpenSSL 1.1.0 default)
+/// - EVP_BytesToKey with MD5 (OpenSSL 1.0.x legacy default)
+///
+/// Returns `Some((kdf_name, plaintext))` only when PKCS#7 unpadding succeeds AND the
+/// resulting plaintext is clean printable UTF-8/ASCII or a known binary magic header.
+pub fn decrypt_openssl_salted(raw: &[u8], passphrase: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    if raw.len() < 32 || !raw.starts_with(b"Salted__") {
+        return None;
+    }
+    let salt = &raw[8..16];
+    let ct = &raw[16..];
+    if ct.is_empty() || ct.len() % 16 != 0 || ct.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+
+    let kdfs: [(&'static str, [u8; 32], [u8; 16]); 3] = {
+        let (k_pbkdf, iv_pbkdf) = derive_openssl_pbkdf2_sha256(passphrase, salt, 10_000);
+        let (k_sha256, iv_sha256) = derive_evp_bytes_to_key_sha256(passphrase, salt);
+        let (k_md5, iv_md5) = derive_evp_bytes_to_key_md5(passphrase, salt);
+        [
+            ("pbkdf2-sha256", k_pbkdf, iv_pbkdf),
+            ("evp-sha256", k_sha256, iv_sha256),
+            ("evp-md5", k_md5, iv_md5),
+        ]
+    };
+
+    for (label, key, iv) in kdfs {
+        let Some(cipher) = crate::crack::primitives::AesCipher::new(&key) else {
+            continue;
+        };
+        let dec = cipher.decrypt_cbc_no_pad(iv, ct);
+        let Some(plain) = crate::crack::primitives::strip_pkcs7_padding(&dec) else {
+            continue;
+        };
+        if plain.is_empty() {
+            continue;
+        }
+        let known_magic = plain.starts_with(b"\x89PNG\r\n\x1a\n")
+            || plain.starts_with(b"%PDF")
+            || plain.starts_with(b"PK\x03\x04")
+            || plain.starts_with(b"\xFF\xD8\xFF")
+            || plain.starts_with(b"GIF8");
+        if known_magic {
+            return Some((label, plain.to_vec()));
+        }
+        if let Ok(s) = std::str::from_utf8(plain) {
+            let printable = s
+                .bytes()
+                .filter(|&b| (0x20..=0x7E).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
+                .count();
+            let has_flag = !viewpoint_core::strings::find_flags(s).is_empty();
+            if has_flag || (printable * 100 >= plain.len() * 95 && plain.len() >= 4) {
+                return Some((label, plain.to_vec()));
+            }
+        }
+    }
+    None
+}
+
+fn derive_openssl_pbkdf2_sha256(pass: &[u8], salt: &[u8], iters: u32) -> ([u8; 32], [u8; 16]) {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    let mut dk = [0u8; 48];
+    for (block_idx, chunk) in dk.chunks_mut(32).enumerate() {
+        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(pass) else {
+            continue;
+        };
+        mac.update(salt);
+        mac.update(&((block_idx as u32) + 1).to_be_bytes());
+        let mut u = mac.finalize().into_bytes();
+        let mut t = u;
+        for _ in 1..iters {
+            let Ok(mut m) = Hmac::<Sha256>::new_from_slice(pass) else {
+                break;
+            };
+            m.update(&u);
+            u = m.finalize().into_bytes();
+            for (ti, ui) in t.iter_mut().zip(u.iter()) {
+                *ti ^= *ui;
+            }
+        }
+        chunk.copy_from_slice(&t[..chunk.len()]);
+    }
+    let mut key = [0u8; 32];
+    let mut iv = [0u8; 16];
+    key.copy_from_slice(&dk[..32]);
+    iv.copy_from_slice(&dk[32..48]);
+    (key, iv)
+}
+
+fn derive_evp_bytes_to_key_sha256(pass: &[u8], salt: &[u8]) -> ([u8; 32], [u8; 16]) {
+    use sha2::{Digest, Sha256};
+    let mut buf = Vec::with_capacity(64);
+    let mut prev: Vec<u8> = Vec::new();
+    while buf.len() < 48 {
+        let mut h = Sha256::new();
+        if !prev.is_empty() {
+            h.update(&prev);
+        }
+        h.update(pass);
+        h.update(salt);
+        prev = h.finalize().to_vec();
+        buf.extend_from_slice(&prev);
+    }
+    let mut key = [0u8; 32];
+    let mut iv = [0u8; 16];
+    key.copy_from_slice(&buf[..32]);
+    iv.copy_from_slice(&buf[32..48]);
+    (key, iv)
+}
+
+fn derive_evp_bytes_to_key_md5(pass: &[u8], salt: &[u8]) -> ([u8; 32], [u8; 16]) {
+    use md5::{Digest, Md5};
+    let mut buf = Vec::with_capacity(48);
+    let mut prev: Vec<u8> = Vec::new();
+    while buf.len() < 48 {
+        let mut h = Md5::new();
+        if !prev.is_empty() {
+            h.update(&prev);
+        }
+        h.update(pass);
+        h.update(salt);
+        prev = h.finalize().to_vec();
+        buf.extend_from_slice(&prev);
+    }
+    let mut key = [0u8; 32];
+    let mut iv = [0u8; 16];
+    key.copy_from_slice(&buf[..32]);
+    iv.copy_from_slice(&buf[32..48]);
+    (key, iv)
+}
+
+/// Cross-artifact post-processor: when an OpenSSL `Salted__`/`U2FsdGVkX1` blob and a candidate
+/// passphrase finding coexist in the same investigation, attempt verified pure-Rust decryption.
+pub fn auto_decrypt_openssl_salted(
+    artifacts: &mut Vec<viewpoint_core::ArtifactRecord>,
+    findings: &mut Vec<viewpoint_core::Finding>,
+    next_finding_num: &mut usize,
+) {
+    // 1. Collect unique candidate passphrases from secret/credential findings (bounded to 64).
+    let mut passphrases: Vec<String> = Vec::new();
+    for f in findings.iter() {
+        let t = f.title.to_ascii_lowercase();
+        if !t.contains("secret") && !t.contains("credential") && !t.contains("password") {
+            continue;
+        }
+        let ev = f.evidence.trim();
+        // Extract value after common separators like "password: foo", "pass=foo".
+        let mut cands: Vec<&str> = vec![ev];
+        if let Some((_, rhs)) = ev.split_once(':').or_else(|| ev.split_once('=')) {
+            cands.push(rhs.trim());
+        }
+        for raw_c in cands {
+            let cleaned = raw_c.trim_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';')
+            });
+            if (3..=128).contains(&cleaned.len())
+                && !passphrases.iter().any(|p| p == cleaned)
+                && passphrases.len() < 64
+            {
+                passphrases.push(cleaned.to_string());
+            }
+        }
+    }
+    if passphrases.is_empty() {
+        return;
+    }
+
+    // 2. Collect OpenSSL Salted__ blobs from findings/evidence (base64 U2FsdGVkX1...) and raw artifact bytes.
+    let mut blobs: Vec<(viewpoint_core::ArtifactId, String, Vec<u8>)> = Vec::new();
+    for f in findings.iter() {
+        if let Some(pos) = f.evidence.find("U2FsdGVkX1") {
+            let tok: String = f.evidence[pos..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+                .take(4096)
+                .collect();
+            if tok.len() >= 44
+                && let Ok(raw) = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    tok.as_bytes(),
+                )
+                && raw.len() >= 32
+                && raw.starts_with(b"Salted__")
+                && !blobs.iter().any(|(_, _, b)| b == &raw)
+            {
+                let parent_name = artifacts
+                    .iter()
+                    .find(|a| a.id == f.artifact_id)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| f.artifact_id.0.clone());
+                blobs.push((f.artifact_id.clone(), parent_name, raw));
+            }
+        }
+    }
+    for a in artifacts.iter() {
+        if let Some(bytes) = &a.retained_bytes {
+            if bytes.len() >= 32
+                && bytes.starts_with(b"Salted__")
+                && !blobs.iter().any(|(_, _, b)| b == bytes)
+            {
+                blobs.push((a.id.clone(), a.name.clone(), bytes.clone()));
+            } else if let Ok(s) = std::str::from_utf8(&bytes[..bytes.len().min(8192)])
+                && let Some(pos) = s.find("U2FsdGVkX1")
+            {
+                let tok: String = s[pos..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+                    .take(4096)
+                    .collect();
+                if tok.len() >= 44
+                    && let Ok(raw) = base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        tok.as_bytes(),
+                    )
+                    && raw.len() >= 32
+                    && raw.starts_with(b"Salted__")
+                    && !blobs.iter().any(|(_, _, b)| b == &raw)
+                {
+                    blobs.push((a.id.clone(), a.name.clone(), raw));
+                }
+            }
+        }
+    }
+
+    // 3. Try verified decryption for each (blob, passphrase) pair.
+    let mut new_records = Vec::new();
+    let mut new_findings = Vec::new();
+    for (parent_id, parent_name, raw_blob) in blobs {
+        for pw in &passphrases {
+            if let Some((kdf, plain)) = decrypt_openssl_salted(&raw_blob, pw.as_bytes()) {
+                let child_id = viewpoint_core::ArtifactId(format!(
+                    "A{:04}",
+                    artifacts.len() + new_records.len() + 1
+                ));
+                let child_name = format!("{parent_name}.openssl_decrypted");
+                let text_preview = std::str::from_utf8(&plain)
+                    .ok()
+                    .map(|s| s.chars().take(512).collect::<String>());
+                let evidence_str = text_preview
+                    .as_deref()
+                    .unwrap_or("<binary decrypted payload>")
+                    .chars()
+                    .take(160)
+                    .collect::<String>();
+
+                let fid = format!("F{:04}", *next_finding_num);
+                *next_finding_num += 1;
+                new_findings.push(viewpoint_core::Finding {
+                    id: fid,
+                    artifact_id: child_id.clone(),
+                    analyzer: "crypto".to_string(),
+                    title: format!("OpenSSL Salted__ payload decrypted ({kdf})"),
+                    category: "crypto".to_string(),
+                    severity: Severity::High,
+                    confidence: Confidence::Confirmed,
+                    status: EvidenceStatus::Extracted,
+                    description: format!(
+                        "Decrypted OpenSSL AES-256-CBC payload from {parent_name} using {kdf} and in-file candidate passphrase '{pw}'."
+                    ),
+                    evidence: evidence_str,
+                    offset: Some(0),
+                    extraction_ref: Some(child_id.clone()),
+                });
+
+                if let Some(txt) = &text_preview {
+                    for flag in viewpoint_core::strings::find_flags(txt) {
+                        let ffid = format!("F{:04}", *next_finding_num);
+                        *next_finding_num += 1;
+                        new_findings.push(viewpoint_core::Finding {
+                            id: ffid,
+                            artifact_id: child_id.clone(),
+                            analyzer: "crypto".to_string(),
+                            title: "Flag-like token detected".to_string(),
+                            category: "indicator".to_string(),
+                            severity: Severity::Info,
+                            confidence: Confidence::High,
+                            status: EvidenceStatus::Extracted,
+                            description:
+                                "Matched a flag-like token inside decrypted OpenSSL payload."
+                                    .to_string(),
+                            evidence: flag,
+                            offset: None,
+                            extraction_ref: None,
+                        });
+                    }
+                }
+
+                let hashes = viewpoint_core::hash::compute_hashes(&plain);
+                let identification = viewpoint_core::identify::identify(&plain, &child_name);
+                let entropy = viewpoint_core::entropy::entropy_profile(&plain);
+                new_records.push(viewpoint_core::ArtifactRecord {
+                    id: child_id,
+                    parent_id: Some(parent_id),
+                    name: child_name,
+                    origin_path: None,
+                    size: plain.len() as u64,
+                    depth: 1,
+                    hashes,
+                    identification,
+                    entropy,
+                    transformation_chain: vec![TransformationStep {
+                        method: format!("openssl_{kdf}"),
+                        detail: format!("AES-256-CBC decrypted with passphrase '{pw}'"),
+                        offset: Some(0),
+                        length: Some(raw_blob.len() as u64),
+                    }],
+                    metadata: Vec::new(),
+                    structure: Vec::new(),
+                    strings_count: 0,
+                    sample_strings: Vec::new(),
+                    indicators: Vec::new(),
+                    text_preview,
+                    retained_bytes: Some(plain),
+                });
+                break;
+            }
+        }
+    }
+    artifacts.extend(new_records);
+    findings.extend(new_findings);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,5 +1177,13 @@ mod tests {
                 .iter()
                 .any(|f| f.title.contains("Base64 OpenSSL salted"))
         );
+    }
+
+    #[test]
+    fn rejects_wrong_passphrase_for_openssl_salted() {
+        let mut raw = b"Salted__\x01\x02\x03\x04\x05\x06\x07\x08".to_vec();
+        raw.extend_from_slice(&[0x55; 32]);
+        assert!(decrypt_openssl_salted(&raw, b"wrongpass").is_none());
+        assert!(decrypt_openssl_salted(b"too_short", b"pw").is_none());
     }
 }

@@ -80,15 +80,30 @@ struct QueuedItem {
     chain: Vec<TransformationStep>,
 }
 
+/// Optional post-pass executed on the assembled artifact/finding lists before finalizing verdict/summary.
+pub type PostProcessor =
+    Box<dyn Fn(&mut Vec<ArtifactRecord>, &mut Vec<Finding>, &mut usize) + Send + Sync>;
+
 /// The recursive VIEWPOINT investigation engine.
 pub struct Engine {
     registry: AnalyzerRegistry,
+    post_processors: Vec<PostProcessor>,
 }
 
 impl Engine {
     #[must_use]
     pub fn new(registry: AnalyzerRegistry) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            post_processors: Vec::new(),
+        }
+    }
+
+    /// Attach a cross-artifact post-processor executed after recursive extraction finishes.
+    #[must_use]
+    pub fn with_post_processor(mut self, pp: PostProcessor) -> Self {
+        self.post_processors.push(pp);
+        self
     }
 
     #[must_use]
@@ -655,6 +670,11 @@ impl Engine {
                 record.retained_bytes = Some(item.data);
             }
             artifacts.push(record);
+        }
+
+        // Run registered cross-artifact post-processors (e.g., OpenSSL Salted__ auto-decrypt).
+        for pp in &self.post_processors {
+            pp(&mut artifacts, &mut findings, &mut next_finding_num);
         }
 
         // Correlate, deduplicate, and rank findings (confirmed facts & high severity first).

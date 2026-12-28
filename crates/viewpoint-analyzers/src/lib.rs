@@ -26,6 +26,7 @@ pub mod png;
 pub mod puzzle;
 pub mod script;
 pub mod sqlite;
+pub mod sstv;
 pub mod yara_rules;
 mod zip_aes;
 
@@ -61,4 +62,5 @@ pub fn default_registry() -> AnalyzerRegistry {
 #[must_use]
 pub fn default_engine() -> Engine {
     Engine::new(default_registry())
+        .with_post_processor(Box::new(crypto::auto_decrypt_openssl_salted))
 }
