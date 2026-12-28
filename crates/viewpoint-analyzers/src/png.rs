@@ -759,7 +759,7 @@ fn inspect_lsb(
                         None
                     };
                 let candidate = extracted_slice.or_else(|| {
-                    // Also check for non-NUL-terminated flag prefixes right at offset 0.
+                    // Also check for non-NUL-terminated flag prefixes or valid Base64 payloads right at offset 0.
                     let printable_prefix = lsb_bytes
                         .iter()
                         .take_while(|&&b| (0x20..=0x7e).contains(&b))
@@ -768,6 +768,38 @@ fn inspect_lsb(
                         let s = String::from_utf8_lossy(&lsb_bytes[..printable_prefix]);
                         if !viewpoint_core::strings::find_flags(&s).is_empty() {
                             return Some(&lsb_bytes[..printable_prefix]);
+                        }
+                        // Check for repeating/unterminated Base64 block decoding to clean ASCII.
+                        let b64_len = lsb_bytes[..printable_prefix]
+                            .iter()
+                            .take_while(|&&b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+                            })
+                            .count();
+                        if b64_len >= 16 {
+                            let end = lsb_bytes[..b64_len]
+                                .iter()
+                                .position(|&b| b == b'=')
+                                .map(|p| {
+                                    if p + 1 < b64_len && lsb_bytes[p + 1] == b'=' {
+                                        p + 2
+                                    } else {
+                                        p + 1
+                                    }
+                                })
+                                .unwrap_or((b64_len / 4) * 4);
+                            if end >= 16
+                                && let Ok(dec) = base64::Engine::decode(
+                                    &base64::engine::general_purpose::STANDARD,
+                                    &lsb_bytes[..end],
+                                )
+                                && dec.len() >= 8
+                                && dec.iter().all(|&b| {
+                                    (0x20..=0x7e).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t')
+                                })
+                            {
+                                return Some(&lsb_bytes[..end]);
+                            }
                         }
                     }
                     None

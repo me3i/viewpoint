@@ -98,3 +98,35 @@ Cloned verified, benign public repositories into gitignored `testdata/external/`
 4. **Live blockchain lookup** (`dfir_to_the_moon`): requires querying Bitcoin `OP_RETURN` transactions online.
 5. **Bespoke human word puzzles** (`dfir_sequence`): Fibonacci-indexed JSON key acrostic (`FLAG{LANGUAGE}`).
 6. **Disguised raw MBR/FAT disk image + NTFS ADS** (`dfir_hidden_dll`): `winsock32.dll` is actually a 10 MB x86 MBR/disk image; original NTFS Alternate Data Stream is not stored inside standard `.zip`.
+
+---
+
+## Round 4 — 184-File Verified External CTF Mega-Corpus (`Nero265-CTF`, `trailofbits-ctf`, `akash-pawar-CTF`, plus Rounds 2–3)
+
+### Parallel Benchmark Harness Result
+- **Corpus size:** **184 real benign files** across `.png` (76), `.txt` (31), `.jpg/.jpeg` (29), `.zip` (15), `.pdf` (12), `.pcap/.pcapng` (8), `.wav` (7), `.svg` (2), `.pptx` (1), `.tar` (1), `.eml` (1), `.gz` (1).
+- **Speed & stability:** **184 files scanned in `4.2s` (8 workers)**, **`0` crashes, `0` panics, `0` timeouts, `0` parse errors**.
+
+### Round 4 Fix Implemented
+- **Non-NUL-terminated Base64 payloads in PNG LSB bit planes** (`crates/viewpoint-analyzers/src/png.rs`):
+  - When a PNG bit plane (`rgb`, `all`/RGBA, `r`, `g`, `b`, MSB/LSB-first) starts with a repeating/unterminated Base64 string (`>= 16` chars) that decodes to clean printable ASCII (`>= 8` bytes), extract the first complete Base64 block so the engine's automatic `decode.rs` Base64 stage decodes it recursively into the final payload/flag.
+
+### Round 4 Exact Flag Hits (12 + 1 typo-in-README = 13 real flags recovered)
+- `Nero265-CTF/picoCTF/Forensics/red/red.png` → **`picoCTF{r3d_1s_th3_ult1m4t3_cur3_f0r_54dn355_}`** (**NEW in Round 4**: RGBA LSB → Base64 → flag)
+- `Nero265-CTF/picoCTF/Forensics/st3g0/pico.flag.png` → **`picoCTF{7h3r3_15_n0_5p00n_a1062667}`** (**auto-solved**)
+- `PicoCTF-2022/Forensics/St3g0/pico.flag.png` → **`picoCTF{7h3r3_15_n0_5p00n_96ae0ac1}`** (**auto-solved**)
+- `Nero265-CTF/picoCTF/General-Skills/blame-game/challenge.zip` → **`picoCTF{@sk_th3_1nt3rn_d2d29f22}`** (**auto-solved**)
+- `Nero265-CTF/picoCTF/General-Skills/collaborative-development/flag.txt` → **`picoCTF{t3@mw0rk_m@k3s_th3_dr3@m_w0rk_7ffa0077}`**
+- `Nero265-CTF/picoCTF/Forensics/m00nwalk2/steganopayload12154.txt` → **`picoCTF{the_answer_lies_hidden_in_plain_sight}`**
+- `ctf-dfir-steganography/_unpacked/intercepted/intercepted/ctf/intercepted.txt` → **`flag{something_is_about_to_happen}`**
+- `picoCTF-2019-writeup/Forensics/Glory of the Garden/garden.jpg` → **`picoCTF{more_than_m33ts_the_3y3f20F5be9}`**
+- `picoCTF-2019-writeup/Forensics/So Meta/pico_img.png` → **`picoCTF{s0_m3ta_dc38ce45}`**
+- `picoCTF-2019-writeup/Forensics/What Lies Within/buildings.png` → **`picoCTF{h1d1ng_1n_th3_b1t5}`**
+- `picoCTF-2019-writeup/Forensics/WhitePages/whitepages.txt` → **`picoCTF{not_all_spaces_are_created_equal_3bf40b869ee984866e67f3057f006a92}`**
+- `picoCTF-2019-writeup/Forensics/shark on wire 1/capture.pcap` → **`picoCTF{StaT31355_636f6e6e}`**
+- `picoCTF-2019-writeup/Forensics/shark on wire 2/capture.pcap` → **`picoCTF{p1LLf3r3d_data_v1a_st3g0}`** (writeup README typo: `p1LLf3r3data`)
+
+### Honest Note on 100% Accuracy
+True 100% accuracy on every file in the wild is not achievable by any offline static tool because the 184-file corpus also includes:
+- Writeup screenshot PNGs (e.g., `guest-insufficient-privileges.png`, `stegonline-blue-lsb.png`) where the flag is only in the neighboring README text, not inside the file.
+- Challenges requiring online services (Bitcoin `OP_RETURN`), multi-request HTTP exfil reassembly + key guessing (`rogue_tower.pcap`), RSA math scripts (`NSA Backdoor`, `Sum-O-Primes`, `Very Smooth`), binary exploitation (`buffer overflow 3`), SSTV demodulation + OCR (`m00nwalk`), or passphrase-keyed `steghide 0.5.1`.
