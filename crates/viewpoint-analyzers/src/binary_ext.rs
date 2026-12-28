@@ -430,6 +430,68 @@ fn analyze_macho_thin(data: &[u8], base_off: u64, out: &mut AnalyzerOutput) {
                     });
                 }
             }
+            0x2A => {
+                // LC_SOURCE_VERSION
+                if cmd_slice.len() >= 16 {
+                    let ver = read_u64(cmd_slice, 8, le).unwrap_or(0);
+                    let a = (ver >> 40) & 0xFF_FFFF;
+                    let b = (ver >> 30) & 0x3FF;
+                    let c = (ver >> 20) & 0x3FF;
+                    let d = (ver >> 10) & 0x3FF;
+                    let e = ver & 0x3FF;
+                    out.metadata.push(MetadataEntry {
+                        group: "macho".to_string(),
+                        key: "source_version".to_string(),
+                        value: format!("{a}.{b}.{c}.{d}.{e}"),
+                        offset: Some(base_off + off as u64 + 8),
+                    });
+                }
+            }
+            0x32 => {
+                // LC_BUILD_VERSION
+                if cmd_slice.len() >= 24 {
+                    let platform = read_u32(cmd_slice, 8, le).unwrap_or(0);
+                    let minos = read_u32(cmd_slice, 12, le).unwrap_or(0);
+                    let sdk = read_u32(cmd_slice, 16, le).unwrap_or(0);
+                    let plat_name = match platform {
+                        1 => "macOS",
+                        2 => "iOS",
+                        3 => "tvOS",
+                        4 => "watchOS",
+                        5 => "bridgeOS",
+                        6 => "Mac Catalyst",
+                        7 => "iOS Simulator",
+                        _ => "Other",
+                    };
+                    let fmt_ver = |v: u32| format!("{}.{}.{}", v >> 16, (v >> 8) & 0xFF, v & 0xFF);
+                    out.metadata.push(MetadataEntry {
+                        group: "macho".to_string(),
+                        key: "build_version".to_string(),
+                        value: format!("{plat_name} minos={} sdk={}", fmt_ver(minos), fmt_ver(sdk)),
+                        offset: Some(base_off + off as u64 + 8),
+                    });
+                }
+            }
+            0x24 | 0x25 | 0x2F | 0x30 => {
+                // LC_VERSION_MIN_{MACOSX,IPHONEOS,TVOS,WATCHOS}
+                if cmd_slice.len() >= 16 {
+                    let ver = read_u32(cmd_slice, 8, le).unwrap_or(0);
+                    let sdk = read_u32(cmd_slice, 12, le).unwrap_or(0);
+                    let os = match cmd {
+                        0x24 => "macOS",
+                        0x25 => "iOS",
+                        0x2F => "tvOS",
+                        _ => "watchOS",
+                    };
+                    let fmt_ver = |v: u32| format!("{}.{}.{}", v >> 16, (v >> 8) & 0xFF, v & 0xFF);
+                    out.metadata.push(MetadataEntry {
+                        group: "macho".to_string(),
+                        key: "version_min".to_string(),
+                        value: format!("{os} min={} sdk={}", fmt_ver(ver), fmt_ver(sdk)),
+                        offset: Some(base_off + off as u64 + 8),
+                    });
+                }
+            }
             0x21 | 0x2C => {
                 // LC_ENCRYPTION_INFO / LC_ENCRYPTION_INFO_64
                 if cmd_slice.len() >= 20 {
