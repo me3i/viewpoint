@@ -92,6 +92,8 @@ fn analyze_wav(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
     let mut pos = 12usize;
     let mut byte_rate = 0u32;
     let mut data_size = 0u32;
+    let mut fmt_info: Option<(u16, u16, u32, u16)> = None;
+    let mut data_span: Option<(usize, usize)> = None;
     let mut chunks = 0usize;
 
     while pos + 8 <= container_end && chunks < MAX_CHUNKS {
@@ -109,6 +111,7 @@ fn analyze_wav(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
             let sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
             byte_rate = u32::from_le_bytes([fmt[8], fmt[9], fmt[10], fmt[11]]);
             let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+            fmt_info = Some((audio_fmt, channels, sample_rate, bits));
             let fmt_name = match audio_fmt {
                 1 => "PCM",
                 3 => "IEEE Float",
@@ -126,6 +129,7 @@ fn analyze_wav(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
             });
         } else if id == b"data" {
             data_size = size as u32;
+            data_span = Some((payload_start, payload_end));
         } else if id == b"LIST" && payload_end - payload_start >= 4 {
             let list_type = &data[payload_start..payload_start + 4];
             if list_type == b"INFO" {
@@ -161,6 +165,23 @@ fn analyze_wav(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
             value: format!("{secs:.2}s"),
             offset: None,
         });
+    }
+
+    if let (Some((audio_fmt, channels, sample_rate, bits)), Some((ds, de))) = (fmt_info, data_span)
+        && de > ds
+    {
+        crate::audio_forensics::analyze_pcm_wav(
+            &data[ds..de],
+            ds,
+            root_name,
+            crate::audio_forensics::PcmFormat {
+                audio_fmt,
+                channels,
+                sample_rate,
+                bits_per_sample: bits,
+            },
+            out,
+        );
     }
 
     check_riff_trailing(data, riff_size, root_name, "wav_trailing", out);

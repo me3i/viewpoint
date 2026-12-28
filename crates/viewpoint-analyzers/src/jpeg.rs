@@ -336,6 +336,8 @@ impl Analyzer for JpegAnalyzer {
             }
         }
 
+        crate::jpeg_forensics::analyze_jpeg_forensics(data, ctx.name, &mut out);
+
         out
     }
 }

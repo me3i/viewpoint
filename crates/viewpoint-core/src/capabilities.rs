@@ -102,7 +102,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         group: CapabilityGroup::Images,
         format: "JPEG",
         level: SupportLevel::Full,
-        notes: "Segments, EXIF, XMP, comments, scan framing, and trailing data.",
+        notes: "Segments, EXIF, XMP, comments, unusual APP3-APP15 extraction, DQT quality estimate, baseline DCT stats/PoV chi-square, JSteg LSB probe, scan framing, and trailing data.",
     },
     CapabilityEntry {
         group: CapabilityGroup::Images,
@@ -306,7 +306,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         group: CapabilityGroup::Media,
         format: "WAV / AVI",
         level: SupportLevel::Partial,
-        notes: "RIFF chunks and trailing data extraction; WAV proven on Tika sample, AVI not yet verified on an external sample.",
+        notes: "RIFF chunks, trailing data, and WAV PCM forensics (LSB probe, DTMF, Morse, ASCII spectrogram extraction); AVI not yet verified on an external sample.",
     },
     CapabilityEntry {
         group: CapabilityGroup::Media,

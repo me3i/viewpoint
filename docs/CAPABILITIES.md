@@ -13,7 +13,7 @@ Support levels:
 | Format | Support | Notes |
 |---|---|---|
 | PNG | `FULL` | Chunks, metadata, zlib text, ICC/EXIF, CRC checks, and LSB extraction. |
-| JPEG | `FULL` | Segments, EXIF, XMP, comments, scan framing, and trailing data. |
+| JPEG | `FULL` | Segments, EXIF, XMP, comments, unusual APP3-APP15 extraction, DQT quality estimate, baseline DCT stats/PoV chi-square, JSteg LSB probe, scan framing, and trailing data. |
 | GIF | `FULL` | Header, comments, and trailing data carving. |
 | BMP | `FULL` | Header, LSB extraction, and trailing data. |
 | TIFF | `FULL` | Header, byte order, and LSB extraction. |
@@ -76,7 +76,7 @@ Support levels:
 
 | Format | Support | Notes |
 |---|---|---|
-| WAV / AVI | `PARTIAL` | RIFF chunks and trailing data extraction; WAV proven on Tika sample, AVI not yet verified on an external sample. |
+| WAV / AVI | `PARTIAL` | RIFF chunks, trailing data, and WAV PCM forensics (LSB probe, DTMF, Morse, ASCII spectrogram extraction); AVI not yet verified on an external sample. |
 | FLAC / OGG / MP3 | `PARTIAL` | Headers, ID3/Vorbis metadata, and framing; no audio decoding. |
 | MP4 / MOV / M4A | `PARTIAL` | ISOBMFF boxes and trailing data; no video or audio decoding. |
 | MKV / WebM | `PARTIAL` | EBML container structure; no video or audio decoding. |

@@ -4,6 +4,7 @@
 
 pub mod archive;
 pub mod archive_ext;
+pub mod audio_forensics;
 pub mod binary;
 pub mod binary_ext;
 pub mod crack;
@@ -14,6 +15,7 @@ pub mod document;
 pub mod eml;
 pub mod image_ext;
 pub mod jpeg;
+pub mod jpeg_forensics;
 pub mod lnk;
 pub mod media;
 pub mod network;
