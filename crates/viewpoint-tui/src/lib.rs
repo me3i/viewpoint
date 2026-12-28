@@ -57,6 +57,7 @@ pub enum Tab {
     Findings,
     Hex,
     Report,
+    Spectrogram,
     Crack,
 }
 
@@ -104,8 +105,22 @@ impl Tab {
             Tab::Findings => "FINDINGS",
             Tab::Hex => "HEX",
             Tab::Report => "REPORT",
+            Tab::Spectrogram => "SPECTROGRAM",
             Tab::Crack => "CRACK",
         }
+    }
+
+    /// Return visible tabs for the current report state.
+    #[must_use]
+    pub fn visible_for(has_spec: bool, has_crack: bool) -> Vec<Tab> {
+        let mut tabs = Self::ALL.to_vec();
+        if has_spec {
+            tabs.push(Tab::Spectrogram);
+        }
+        if has_crack {
+            tabs.push(Tab::Crack);
+        }
+        tabs
     }
 
     fn index(self, has_crack: bool) -> usize {
@@ -729,13 +744,17 @@ impl App {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('9')
-                if self.crack.is_some()
+                if (self.crack.is_some() || self.has_spectrogram())
                     && matches!(self.screen, Screen::Home | Screen::Investigation) =>
             {
                 self.search_query.clear();
                 self.scroll = 0;
                 self.screen = Screen::Investigation;
-                self.tab = Tab::Crack;
+                self.tab = if self.has_spectrogram() {
+                    Tab::Spectrogram
+                } else {
+                    Tab::Crack
+                };
             }
             KeyCode::Char('e')
                 if self.screen == Screen::Investigation
@@ -906,14 +925,27 @@ impl App {
         }
     }
 
+    fn has_spectrogram(&self) -> bool {
+        self.report.as_ref().is_some_and(|r| {
+            r.artifacts.iter().any(|a| {
+                a.name.ends_with(".spectrogram.txt")
+                    || a.transformation_chain
+                        .iter()
+                        .any(|s| s.method == "wav_spectrogram")
+            })
+        })
+    }
+
     fn handle_inv_key(&mut self, code: KeyCode) {
+        let tabs = Tab::visible_for(self.has_spectrogram(), self.crack.is_some());
+        let idx = tabs.iter().position(|&t| t == self.tab).unwrap_or(0);
         match code {
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
-                self.tab = self.tab.next(self.crack.is_some());
+                self.tab = tabs[(idx + 1) % tabs.len()];
                 self.scroll = 0;
             }
             KeyCode::BackTab | KeyCode::Left => {
-                self.tab = self.tab.prev(self.crack.is_some());
+                self.tab = tabs[(idx + tabs.len() - 1) % tabs.len()];
                 self.scroll = 0;
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -1719,14 +1751,19 @@ impl App {
             .split(area);
 
         let has_crack = self.crack.is_some();
-        let visible_tabs = Tab::visible(has_crack);
-        let compact_tabs = if has_crack {
-            area.width < 94
+        let has_spec = self.has_spectrogram();
+        let visible_tabs = Tab::visible_for(has_spec, has_crack);
+        let tab_idx = visible_tabs
+            .iter()
+            .position(|&t| t == self.tab)
+            .unwrap_or(0);
+        let compact_tabs = if visible_tabs.len() > 8 {
+            area.width < 104
         } else {
             area.width < 88
         };
-        let numeric_tabs = if has_crack {
-            area.width < 66
+        let numeric_tabs = if visible_tabs.len() > 8 {
+            area.width < 70
         } else {
             area.width < 52
         };
@@ -1746,6 +1783,7 @@ impl App {
                         Tab::Findings => "FIND",
                         Tab::Hex => "HEX",
                         Tab::Report => "RPT",
+                        Tab::Spectrogram => "SPEC",
                         Tab::Crack => "CRACK",
                     }
                     .to_string()
@@ -1755,19 +1793,23 @@ impl App {
                 Line::from(label)
             })
             .collect();
+        let max_num = visible_tabs.len();
         let tabs_title = if has_crack {
             if area.width < 52 {
-                format!(" {} (1-9) ", self.tab.title())
+                format!(" {} (1-{max_num}) ", self.tab.title())
             } else {
-                " Tabs: 1-8 Inspect | 9 CRACK (Tab / Left-Right) ".to_string()
+                format!(
+                    " Tabs: 1-{} Inspect | {max_num} CRACK (Tab / Left-Right) ",
+                    max_num - 1
+                )
             }
         } else if area.width < 52 {
-            format!(" {} (1-8) ", self.tab.title())
+            format!(" {} (1-{max_num}) ", self.tab.title())
         } else {
-            " Tabs (1-8 / Tab) ".to_string()
+            format!(" Tabs (1-{max_num} / Tab) ")
         };
         let tabs = Tabs::new(titles)
-            .select(self.tab.index(has_crack))
+            .select(tab_idx)
             .block(self.rounded_block(Span::styled(tabs_title, self.accent_style())))
             .style(self.text_style())
             .highlight_style(self.highlight_style());
@@ -2382,6 +2424,65 @@ impl App {
                     )));
                 }
             }
+            Tab::Spectrogram => {
+                let spec_arts: Vec<&ArtifactRecord> = report
+                    .artifacts
+                    .iter()
+                    .filter(|a| {
+                        a.name.ends_with(".spectrogram.txt")
+                            || a.transformation_chain
+                                .iter()
+                                .any(|s| s.method == "wav_spectrogram")
+                    })
+                    .collect();
+                if spec_arts.is_empty() {
+                    out.push(Line::from(Span::styled(
+                        "  [i] No decoded spectrogram artifact in this investigation.",
+                        self.dim_style(),
+                    )));
+                } else {
+                    out.push(Line::from(Span::styled(
+                        "  [WAV SPECTROGRAM] Decoded time-frequency pattern",
+                        self.accent_style(),
+                    )));
+                    out.push(Line::from(""));
+                    for art in spec_arts {
+                        out.push(Line::from(Span::styled(
+                            format!(
+                                "  Artifact: {} ({}, {} bytes)",
+                                art.name, art.id.0, art.size
+                            ),
+                            self.dim_style(),
+                        )));
+                        let content = art
+                            .retained_bytes
+                            .as_deref()
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .or_else(|| art.text_preview.clone())
+                            .unwrap_or_default();
+                        for raw_line in content.lines() {
+                            if raw_line.starts_with("---") {
+                                out.push(Line::from(Span::styled(
+                                    format!("  {raw_line}"),
+                                    self.accent_style(),
+                                )));
+                            } else if let Some((axis, grid)) = raw_line.split_once('|') {
+                                let spans = vec![
+                                    Span::styled(format!("  {axis}|"), self.dim_style()),
+                                    Span::styled(grid.to_string(), self.highlight_style()),
+                                ];
+                                out.push(Line::from(spans));
+                            } else {
+                                out.push(Line::from(Span::styled(
+                                    format!("  {raw_line}"),
+                                    self.text_style(),
+                                )));
+                            }
+                        }
+                        out.push(Line::from(""));
+                    }
+                }
+            }
             Tab::Crack => {}
         }
         out
@@ -2862,6 +2963,47 @@ mod tests {
                 !app.status_dirty,
                 "navigation key should clear status_dirty"
             );
+        }
+    }
+
+    #[test]
+    fn spectrogram_tab_appears_and_renders_pattern() {
+        let engine = viewpoint_analyzers::default_engine();
+        let mut report = engine.investigate_bytes(
+            "secret.wav",
+            None,
+            b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xAC\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00".to_vec(),
+            InvestigationMode::Deep,
+            None,
+            None,
+        );
+        let mut spec_art = report.artifacts[0].clone();
+        spec_art.id = viewpoint_core::ArtifactId("A0002".to_string());
+        spec_art.name = "secret.wav.spectrogram.txt".to_string();
+        spec_art.text_preview = Some("--- Row 1 ---\n3500 Hz |  ####\n3100 Hz | #\n".to_string());
+        spec_art.retained_bytes = Some(b"--- Row 1 ---\n3500 Hz |  ####\n3100 Hz | #\n".to_vec());
+        spec_art
+            .transformation_chain
+            .push(viewpoint_core::TransformationStep {
+                method: "wav_spectrogram".to_string(),
+                detail: "ASCII spectrogram".to_string(),
+                offset: Some(44),
+                length: Some(40),
+            });
+        report.artifacts.push(spec_art);
+
+        for &(w, h) in &[(80u16, 24u16), (120, 30), (200, 40)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            let mut app = App::new(None, InvestigationMode::Deep);
+            app.load_report(report.clone());
+            assert!(app.has_spectrogram());
+            app.handle_key_event(KeyEvent::from(KeyCode::Char('9')));
+            assert_eq!(app.tab, Tab::Spectrogram);
+            terminal.draw(|f| app.render(f)).expect("draw spectrogram");
+            let txt = buffer_text(&terminal);
+            assert!(txt.contains("3500 Hz"), "axis missing at {w}x{h}: {txt}");
+            assert!(txt.contains("####"), "pattern missing at {w}x{h}: {txt}");
         }
     }
 }

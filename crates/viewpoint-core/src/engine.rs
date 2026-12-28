@@ -658,6 +658,7 @@ impl Engine {
         }
 
         // Correlate, deduplicate, and rank findings (confirmed facts & high severity first).
+        correlate_cross_artifact_drops(&artifacts, &mut findings, &mut next_finding_num);
         deduplicate_and_rank_findings(&artifacts, &mut findings);
         let summary = build_summary(&artifacts, &findings, &unresolved, &limits_hit);
 
@@ -691,6 +692,92 @@ impl Engine {
             stats,
         }
     }
+}
+
+fn correlate_cross_artifact_drops(
+    artifacts: &[ArtifactRecord],
+    findings: &mut Vec<Finding>,
+    next_finding_num: &mut usize,
+) {
+    // Map artifact id -> highest finding severity on that artifact (excluding correlation findings).
+    let mut max_sev: std::collections::HashMap<&str, Severity> = std::collections::HashMap::new();
+    for f in findings.iter() {
+        if f.category == "correlation" {
+            continue;
+        }
+        let entry = max_sev
+            .entry(f.artifact_id.0.as_str())
+            .or_insert(f.severity);
+        if f.severity > *entry {
+            *entry = f.severity;
+        }
+    }
+
+    let mut emitted = std::collections::HashSet::new();
+    let mut added = Vec::new();
+    for child in artifacts {
+        let Some(parent_id) = child.parent_id.as_ref() else {
+            continue;
+        };
+        let is_exec_or_script = matches!(
+            child.identification.primary.category,
+            FormatCategory::Executable | FormatCategory::Code
+        ) || {
+            let nl = child.name.to_ascii_lowercase();
+            [".exe", ".dll", ".elf", ".ps1", ".sh", ".bat", ".vbs", ".js"]
+                .iter()
+                .any(|ext| nl.ends_with(ext))
+        };
+        if !is_exec_or_script {
+            continue;
+        }
+        let Some(&child_sev) = max_sev.get(child.id.0.as_str()) else {
+            continue;
+        };
+        let Some(&parent_sev) = max_sev.get(parent_id.0.as_str()) else {
+            continue;
+        };
+        if child_sev < Severity::Medium || parent_sev < Severity::Low {
+            continue;
+        }
+        let Some(parent) = artifacts.iter().find(|a| &a.id == parent_id) else {
+            continue;
+        };
+        if !emitted.insert((parent_id.0.clone(), child.id.0.clone())) {
+            continue;
+        }
+        let combined_sev = if child_sev >= Severity::High || parent_sev >= Severity::High {
+            Severity::Critical
+        } else {
+            Severity::High
+        };
+        let id = format!("F{:04}", *next_finding_num);
+        *next_finding_num += 1;
+        added.push(Finding {
+            id,
+            artifact_id: parent_id.clone(),
+            title: format!(
+                "Cross-artifact drop-and-flag chain: {} -> {}",
+                parent.name, child.name
+            ),
+            category: "correlation".to_string(),
+            severity: combined_sev,
+            confidence: Confidence::High,
+            status: EvidenceStatus::Confirmed,
+            description: format!(
+                "Artifact {} ('{}', max severity {}) dropped/extracted executable or script {} ('{}', max severity {}).",
+                parent.id.0, parent.name, parent_sev, child.id.0, child.name, child_sev
+            ),
+            evidence: format!(
+                "parent={} ({}), child={} ({})",
+                parent.id.0, parent.name, child.id.0, child.name
+            ),
+            offset: child.transformation_chain.last().and_then(|s| s.offset),
+            extraction_ref: Some(child.id.clone()),
+            analyzer: "correlator".to_string(),
+        });
+    }
+    findings.extend(added);
 }
 
 fn push_unique(vec: &mut Vec<String>, item: String) {

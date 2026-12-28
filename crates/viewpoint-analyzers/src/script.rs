@@ -79,6 +79,50 @@ static USERADD_PASS_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid USERADD_PASS_RE")
 });
 
+static LOLBIN_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    let raw: &[(&str, &str)] = &[
+        (
+            "certutil urlcache/decode/encode abuse",
+            r#"(?i)\bcertutil(?:\.exe)?\b[^\r\n]{0,180}(?:-urlcache\b|-decode\b|-encode\b)"#,
+        ),
+        (
+            "bitsadmin transfer/job abuse",
+            r#"(?i)\bbitsadmin(?:\.exe)?\b[^\r\n]{0,180}(?:/transfer\b|/create\b|/addfile\b)"#,
+        ),
+        (
+            "mshta remote/script execution",
+            r#"(?i)\bmshta(?:\.exe)?\b[^\r\n]{0,180}(?:https?://|vbscript:|javascript:)"#,
+        ),
+        (
+            "regsvr32 scrobj/remote COM scriptlet",
+            r#"(?i)\bregsvr32(?:\.exe)?\b[^\r\n]{0,180}(?:/i:https?://|\bscrobj\.dll\b|/s\s+/u\b)"#,
+        ),
+        (
+            "rundll32 script/remote execution",
+            r#"(?i)\brundll32(?:\.exe)?\b[^\r\n]{0,180}(?:javascript:|url\.dll,FileProtocolHandler|https?://|\\\\[^\s]+\\)"#,
+        ),
+        (
+            "wmic remote/process execution",
+            r#"(?i)\bwmic(?:\.exe)?\b[^\r\n]{0,180}(?:\bprocess\s+call\s+create\b|/node:)"#,
+        ),
+        (
+            "msiexec remote package install",
+            r#"(?i)\bmsiexec(?:\.exe)?\b[^\r\n]{0,180}/i\s+['"]?https?://"#,
+        ),
+        (
+            "schtasks persistence task creation",
+            r#"(?i)\bschtasks(?:\.exe)?\b[^\r\n]{0,180}/create\b[^\r\n]{0,180}/tr\b"#,
+        ),
+        (
+            "sc service creation/reconfiguration",
+            r#"(?i)\bsc(?:\.exe)?\s+(?:create|config)\b[^\r\n]{0,180}\bbinpath="#,
+        ),
+    ];
+    raw.iter()
+        .filter_map(|&(label, pat)| Regex::new(pat).ok().map(|re| (label, re)))
+        .collect()
+});
+
 static DOWNLOAD_AND_RUN_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     let raw: &[(&str, &str)] = &[
         (
@@ -234,6 +278,28 @@ impl Analyzer for ScriptAnalyzer {
 
         // 2c. Account creation / persistence commands (exact username/password + offset).
         detect_account_creation(text, &mut out);
+
+        // 2d. Extended LOLBin / living-off-the-land patterns.
+        for (label, re) in LOLBIN_PATTERNS.iter() {
+            if let Some(m) = re.find(text) {
+                out.findings.push(FindingDraft {
+                    title: format!("LOLBin abuse pattern ({label})"),
+                    category: "script_security".to_string(),
+                    severity: Severity::High,
+                    confidence: Confidence::High,
+                    status: EvidenceStatus::Confirmed,
+                    description: format!(
+                        "Static scan detected living-off-the-land pattern ({label}). Never executed."
+                    ),
+                    evidence: truncate_evidence(m.as_str(), 200),
+                    offset: Some(m.start() as u64),
+                    extraction_hint: None,
+                });
+            }
+        }
+
+        // 2e. Process-injection & credential-dumping indicator combinations (static presence only).
+        detect_injection_and_cred_dump(text, &mut out);
 
         // 3. Layered static unmasking (only emit child artifacts if within decode depth).
         if ctx.decode_depth >= ctx.limits.max_decode_chain {
@@ -503,6 +569,124 @@ impl Analyzer for ScriptAnalyzer {
         }
 
         out
+    }
+}
+
+fn detect_injection_and_cred_dump(text: &str, out: &mut AnalyzerOutput) {
+    let lower = text.to_ascii_lowercase();
+
+    // Classic remote-thread process injection API triad.
+    if let (Some(p1), Some(_), Some(_)) = (
+        lower.find("virtualallocex"),
+        lower.find("writeprocessmemory"),
+        lower.find("createremotethread"),
+    ) {
+        out.findings.push(FindingDraft {
+            title: "Process injection API triad present".to_string(),
+            category: "binary_security".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::High,
+            status: EvidenceStatus::Confirmed,
+            description: "Static text contains VirtualAllocEx + WriteProcessMemory + CreateRemoteThread together (static presence only).".to_string(),
+            evidence: "VirtualAllocEx, WriteProcessMemory, CreateRemoteThread".to_string(),
+            offset: Some(p1 as u64),
+            extraction_hint: None,
+        });
+    }
+
+    // Process hollowing API combination.
+    if let (Some(p1), Some(_)) = (
+        lower.find("ntunmapviewofsection"),
+        lower.find("setthreadcontext"),
+    ) {
+        out.findings.push(FindingDraft {
+            title: "Process hollowing API combination present".to_string(),
+            category: "binary_security".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::High,
+            status: EvidenceStatus::Confirmed,
+            description: "Static text contains NtUnmapViewOfSection + SetThreadContext together (static presence only).".to_string(),
+            evidence: "NtUnmapViewOfSection, SetThreadContext".to_string(),
+            offset: Some(p1 as u64),
+            extraction_hint: None,
+        });
+    }
+
+    // LSASS credential dumping patterns.
+    if let (Some(p1), Some(_)) = (lower.find("comsvcs.dll"), lower.find("minidump")) {
+        out.findings.push(FindingDraft {
+            title: "LSASS dump pattern (comsvcs.dll MiniDump)".to_string(),
+            category: "credential_access".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::Confirmed,
+            status: EvidenceStatus::Confirmed,
+            description: "Static text references comsvcs.dll MiniDump (common LSASS memory dumping technique).".to_string(),
+            evidence: "comsvcs.dll MiniDump".to_string(),
+            offset: Some(p1 as u64),
+            extraction_hint: None,
+        });
+    } else if let (Some(p1), Some(_)) = (lower.find("minidumpwritedump"), lower.find("lsass")) {
+        out.findings.push(FindingDraft {
+            title: "LSASS dump pattern (MiniDumpWriteDump + lsass)".to_string(),
+            category: "credential_access".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::High,
+            status: EvidenceStatus::Confirmed,
+            description: "Static text combines MiniDumpWriteDump with lsass reference.".to_string(),
+            evidence: "MiniDumpWriteDump, lsass".to_string(),
+            offset: Some(p1 as u64),
+            extraction_hint: None,
+        });
+    }
+    if let Some(p1) = lower.find("sekurlsa::logonpasswords") {
+        out.findings.push(FindingDraft {
+            title: "Credential dumping tool marker (sekurlsa::logonpasswords)".to_string(),
+            category: "credential_access".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::Confirmed,
+            status: EvidenceStatus::Confirmed,
+            description: "Static text contains Mimikatz command marker 'sekurlsa::logonpasswords'."
+                .to_string(),
+            evidence: "sekurlsa::logonpasswords".to_string(),
+            offset: Some(p1 as u64),
+            extraction_hint: None,
+        });
+    }
+
+    // SAM / SYSTEM / NTDS hive extraction.
+    if let Some(p1) = lower.find("reg save")
+        && (lower.contains("hklm\\sam")
+            || lower.contains("hklm\\system")
+            || lower.contains("hklm\\security"))
+    {
+        out.findings.push(FindingDraft {
+            title: "Registry credential hive dump command (reg save HKLM\\SAM/SYSTEM)".to_string(),
+            category: "credential_access".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::Confirmed,
+            status: EvidenceStatus::Confirmed,
+            description:
+                "Static text contains reg save targeting Windows credential registry hives."
+                    .to_string(),
+            evidence: truncate_evidence(&text[p1..text.len().min(p1 + 120)], 120),
+            offset: Some(p1 as u64),
+            extraction_hint: None,
+        });
+    }
+    if let Some(p1) = lower.find("ntdsutil")
+        && lower.contains("create full")
+    {
+        out.findings.push(FindingDraft {
+            title: "Active Directory NTDS dump pattern (ntdsutil create full)".to_string(),
+            category: "credential_access".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::Confirmed,
+            status: EvidenceStatus::Confirmed,
+            description: "Static text contains ntdsutil IFM database dump command.".to_string(),
+            evidence: truncate_evidence(&text[p1..text.len().min(p1 + 120)], 120),
+            offset: Some(p1 as u64),
+            extraction_hint: None,
+        });
     }
 }
 

@@ -97,6 +97,160 @@ rule viewpoint_pdf_js_launch {
     condition:
         $pdf at 0 and $js and $launch
 }
+
+rule viewpoint_lolbin_certutil_urlcache {
+    meta:
+        description = "Windows certutil abused to download or decode payloads"
+        confidence = "medium"
+    strings:
+        $c = /\bcertutil(\.exe)?\b[^\r\n]{0,160}(-urlcache|-decode|-encode)\b/ nocase
+    condition:
+        $c
+}
+
+rule viewpoint_lolbin_bitsadmin_transfer {
+    meta:
+        description = "Windows bitsadmin abused for file transfer"
+        confidence = "medium"
+    strings:
+        $b = /\bbitsadmin(\.exe)?\b[^\r\n]{0,160}\/transfer\b/ nocase
+    condition:
+        $b
+}
+
+rule viewpoint_lolbin_mshta_remote {
+    meta:
+        description = "Windows mshta invoking remote URL or inline script"
+        confidence = "high"
+    strings:
+        $m = /\bmshta(\.exe)?\b[^\r\n]{0,160}(https?:\/\/|vbscript:|javascript:)/ nocase
+    condition:
+        $m
+}
+
+rule viewpoint_lolbin_regsvr32_scrobj {
+    meta:
+        description = "Windows regsvr32 Squiblydoo remote COM scriptlet execution"
+        confidence = "high"
+    strings:
+        $r = /\bregsvr32(\.exe)?\b[^\r\n]{0,160}(\/i:https?:\/\/|\bscrobj\.dll\b)/ nocase
+    condition:
+        $r
+}
+
+rule viewpoint_process_injection_api_combo {
+    meta:
+        description = "Classic Windows remote-thread process injection API triad"
+        confidence = "high"
+    strings:
+        $a = "VirtualAllocEx" ascii nocase
+        $b = "WriteProcessMemory" ascii nocase
+        $c = "CreateRemoteThread" ascii nocase
+    condition:
+        $a and $b and $c
+}
+
+rule viewpoint_lsass_minidump_pattern {
+    meta:
+        description = "LSASS credential memory dumping indicators"
+        confidence = "high"
+    strings:
+        $c1 = "comsvcs.dll" ascii nocase
+        $c2 = "MiniDump" ascii nocase
+        $m1 = "MiniDumpWriteDump" ascii nocase
+        $m2 = "lsass" ascii nocase
+        $s1 = "sekurlsa::logonpasswords" ascii nocase
+    condition:
+        ($c1 and $c2) or ($m1 and $m2) or $s1
+}
+
+rule viewpoint_webshell_php_request_exec {
+    meta:
+        description = "PHP webshell pattern passing HTTP request input directly to command execution"
+        confidence = "high"
+    strings:
+        $php = "<?php" ascii nocase
+        $exec = /\b(system|shell_exec|passthru|exec|eval)\s*\(\s*\$_(GET|POST|REQUEST|COOKIE)\s*\[/ nocase
+    condition:
+        $php and $exec
+}
+
+rule viewpoint_webshell_aspx_process_exec {
+    meta:
+        description = "ASP.NET webshell invoking Process.Start from Request input"
+        confidence = "high"
+    strings:
+        $req = /Request\s*(\[\s*["']|\.QueryString|\.Form)/ nocase
+        $proc = "Process.Start" ascii nocase
+    condition:
+        $req and $proc
+}
+
+rule viewpoint_webshell_jsp_runtime_exec {
+    meta:
+        description = "JSP webshell invoking Runtime.getRuntime().exec() with request parameter"
+        confidence = "high"
+    strings:
+        $rt = "Runtime.getRuntime().exec" ascii
+        $req = "request.getParameter" ascii
+    condition:
+        $rt and $req
+}
+
+rule viewpoint_c2_beacon_config_shape {
+    meta:
+        description = "Generic C2 beacon configuration shape combining sleep, jitter, and callback URL"
+        confidence = "medium"
+    strings:
+        $sleep = /["']?sleep["']?\s*[:=]\s*\d+/ nocase
+        $jitter = /["']?jitter["']?\s*[:=]\s*\d+/ nocase
+        $cb = /["']?(callback|c2_url|beacon_url|checkin)["']?\s*[:=]\s*["']?https?:\/\// nocase
+    condition:
+        $sleep and $jitter and $cb
+}
+
+rule viewpoint_ps_hidden_encoded_loader {
+    meta:
+        description = "PowerShell hidden-window encoded command loader"
+        confidence = "medium"
+    strings:
+        $hid = /-w(indowstyle)?\s+hidden/ nocase
+        $enc = /-(enc|encodedcommand|en|e)\s+[A-Za-z0-9+\/=]{20,}/ nocase
+    condition:
+        $hid and $enc
+}
+
+rule viewpoint_js_charcode_eval_loader {
+    meta:
+        description = "JavaScript obfuscated loader combining String.fromCharCode with eval"
+        confidence = "medium"
+    strings:
+        $cc = "String.fromCharCode(" ascii nocase
+        $ev = /\beval\s*\(/ nocase
+    condition:
+        $cc and $ev
+}
+
+rule viewpoint_html_cred_harvest_form {
+    meta:
+        description = "HTML password form posting to an external absolute HTTP URL"
+        confidence = "medium"
+    strings:
+        $form = /<form[^>]{0,200}action\s*=\s*["']https?:\/\// nocase
+        $pw = /<input[^>]{0,200}type\s*=\s*["']password["']/ nocase
+    condition:
+        $form and $pw
+}
+
+rule viewpoint_sam_hive_reg_save {
+    meta:
+        description = "Registry credential hive dump command (reg save HKLM\\SAM/SYSTEM/SECURITY)"
+        confidence = "high"
+    strings:
+        $cmd = /\breg(\.exe)?\s+save\s+hklm\\(sam|system|security)\b/ nocase
+    condition:
+        $cmd
+}
 "#;
 
 struct LoadedRules {
