@@ -14,6 +14,7 @@ pub mod discovery;
 pub mod document;
 pub mod eml;
 pub mod image_ext;
+pub mod image_meta;
 pub mod jpeg;
 pub mod jpeg_forensics;
 pub mod lnk;

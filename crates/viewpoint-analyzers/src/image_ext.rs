@@ -644,6 +644,9 @@ fn analyze_tiff(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
                             offset: Some(val_raw as u64),
                         });
                         if matches!(tag, 270 | 700) && clean.len() >= 8 {
+                            if tag == 700 {
+                                crate::image_meta::parse_xmp_metadata(clean, val_raw as u64, out);
+                            }
                             let child_name = format!("{root_name}.tiff_{key}");
                             out.extracted.push(ExtractedArtifact {
                                 name: child_name,
@@ -684,6 +687,9 @@ fn analyze_tiff(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
             offset: None,
         });
     }
+
+    // Deep EXIF/GPS/MakerNote/IFD1 parsing across the entire TIFF structure.
+    crate::image_meta::parse_exif_tiff(data, 0, root_name, out);
 
     // Uncompressed TIFF strip-0 LSB bit plane 0 extraction.
     if compression == 1 && strip_off > 0 && strip_len > 0 && strip_off < data.len() {
@@ -762,6 +768,12 @@ fn analyze_webp(data: &[u8], root_name: &str, mode: InvestigationMode, out: &mut
             }
             b"EXIF" | b"XMP " if !payload.is_empty() => {
                 let key = if fourcc == b"EXIF" { "exif" } else { "xmp" };
+                if fourcc == b"EXIF" {
+                    let tiff = payload.strip_prefix(b"Exif\0\0").unwrap_or(payload);
+                    crate::image_meta::parse_exif_tiff(tiff, payload_start as u64, root_name, out);
+                } else {
+                    crate::image_meta::parse_xmp_metadata(payload, payload_start as u64, out);
+                }
                 let child_name = format!("{root_name}.webp_{key}");
                 out.metadata.push(MetadataEntry {
                     group: "image".to_string(),

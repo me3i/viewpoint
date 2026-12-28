@@ -135,7 +135,12 @@ impl Analyzer for JpegAnalyzer {
                 }
                 0xE1 if payload.starts_with(b"Exif\x00\x00") => {
                     detail = format!("EXIF ({} bytes)", payload.len());
-                    parse_exif(&payload[6..], marker_off as u64, ctx.name, &mut out);
+                    crate::image_meta::parse_exif_tiff(
+                        &payload[6..],
+                        marker_off as u64 + 10,
+                        ctx.name,
+                        &mut out,
+                    );
                 }
                 0xE1 if payload.starts_with(b"http://ns.adobe.com/xap/1.0/\x00") => {
                     let xmp = &payload[29..];
@@ -146,6 +151,7 @@ impl Analyzer for JpegAnalyzer {
                         value: format!("{} bytes", xmp.len()),
                         offset: Some(marker_off as u64),
                     });
+                    crate::image_meta::parse_xmp_metadata(xmp, marker_off as u64 + 33, &mut out);
                     if !xmp.is_empty() {
                         out.extracted.push(ExtractedArtifact {
                             name: format!("{}.xmp.xml", ctx.name),
@@ -177,6 +183,11 @@ impl Analyzer for JpegAnalyzer {
                         value: format!("{} bytes", payload.len()),
                         offset: Some(marker_off as u64),
                     });
+                    crate::image_meta::parse_iptc_irb(
+                        &payload[14..],
+                        marker_off as u64 + 18,
+                        &mut out,
+                    );
                 }
                 0xFE => {
                     let comment = String::from_utf8_lossy(payload).into_owned();
@@ -359,6 +370,7 @@ fn marker_name(m: u8) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn read_u16(b: &[u8], off: usize, le: bool) -> Option<u16> {
     let s = b.get(off..off + 2)?;
     Some(if le {
@@ -368,6 +380,7 @@ fn read_u16(b: &[u8], off: usize, le: bool) -> Option<u16> {
     })
 }
 
+#[cfg(test)]
 fn read_u32(b: &[u8], off: usize, le: bool) -> Option<u32> {
     let s = b.get(off..off + 4)?;
     Some(if le {
@@ -377,73 +390,7 @@ fn read_u32(b: &[u8], off: usize, le: bool) -> Option<u32> {
     })
 }
 
-fn parse_exif(tiff: &[u8], base_off: u64, root_name: &str, out: &mut AnalyzerOutput) {
-    if tiff.len() < 8 {
-        return;
-    }
-    let le = match &tiff[0..2] {
-        b"II" => true,
-        b"MM" => false,
-        _ => return,
-    };
-    if read_u16(tiff, 2, le) != Some(42) {
-        return;
-    }
-    let Some(ifd0_off) = read_u32(tiff, 4, le).map(|v| v as usize) else {
-        return;
-    };
-    if let Some(next_ifd) = parse_ifd(tiff, ifd0_off, le, "exif", base_off, out)
-        && next_ifd > 0
-        && next_ifd + 2 <= tiff.len()
-    {
-        // IFD1 often holds an embedded thumbnail.
-        let mut thumb_off: Option<usize> = None;
-        let mut thumb_len: Option<usize> = None;
-        let count = read_u16(tiff, next_ifd, le).unwrap_or(0) as usize;
-        for i in 0..count.min(64) {
-            let e = next_ifd + 2 + i * 12;
-            if e + 12 > tiff.len() {
-                break;
-            }
-            let tag = read_u16(tiff, e, le).unwrap_or(0);
-            let val = read_u32(tiff, e + 8, le).unwrap_or(0) as usize;
-            if tag == 0x0201 {
-                thumb_off = Some(val);
-            } else if tag == 0x0202 {
-                thumb_len = Some(val);
-            }
-        }
-        if let (Some(to), Some(tl)) = (thumb_off, thumb_len)
-            && tl > 4
-            && to.saturating_add(tl) <= tiff.len()
-        {
-            let name = format!("{root_name}.exif_thumb.jpg");
-            out.findings.push(FindingDraft {
-                title: "Embedded EXIF thumbnail extracted".to_string(),
-                category: "metadata".to_string(),
-                severity: Severity::Info,
-                confidence: Confidence::Confirmed,
-                status: EvidenceStatus::Extracted,
-                description: format!("Extracted {tl}-byte embedded thumbnail from EXIF IFD1."),
-                evidence: format!("offset={to}, len={tl}"),
-                offset: Some(base_off + to as u64),
-                extraction_hint: Some(name.clone()),
-            });
-            out.extracted.push(ExtractedArtifact {
-                name,
-                data: tiff[to..to + tl].to_vec(),
-                step: TransformationStep {
-                    method: "exif_thumbnail".to_string(),
-                    detail: "EXIF IFD1 embedded thumbnail".to_string(),
-                    offset: Some(base_off + to as u64),
-                    length: Some(tl as u64),
-                },
-                is_decode_step: false,
-            });
-        }
-    }
-}
-
+#[cfg(test)]
 fn parse_ifd(
     tiff: &[u8],
     ifd_off: usize,

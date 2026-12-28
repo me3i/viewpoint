@@ -370,6 +370,11 @@ impl Analyzer for PngAnalyzer {
                                         value: v.clone(),
                                         offset: Some(off as u64),
                                     });
+                                    if k == "XML:com.adobe.xmp" {
+                                        crate::image_meta::parse_xmp_metadata(
+                                            &b, off as u64, &mut out,
+                                        );
+                                    }
                                     if b.len() >= 8 {
                                         out.extracted.push(ExtractedArtifact {
                                             name: format!("{}.iTXt_{}", ctx.name, sanitize(&k)),
@@ -411,6 +416,30 @@ impl Analyzer for PngAnalyzer {
                         offset: Some(off as u64),
                     });
                 }
+                b"sRGB" if payload.len() == 1 => {
+                    let intent = match payload[0] {
+                        0 => "Perceptual",
+                        1 => "Relative colorimetric",
+                        2 => "Saturation",
+                        3 => "Absolute colorimetric",
+                        _ => "Other",
+                    };
+                    out.metadata.push(MetadataEntry {
+                        group: "image".to_string(),
+                        key: "srgb_intent".to_string(),
+                        value: format!("{intent} ({})", payload[0]),
+                        offset: Some(off as u64),
+                    });
+                }
+                b"gAMA" if payload.len() == 4 => {
+                    let raw = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    out.metadata.push(MetadataEntry {
+                        group: "image".to_string(),
+                        key: "gamma".to_string(),
+                        value: format!("{:.4}", f64::from(raw) / 100_000.0),
+                        offset: Some(off as u64),
+                    });
+                }
                 b"iCCP" => {
                     out.metadata.push(MetadataEntry {
                         group: "image".to_string(),
@@ -427,6 +456,12 @@ impl Analyzer for PngAnalyzer {
                         offset: Some(off as u64),
                     });
                     if !payload.is_empty() {
+                        crate::image_meta::parse_exif_tiff(
+                            payload,
+                            off as u64 + 8,
+                            ctx.name,
+                            &mut out,
+                        );
                         out.extracted.push(ExtractedArtifact {
                             name: format!("{}.exif", ctx.name),
                             data: payload.to_vec(),
