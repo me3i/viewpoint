@@ -79,3 +79,17 @@ Neither `steghide`, `outguess`, nor `DeepSound` reference binaries are installed
 - **outguess** (JPEG): *Deferred / infeasible to verify blind* — requires bit-exact version-specific RC4 PRNG + DCT coefficient header verification against real `outguess` output.
 - **DeepSound** (WAV): *Checked bytes on `3301.wav`* — no `DSCF` magic header found in raw bytes or 1/2/4-bit LSB streams (MSB-first). Full AES-256-CBC `DSCF` verifier deferred until a real DeepSound v2 reference fixture is available.
 - Consequently, `stegosteg_1559008553457.jpg` and `Cicada_3301_1586991734089.zip` (`3301.wav` + `welcome.jpg`) remain **honestly OUT-OF-SCOPE** (unsolved) without guessing or fabricating results.
+
+---
+
+## v1.11.1 — Local `steghide 0.5.1` Verification & `tests/verify.sh` Gate
+
+- **Ground-truth check with local `steghide version 0.5.1`:**
+  - Verified full embed/info/extract roundtrip on a freshly generated JPEG (`cover.jpg` + `in.txt` `"VIEWPOINT_STEGHIDE_GT_123"` with passphrase `"secret"`): `rijndael-128, cbc`, compressed=yes.
+  - Checked `/home/mei/Downloads/stegosteg_1559008553457.jpg` with `steghide info/extract -p ""`: **it uses an empty passphrase (`""`)** and embeds `steganopayload2248.txt` (`13.0 Byte`, `rijndael-128, cbc`, compressed=yes) containing **`SpaghettiSteg`**.
+- **Pure-Rust CRACK engine decision (honesty rule):**
+  - Our initial pure-Rust `steghide` `Selector`/`RandomSource`/`JpegFile` probe did **not** match `steghide 0.5.1`'s exact embedded 24-bit magic header bit-for-bit on the real sample. Per instructions, **we did NOT ship an unverified/broken `steghide` cracker in `CRACK`**.
+  - Next step to finish pure-Rust `steghide` support cleanly: port `steghide 0.5.1`'s exact `MHashPP` + `RandomSource` + `Selector` + `JpegFile` coefficient ordering and assert bit-exact extraction against `stego.jpg` (`"VIEWPOINT_STEGHIDE_GT_123"`) and `stegosteg_1559008553457.jpg` (`"SpaghettiSteg"`).
+- **End-to-end verification:**
+  - `bash tests/verify.sh` → **`PASS=65 FAIL=0 NOT_TESTED=0`** (exit `0`).
+  - Note: gathering 15–20 new external CTF archive downloads remains pending for a future online session.
