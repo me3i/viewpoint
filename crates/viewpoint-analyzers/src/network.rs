@@ -214,8 +214,12 @@ impl Analyzer for NetworkAnalyzer {
                 None,
             );
             for ip in ip_set.iter().take(32) {
+                let kind = match ip {
+                    IpAddr::V4(_) => "ip",
+                    IpAddr::V6(_) => "ipv6",
+                };
                 out.indicators.push(Indicator {
-                    kind: "ip".to_string(),
+                    kind: kind.to_string(),
                     value: ip.to_string(),
                     offset: None,
                 });
@@ -361,7 +365,7 @@ impl Analyzer for NetworkAnalyzer {
 
             // Inspect each contiguous reassembled chunk for protocols & payloads
             let mut stream_has_http = false;
-            for chunk in &reasm.chunks {
+            for (chunk_idx, chunk) in reasm.chunks.iter().enumerate() {
                 let bytes = &chunk.data;
                 if bytes.is_empty() {
                     continue;
@@ -395,7 +399,7 @@ impl Analyzer for NetworkAnalyzer {
                     0
                 };
 
-                // HTTP/1.x messages & file extraction
+                // HTTP/1.x messages & file extraction (including WinRM/PSRP SOAP request & response bodies)
                 let parsed_http = parse_http_chunk(
                     bytes,
                     stream_idx,
@@ -413,6 +417,15 @@ impl Analyzer for NetworkAnalyzer {
                 // (skip when chunk already parsed as HTTP or TLS to avoid false positives)
                 if !parsed_http && chunk_tls == 0 {
                     scan_stream_plaintext_credentials(bytes, key, flow.first_offset, &mut out);
+                    extract_plaintext_remoting_chunk(
+                        bytes,
+                        stream_idx,
+                        chunk_idx,
+                        key,
+                        flow.first_offset,
+                        &mut extracted_count,
+                        &mut out,
+                    );
                 }
             }
             if stream_has_http {
@@ -1709,7 +1722,7 @@ fn record_dns_message(
             );
             if matches!(rtype, 1 | 28) {
                 out.indicators.push(Indicator {
-                    kind: "ip".to_string(),
+                    kind: if *rtype == 28 { "ipv6" } else { "ip" }.to_string(),
                     value: val.clone(),
                     offset: Some(offset),
                 });
@@ -1864,6 +1877,20 @@ fn parse_http_chunk(
                     out,
                 );
             }
+            // Extract WinRM/PSRP plaintext SOAP request bodies and decoded commands/streams
+            if !body.is_empty() && is_winrm_http(key, Some(path), content_type.as_deref(), &body) {
+                handle_winrm_body(
+                    &body,
+                    content_type.as_deref(),
+                    "req",
+                    stream_idx,
+                    msg_idx,
+                    key,
+                    file_offset,
+                    extracted_count,
+                    out,
+                );
+            }
         } else {
             push_meta(
                 out,
@@ -1875,7 +1902,20 @@ fn parse_http_chunk(
             if let Some(ct) = &content_type {
                 push_meta(out, "http", "content_type", ct.clone(), Some(file_offset));
             }
-            if !body.is_empty() && *extracted_count < MAX_EXTRACTED_FILES {
+            let is_winrm = is_winrm_http(key, None, content_type.as_deref(), &body);
+            if is_winrm && !body.is_empty() {
+                handle_winrm_body(
+                    &body,
+                    content_type.as_deref(),
+                    "resp",
+                    stream_idx,
+                    msg_idx,
+                    key,
+                    file_offset,
+                    extracted_count,
+                    out,
+                );
+            } else if !body.is_empty() && *extracted_count < MAX_EXTRACTED_FILES {
                 let should_extract = content_disposition
                     .as_deref()
                     .map(|d| d.to_ascii_lowercase().contains("filename="))
@@ -1913,6 +1953,378 @@ fn parse_http_chunk(
     }
 
     found_any
+}
+
+fn is_winrm_http(
+    key: &FlowKey,
+    path: Option<&str>,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> bool {
+    if key.src_port == 5985 || key.dst_port == 5985 {
+        return true;
+    }
+    if let Some(p) = path
+        && p.to_ascii_lowercase().starts_with("/wsman")
+    {
+        return true;
+    }
+    if let Some(ct) = content_type
+        && ct.to_ascii_lowercase().contains("soap+xml")
+    {
+        let sample = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_ascii_lowercase();
+        if sample.contains("wsman")
+            || sample.contains("rsp:command")
+            || sample.contains("rsp:stream")
+            || sample.contains("schemas.microsoft.com/wbem/wsman")
+            || sample.contains("powershell")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_winrm_body(
+    body: &[u8],
+    content_type: Option<&str>,
+    direction: &str,
+    stream_idx: usize,
+    msg_idx: usize,
+    key: &FlowKey,
+    file_offset: u64,
+    extracted_count: &mut usize,
+    out: &mut AnalyzerOutput,
+) {
+    let ct_lc = content_type.unwrap_or("").to_ascii_lowercase();
+    if ct_lc.contains("multipart/encrypted") {
+        push_unresolved(
+            out,
+            format!(
+                "WinRM/PSRP message-level encrypted payload (multipart/encrypted) in {} cannot be decrypted without session keys",
+                key.label()
+            ),
+            Some(file_offset),
+            false,
+        );
+        return;
+    }
+
+    if *extracted_count < MAX_EXTRACTED_FILES {
+        let raw_name = format!("winrm_s{stream_idx}_m{msg_idx}_{direction}.xml");
+        let raw_len = body.len() as u64;
+        out.extracted.push(ExtractedArtifact {
+            name: raw_name.clone(),
+            data: body.to_vec(),
+            step: TransformationStep {
+                method: "winrm_extract".to_string(),
+                detail: format!("WinRM/PSRP HTTP {direction} body from {}", key.label()),
+                offset: Some(file_offset),
+                length: Some(raw_len),
+            },
+            is_decode_step: false,
+        });
+        *extracted_count += 1;
+
+        push_meta(
+            out,
+            "winrm",
+            format!("{direction}_{stream_idx}_{msg_idx}"),
+            format!("{} ({} bytes)", key.label(), raw_len),
+            Some(file_offset),
+        );
+
+        // Decode embedded <rsp:Command>, <rsp:Arguments>, and Base64 <rsp:Stream> payloads.
+        let xml_text = String::from_utf8_lossy(body);
+        if let Some(transcript) = decode_winrm_transcript(&xml_text)
+            && *extracted_count < MAX_EXTRACTED_FILES
+        {
+            let tr_name = format!("winrm_s{stream_idx}_m{msg_idx}_{direction}_transcript.txt");
+            let preview: String = transcript
+                .chars()
+                .take(180)
+                .map(|c| {
+                    if c == '\r' || c == '\n' || c == '\t' {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            push_finding(
+                out,
+                FindingDraft {
+                    title: format!("Plaintext WinRM/PSRP {direction} session extracted"),
+                    category: "network".to_string(),
+                    severity: Severity::Medium,
+                    confidence: Confidence::Confirmed,
+                    status: EvidenceStatus::Decoded,
+                    description: format!(
+                        "Decoded WinRM/PSRP SOAP command/stream content from {} into {tr_name}.",
+                        key.label()
+                    ),
+                    evidence: preview.trim().to_string(),
+                    offset: Some(file_offset),
+                    extraction_hint: Some(tr_name.clone()),
+                },
+            );
+            out.extracted.push(ExtractedArtifact {
+                name: tr_name,
+                data: transcript.into_bytes(),
+                step: TransformationStep {
+                    method: "winrm_transcript".to_string(),
+                    detail: format!("Decoded WinRM/PSRP command/stream transcript from {raw_name}"),
+                    offset: Some(file_offset),
+                    length: None,
+                },
+                is_decode_step: true,
+            });
+            *extracted_count += 1;
+        }
+    }
+}
+
+fn decode_winrm_transcript(xml: &str) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for tag in ["Command", "Arguments"] {
+        for val in extract_xml_tag_values(xml, tag) {
+            let unesc = xml_unescape(val.trim());
+            if !unesc.is_empty() {
+                lines.push(format!("[{tag}] {unesc}"));
+            }
+        }
+    }
+    for (attrs, body) in extract_xml_tag_with_attrs(xml, "Stream") {
+        let name = extract_attr_value(attrs, "Name").unwrap_or("stream");
+        let b64: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if b64.is_empty() {
+            continue;
+        }
+        if let Ok(raw) = BASE64_STD.decode(b64.as_bytes())
+            && !raw.is_empty()
+        {
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            lines.push(format!("[{name}]\n{}", text.trim_end()));
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+fn extract_xml_tag_values<'a>(xml: &'a str, local_name: &str) -> Vec<&'a str> {
+    extract_xml_tag_with_attrs(xml, local_name)
+        .into_iter()
+        .map(|(_, body)| body)
+        .collect()
+}
+
+fn extract_xml_tag_with_attrs<'a>(xml: &'a str, local_name: &str) -> Vec<(&'a str, &'a str)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let needle = format!(":{local_name}");
+    let plain = format!("<{local_name}");
+    while pos < xml.len() && out.len() < 32 {
+        let rest = &xml[pos..];
+        let Some(lt) = rest.find('<') else {
+            break;
+        };
+        let tag_start = pos + lt;
+        let after_lt = &xml[tag_start..];
+        if after_lt.starts_with("</") || after_lt.starts_with("<?") || after_lt.starts_with("<!--")
+        {
+            pos = tag_start + 1;
+            continue;
+        }
+        let Some(gt_rel) = after_lt.find('>') else {
+            break;
+        };
+        let open_inner = &after_lt[1..gt_rel];
+        let is_self_closing = open_inner.ends_with('/');
+        let tag_header = open_inner.trim_end_matches('/');
+        let (tag_name, attrs) = match tag_header.find(|c: char| c.is_ascii_whitespace()) {
+            Some(sp) => (&tag_header[..sp], tag_header[sp..].trim()),
+            None => (tag_header, ""),
+        };
+        let matches_tag = tag_name == local_name
+            || tag_name.ends_with(&needle)
+            || after_lt.starts_with(&plain)
+                && after_lt
+                    .as_bytes()
+                    .get(plain.len())
+                    .is_some_and(|&b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'));
+        let body_start = tag_start + gt_rel + 1;
+        if !matches_tag || is_self_closing {
+            pos = body_start;
+            continue;
+        }
+        // Find matching closing tag `</tag_name>`.
+        let close_tok = format!("</{tag_name}>");
+        if let Some(close_rel) = xml[body_start..].find(&close_tok) {
+            let body = &xml[body_start..body_start + close_rel];
+            out.push((attrs, body));
+            pos = body_start + close_rel + close_tok.len();
+        } else {
+            pos = body_start;
+        }
+    }
+    out
+}
+
+fn extract_attr_value<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("{name}=");
+    let idx = attrs.find(&needle)?;
+    let rest = &attrs[idx + needle.len()..];
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let inner = &rest[1..];
+    let end = inner.find(quote)?;
+    Some(&inner[..end])
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_plaintext_remoting_chunk(
+    data: &[u8],
+    stream_idx: usize,
+    chunk_idx: usize,
+    key: &FlowKey,
+    file_offset: u64,
+    extracted_count: &mut usize,
+    out: &mut AnalyzerOutput,
+) {
+    if data.len() < 16 || *extracted_count >= MAX_EXTRACTED_FILES {
+        return;
+    }
+    let is_remoting_port = matches!(key.src_port, 23 | 513 | 514 | 5985)
+        || matches!(key.dst_port, 23 | 513 | 514 | 5985);
+    let cleaned = if key.src_port == 23 || key.dst_port == 23 {
+        strip_telnet_iac(data)
+    } else {
+        data[..data.len().min(MAX_EXTRACTED_FILE_BYTES)].to_vec()
+    };
+    if cleaned.len() < 16 {
+        return;
+    }
+    let printable = cleaned
+        .iter()
+        .filter(|&&b| (0x20..=0x7E).contains(&b) || matches!(b, b'\r' | b'\n' | b'\t'))
+        .count();
+    if printable * 100 < cleaned.len() * 80 {
+        return;
+    }
+    let text = String::from_utf8_lossy(&cleaned);
+    let lc = text.to_ascii_lowercase();
+    let has_shell_signal = [
+        "net user",
+        "net localgroup",
+        "useradd",
+        "adduser",
+        "new-localuser",
+        "whoami",
+        "cmd.exe",
+        "powershell",
+        "c:\\windows\\",
+        "ps c:\\",
+        "uid=",
+        "/bin/sh",
+        "/bin/bash",
+        "s-1-5-",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw));
+    if !is_remoting_port && !has_shell_signal {
+        return;
+    }
+    let name = format!("remoting_s{stream_idx}_c{chunk_idx}.txt");
+    let preview: String = text
+        .chars()
+        .take(160)
+        .map(|c| {
+            if c == '\r' || c == '\n' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    push_finding(
+        out,
+        FindingDraft {
+            title: "Plaintext remoting/shell session extracted".to_string(),
+            category: "network".to_string(),
+            severity: Severity::Medium,
+            confidence: Confidence::High,
+            status: EvidenceStatus::Extracted,
+            description: format!(
+                "Extracted {} bytes of readable plaintext remoting command/response text from TCP stream {} into {name}.",
+                cleaned.len(),
+                key.label()
+            ),
+            evidence: preview.trim().to_string(),
+            offset: Some(file_offset),
+            extraction_hint: Some(name.clone()),
+        },
+    );
+    out.extracted.push(ExtractedArtifact {
+        name,
+        data: cleaned,
+        step: TransformationStep {
+            method: "remoting_extract".to_string(),
+            detail: format!("Plaintext remoting/shell stream from {}", key.label()),
+            offset: Some(file_offset),
+            length: Some(data.len() as u64),
+        },
+        is_decode_step: false,
+    });
+    *extracted_count += 1;
+}
+
+fn strip_telnet_iac(data: &[u8]) -> Vec<u8> {
+    let cap = data.len().min(MAX_EXTRACTED_FILE_BYTES);
+    let mut out = Vec::with_capacity(cap);
+    let mut i = 0usize;
+    while i < data.len() && out.len() < MAX_EXTRACTED_FILE_BYTES {
+        if data[i] == 0xFF {
+            let Some(&cmd) = data.get(i + 1) else {
+                break;
+            };
+            if cmd == 0xFF {
+                out.push(0xFF);
+                i += 2;
+            } else if matches!(cmd, 0xFB..=0xFE) {
+                // WILL / WONT / DO / DONT + option byte
+                i += 3;
+            } else if cmd == 0xFA {
+                // Subnegotiation IAC SB ... IAC SE
+                i += 2;
+                while i + 1 < data.len() {
+                    if data[i] == 0xFF && data[i + 1] == 0xF0 {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 2;
+            }
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn is_http_request_start(data: &[u8]) -> bool {

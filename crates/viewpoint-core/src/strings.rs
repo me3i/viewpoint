@@ -17,6 +17,13 @@ static IPV4_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
         .unwrap_or_else(|_| unreachable!("static regex"))
 });
+static IPV6_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[0-9a-f:]{3,39}(?:%[a-z0-9._-]+)?")
+        .unwrap_or_else(|_| unreachable!("static regex"))
+});
+static WIN_SID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bS-1-\d+(?:-\d+){1,14}\b").unwrap_or_else(|_| unreachable!("static regex"))
+});
 static UNIX_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:/(?:etc|var|tmp|home|root|usr|opt|bin|proc|sys|dev)/[A-Za-z0-9._/-]{1,160})")
         .unwrap_or_else(|_| unreachable!("static regex"))
@@ -555,10 +562,12 @@ fn extract_indicators_from_slice(
         StringEncoding::Ascii => 1u64,
         StringEncoding::Utf16Le | StringEncoding::Utf16Be => 2u64,
     };
-    let patterns: [(&str, &Regex); 6] = [
+    let patterns: [(&str, &Regex); 8] = [
         ("url", &URL_RE),
         ("email", &EMAIL_RE),
         ("ipv4", &IPV4_RE),
+        ("ipv6", &IPV6_RE),
+        ("windows_sid", &WIN_SID_RE),
         ("unix_path", &UNIX_PATH_RE),
         ("windows_path", &WIN_PATH_RE),
         ("secret_hint", &SECRET_HINT_RE),
@@ -570,6 +579,9 @@ fn extract_indicators_from_slice(
                 return;
             }
             let val = m.as_str().to_string();
+            if kind == "ipv6" && !is_valid_ipv6_indicator(value, m.start(), m.end(), &val) {
+                continue;
+            }
             if kind == "secret_hint" && is_placeholder_secret(&val) {
                 continue;
             }
@@ -596,6 +608,46 @@ fn extract_indicators_from_slice(
             });
         }
     }
+}
+
+fn is_valid_ipv6_indicator(full: &str, start: usize, end: usize, candidate: &str) -> bool {
+    // Reject matches glued to preceding/trailing word characters (e.g. `foo2001:db8::1` or `::1bar`).
+    if start > 0
+        && full[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == ':')
+    {
+        return false;
+    }
+    if end < full.len()
+        && full[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == ':')
+    {
+        return false;
+    }
+    // Strip optional link-local zone suffix (e.g. `%eth0`).
+    let bare = candidate.split('%').next().unwrap_or(candidate);
+    if bare == "::" || bare.len() < 3 {
+        return false;
+    }
+    let Ok(addr) = bare.parse::<std::net::Ipv6Addr>() else {
+        return false;
+    };
+    // Avoid matching Rust path/namespace-like trailing colons (e.g. `a::`, `ff::`).
+    if candidate.ends_with(':') && !addr.is_unspecified() {
+        // Require at least 2 hex groups before trailing `::` (e.g. `fe80::` is still 1 group,
+        // wait: `fe80::` IS valid link-local! Only reject non-link-local short `ab::`).
+        let segs = addr.segments();
+        let is_link_local = (segs[0] & 0xFFC0) == 0xFE80;
+        let nonzero = segs.iter().filter(|&&s| s != 0).count();
+        if !is_link_local && nonzero < 2 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Return `true` when a `SECRET_HINT_RE` match is clearly a format template,
@@ -842,6 +894,39 @@ mod tests {
         assert!(
             harmful_secrets.len() >= 2,
             "expected real secrets to still be detected, got: {harmful_secrets:?}"
+        );
+    }
+
+    #[test]
+    fn extracts_ipv6_including_link_local_and_windows_sids_with_offsets() {
+        let payload = b"host fe80::1a2b:3c4d:5e6f:7890%eth0 -> 2001:db8::42 sid=S-1-5-21-3623811015-3361044348-30300820-1013 sys=S-1-5-18\x00";
+        let res = extract_strings(payload, 4, 100);
+        let ipv6s: Vec<_> = res.indicators.iter().filter(|i| i.kind == "ipv6").collect();
+        assert!(
+            ipv6s
+                .iter()
+                .any(|i| i.value == "fe80::1a2b:3c4d:5e6f:7890%eth0"),
+            "expected link-local IPv6, got: {ipv6s:?}"
+        );
+        assert!(
+            ipv6s.iter().any(|i| i.value == "2001:db8::42"),
+            "expected global IPv6, got: {ipv6s:?}"
+        );
+        let sids: Vec<_> = res
+            .indicators
+            .iter()
+            .filter(|i| i.kind == "windows_sid")
+            .collect();
+        assert!(
+            sids.iter().any(
+                |i| i.value == "S-1-5-21-3623811015-3361044348-30300820-1013"
+                    && i.offset == Some(56)
+            ),
+            "expected user SID with exact offset 56, got: {sids:?}"
+        );
+        assert!(
+            sids.iter().any(|i| i.value == "S-1-5-18"),
+            "expected SYSTEM SID, got: {sids:?}"
         );
     }
 }

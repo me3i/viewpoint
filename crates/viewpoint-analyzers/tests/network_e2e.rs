@@ -645,3 +645,209 @@ fn parses_big_endian_pcapng_and_legacy_tls_and_handles_hostile_truncation() {
     let out_trunc = analyze_capture("trunc.pcapng", trunc);
     assert!(!out_trunc.unresolved.is_empty());
 }
+
+fn build_eth_ipv6_tcp(
+    src: std::net::Ipv6Addr,
+    src_port: u16,
+    dst: std::net::Ipv6Addr,
+    dst_port: u16,
+    seq: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut seg = Vec::with_capacity(20 + payload.len());
+    seg.extend_from_slice(&src_port.to_be_bytes());
+    seg.extend_from_slice(&dst_port.to_be_bytes());
+    seg.extend_from_slice(&seq.to_be_bytes());
+    seg.extend_from_slice(&0u32.to_be_bytes());
+    seg.push(0x50);
+    seg.push(flags);
+    seg.extend_from_slice(&65535u16.to_be_bytes());
+    seg.extend_from_slice(&0u16.to_be_bytes());
+    seg.extend_from_slice(&0u16.to_be_bytes());
+    seg.extend_from_slice(payload);
+
+    let mut frame = Vec::with_capacity(14 + 40 + seg.len());
+    frame.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    frame.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    frame.extend_from_slice(&0x86DDu16.to_be_bytes()); // IPv6
+    frame.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]); // version 6
+    frame.extend_from_slice(&(seg.len() as u16).to_be_bytes());
+    frame.push(6); // TCP
+    frame.push(64); // hop limit
+    frame.extend_from_slice(&src.octets());
+    frame.extend_from_slice(&dst.octets());
+    frame.extend_from_slice(&seg);
+    frame
+}
+
+fn build_pcap_le(packets: &[&[u8]]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&0xA1B2C3D4u32.to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(&4u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&65535u32.to_le_bytes());
+    buf.extend_from_slice(&1u32.to_le_bytes()); // Ethernet
+    for (i, pkt) in packets.iter().enumerate() {
+        buf.extend_from_slice(&(i as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+        buf.extend_from_slice(pkt);
+    }
+    buf
+}
+
+#[test]
+fn dfir_pcap_extracts_ipv6_sids_account_creation_and_winrm_and_remoting() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use std::net::Ipv6Addr;
+
+    let cli6: Ipv6Addr = "fe80::1a2b:3c4d:5e6f:7890".parse().unwrap();
+    let srv6: Ipv6Addr = "2001:db8::42".parse().unwrap();
+
+    // 1. Plaintext WinRM/PSRP request over HTTP port 5985 on IPv6
+    let winrm_req_xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><s:Body><rsp:CommandLine><rsp:Command>cmd.exe</rsp:Command><rsp:Arguments>/c net user backdoor P@ssw0rd123 /add &amp; net localgroup Administrators backdoor /add</rsp:Arguments></rsp:CommandLine></s:Body></s:Envelope>"#;
+    let winrm_req = format!(
+        "POST /wsman HTTP/1.1\r\nHost: dc01.corp.local:5985\r\nContent-Type: application/soap+xml;charset=UTF-8\r\nContent-Length: {}\r\n\r\n{winrm_req_xml}",
+        winrm_req_xml.len()
+    );
+    let p_winrm_req = build_eth_ipv6_tcp(cli6, 51234, srv6, 5985, 1, 0x18, winrm_req.as_bytes());
+
+    // 2. Plaintext WinRM/PSRP response with Base64 stdout containing SID + link-local IPv6 + PowerShell New-LocalUser
+    let stdout_plain = "whoami /user\nCORP\\admin S-1-5-21-3623811015-3361044348-30300820-1013\nPeer: fe80::dead:beef\nNew-LocalUser -Name opsadmin -Password (ConvertTo-SecureString 'Str0ng!' -AsPlainText -Force)\n";
+    let stdout_b64 = B64.encode(stdout_plain.as_bytes());
+    let winrm_resp_xml = format!(
+        r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><s:Body><rsp:ReceiveResponse><rsp:Stream Name="stdout" CommandId="1">{stdout_b64}</rsp:Stream></rsp:ReceiveResponse></s:Body></s:Envelope>"#
+    );
+    let winrm_resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml;charset=UTF-8\r\nContent-Length: {}\r\n\r\n{winrm_resp_xml}",
+        winrm_resp_xml.len()
+    );
+    let p_winrm_resp = build_eth_ipv6_tcp(srv6, 5985, cli6, 51234, 1, 0x18, winrm_resp.as_bytes());
+
+    // 3. Plaintext Telnet session (with IAC negotiation bytes) containing useradd
+    let cli4 = Ipv4Addr::new(10, 10, 10, 5);
+    let srv4 = Ipv4Addr::new(10, 10, 10, 9);
+    let mut telnet_bytes = vec![0xFF, 0xFB, 0x01, 0xFF, 0xFD, 0x03]; // IAC WILL ECHO, IAC DO SUPPRESS
+    telnet_bytes.extend_from_slice(
+        b"uid=0(root) gid=0(root)\nuseradd -m -p '$6$salt$hash' evil\nsys_sid=S-1-5-18\n",
+    );
+    let p_telnet = build_tcp(cli4, 44444, srv4, 23, 1, 0x18, &telnet_bytes);
+
+    // 4. Encrypted WinRM response (must be honestly reported as unresolved, never fabricated)
+    let enc_resp = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/encrypted;protocol=\"application/HTTP-SPNEGO-session-encrypted\";boundary=\"Encrypted Boundary\"\r\nContent-Length: 32\r\n\r\n\x00\x01\x02\x03ENCRYPTED_WINRM_SEALED_PAYLOAD";
+    let p_enc = build_tcp(srv4, 5985, cli4, 55555, 1, 0x18, enc_resp);
+
+    let pcap = build_pcap_le(&[&p_winrm_req, &p_winrm_resp, &p_telnet, &p_enc]);
+    let engine = default_engine();
+    let report = engine.investigate_bytes(
+        "dfir_capture.pcap",
+        None,
+        pcap,
+        InvestigationMode::Deep,
+        None,
+        None,
+    );
+
+    // 1. Check IPv6 indicators (link-local & global, both packet-level and text-level).
+    let all_indicators: Vec<_> = report
+        .artifacts
+        .iter()
+        .flat_map(|a| a.indicators.iter())
+        .collect();
+    assert!(
+        all_indicators
+            .iter()
+            .any(|i| i.kind == "ipv6" && i.value == "fe80::1a2b:3c4d:5e6f:7890"),
+        "expected link-local IPv6 indicator, got: {all_indicators:?}"
+    );
+    assert!(
+        all_indicators
+            .iter()
+            .any(|i| i.kind == "ipv6" && i.value == "2001:db8::42"),
+        "expected global IPv6 indicator, got: {all_indicators:?}"
+    );
+    assert!(
+        all_indicators
+            .iter()
+            .any(|i| i.kind == "ipv6" && i.value == "fe80::dead:beef"),
+        "expected IPv6 indicator extracted from WinRM stdout, got: {all_indicators:?}"
+    );
+
+    // 2. Check Windows SID indicators with offsets.
+    assert!(
+        all_indicators.iter().any(|i| i.kind == "windows_sid"
+            && i.value == "S-1-5-21-3623811015-3361044348-30300820-1013"
+            && i.offset.is_some()),
+        "expected user Windows SID with offset, got: {all_indicators:?}"
+    );
+    assert!(
+        all_indicators
+            .iter()
+            .any(|i| i.kind == "windows_sid" && i.value == "S-1-5-18" && i.offset.is_some()),
+        "expected SYSTEM Windows SID with offset, got: {all_indicators:?}"
+    );
+
+    // 3. Check account-creation / persistence findings reporting exact username/password.
+    assert!(
+        report.findings.iter().any(|f| f.title.contains("net user")
+            && f.description.contains("backdoor")
+            && f.description.contains("P@ssw0rd123")),
+        "expected net user /add finding with username & password, got: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.title.contains("net localgroup") && f.description.contains("Administrators")),
+        "expected net localgroup /add finding, got: {:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().any(|f| f.title.contains("useradd")
+            && f.description.contains("evil")
+            && f.description.contains("$6$salt$hash")),
+        "expected useradd finding with username & password hash, got: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.title.contains("New-LocalUser")
+                && f.description.contains("opsadmin")
+                && f.description.contains("Str0ng!")),
+        "expected New-LocalUser finding with username & password, got: {:?}",
+        report.findings
+    );
+
+    // 4. Check readable child artifacts extracted for WinRM/PSRP & Telnet sessions.
+    let artifact_names: Vec<_> = report.artifacts.iter().map(|a| a.name.as_str()).collect();
+    assert!(
+        artifact_names
+            .iter()
+            .any(|n| n.contains("winrm") && n.ends_with("transcript.txt")),
+        "expected WinRM transcript child artifact, got: {artifact_names:?}"
+    );
+    assert!(
+        artifact_names
+            .iter()
+            .any(|n| n.starts_with("remoting_") && n.ends_with(".txt")),
+        "expected plaintext Telnet remoting child artifact, got: {artifact_names:?}"
+    );
+
+    // 5. Check encrypted WinRM payload is honestly reported as unresolved.
+    assert!(
+        report
+            .unresolved
+            .iter()
+            .any(|u| u.reason.contains("multipart/encrypted")),
+        "expected unresolved notice for encrypted WinRM payload, got: {:?}",
+        report.unresolved
+    );
+}

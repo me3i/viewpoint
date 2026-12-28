@@ -43,6 +43,42 @@ static SHELL_B64_HERESTR_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid SHELL_B64_HERESTR_RE")
 });
 
+static NET_USER_ADD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\bnet(?:\.exe)?\s+user\s+("[^"]+"|[^\s/]+)(?:\s+("[^"]+"|[^\s/]+))?(?:[^\r\n]{0,160})?\s/add\b"#,
+    )
+    .expect("valid NET_USER_ADD_RE")
+});
+
+static NET_LOCALGROUP_ADD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\bnet(?:\.exe)?\s+localgroup\s+("[^"]+"|[^\s/]+)\s+("[^"]+"|[^\s/]+)(?:[^\r\n]{0,120})?\s/add\b"#,
+    )
+    .expect("valid NET_LOCALGROUP_ADD_RE")
+});
+
+static USERADD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(?:useradd|adduser)\b[^\r\n|;&]{1,200}"#).expect("valid USERADD_RE")
+});
+
+static NEW_LOCALUSER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\bNew-LocalUser\b[^\r\n|;]{1,240}"#).expect("valid NEW_LOCALUSER_RE")
+});
+
+static PS_NAME_ARG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)-Name\s+("[^"]+"|'[^']+'|[^\s]+)"#).expect("valid PS_NAME_ARG_RE")
+});
+
+static PS_PASSWORD_ARG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)-Password\s+(\([^)]+\)|"[^"]+"|'[^']+'|[^\s]+)"#)
+        .expect("valid PS_PASSWORD_ARG_RE")
+});
+
+static USERADD_PASS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:-p|--password)\s+("[^"]+"|'[^']+'|[^\s]+)"#)
+        .expect("valid USERADD_PASS_RE")
+});
+
 static DOWNLOAD_AND_RUN_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     let raw: &[(&str, &str)] = &[
         (
@@ -90,7 +126,10 @@ impl Analyzer for ScriptAnalyzer {
     fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
         ctx.identification.primary.category == FormatCategory::Code
             || ctx.identification.primary.category == FormatCategory::Text
-            || matches!(ctx.identification.primary.id.as_str(), "html" | "svg")
+            || matches!(
+                ctx.identification.primary.id.as_str(),
+                "html" | "svg" | "xml"
+            )
     }
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
@@ -188,6 +227,9 @@ impl Analyzer for ScriptAnalyzer {
 
         // 2b. Windows cmd.exe caret obfuscation and LOLBin dropper chains (static check only).
         detect_windows_lolbin_dropper(text, &mut out);
+
+        // 2c. Account creation / persistence commands (exact username/password + offset).
+        detect_account_creation(text, &mut out);
 
         // 3. Layered static unmasking (only emit child artifacts if within decode depth).
         if ctx.decode_depth >= ctx.limits.max_decode_chain {
@@ -457,6 +499,123 @@ impl Analyzer for ScriptAnalyzer {
         }
 
         out
+    }
+}
+
+fn detect_account_creation(text: &str, out: &mut AnalyzerOutput) {
+    for cap in NET_USER_ADD_RE.captures_iter(text) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        let user = cap.get(1).map_or("", |m| m.as_str()).trim();
+        let pass = cap
+            .get(2)
+            .map(|m| m.as_str().trim())
+            .filter(|p| !p.starts_with('/'));
+        let detail = match pass {
+            Some(p) => format!(
+                "Account creation command detected (username={user}, password={p}). Never executed."
+            ),
+            None => format!("Account creation command detected (username={user}). Never executed."),
+        };
+        out.findings.push(FindingDraft {
+            title: "Account creation command (net user /add)".to_string(),
+            category: "script_security".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::Confirmed,
+            status: EvidenceStatus::Confirmed,
+            description: detail,
+            evidence: truncate_evidence(full.as_str(), 220),
+            offset: Some(full.start() as u64),
+            extraction_hint: None,
+        });
+    }
+
+    for cap in NET_LOCALGROUP_ADD_RE.captures_iter(text) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        let group = cap.get(1).map_or("", |m| m.as_str()).trim();
+        let member = cap.get(2).map_or("", |m| m.as_str()).trim();
+        out.findings.push(FindingDraft {
+            title: "Local group membership modification (net localgroup /add)".to_string(),
+            category: "script_security".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::Confirmed,
+            status: EvidenceStatus::Confirmed,
+            description: format!(
+                "Account persistence command detected (group={group}, member={member}). Never executed."
+            ),
+            evidence: truncate_evidence(full.as_str(), 220),
+            offset: Some(full.start() as u64),
+            extraction_hint: None,
+        });
+    }
+
+    for m in USERADD_RE.find_iter(text) {
+        let cmd = m.as_str();
+        let pass = USERADD_PASS_RE
+            .captures(cmd)
+            .and_then(|c| c.get(1))
+            .map(|x| x.as_str().trim());
+        let user = cmd.split_whitespace().last().unwrap_or("");
+        let detail = match pass {
+            Some(p) => format!(
+                "Unix account creation command detected (username={user}, password={p}). Never executed."
+            ),
+            None => {
+                format!("Unix account creation command detected (username={user}). Never executed.")
+            }
+        };
+        out.findings.push(FindingDraft {
+            title: "Account creation command (useradd/adduser)".to_string(),
+            category: "script_security".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::Confirmed,
+            status: EvidenceStatus::Confirmed,
+            description: detail,
+            evidence: truncate_evidence(cmd, 220),
+            offset: Some(m.start() as u64),
+            extraction_hint: None,
+        });
+    }
+
+    for m in NEW_LOCALUSER_RE.find_iter(text) {
+        let cmd = m.as_str();
+        let user = PS_NAME_ARG_RE
+            .captures(cmd)
+            .and_then(|c| c.get(1))
+            .map(|x| x.as_str().trim());
+        let pass = PS_PASSWORD_ARG_RE
+            .captures(cmd)
+            .and_then(|c| c.get(1))
+            .map(|x| x.as_str().trim());
+        let mut meta_parts = Vec::new();
+        if let Some(u) = user {
+            meta_parts.push(format!("username={u}"));
+        }
+        if let Some(p) = pass {
+            meta_parts.push(format!("password={p}"));
+        }
+        let detail = if meta_parts.is_empty() {
+            "PowerShell local account creation command detected. Never executed.".to_string()
+        } else {
+            format!(
+                "PowerShell local account creation command detected ({}). Never executed.",
+                meta_parts.join(", ")
+            )
+        };
+        out.findings.push(FindingDraft {
+            title: "Account creation command (New-LocalUser)".to_string(),
+            category: "script_security".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::Confirmed,
+            status: EvidenceStatus::Confirmed,
+            description: detail,
+            evidence: truncate_evidence(cmd, 220),
+            offset: Some(m.start() as u64),
+            extraction_hint: None,
+        });
     }
 }
 
