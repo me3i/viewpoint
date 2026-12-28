@@ -2661,6 +2661,26 @@ fn ext_for_content_type(ct: Option<&str>, data: &[u8]) -> &'static str {
             return "txt";
         }
     }
+    if data.starts_with(b"#!/") {
+        return "sh";
+    }
+    let sample = &data[..data.len().min(1024)];
+    if sample
+        .iter()
+        .all(|&b| (0x20..=0x7E).contains(&b) || matches!(b, b'\r' | b'\n' | b'\t'))
+    {
+        let lc = String::from_utf8_lossy(sample).to_ascii_lowercase();
+        if lc.contains("invoke-webrequest")
+            || lc.contains("invoke-expression")
+            || lc.contains("start-process")
+            || lc.contains("net.webclient")
+        {
+            return "ps1";
+        }
+        if sample.len() >= 16 {
+            return "txt";
+        }
+    }
     "bin"
 }
 
@@ -3117,11 +3137,20 @@ fn push_meta(
     value: impl Into<String>,
     offset: Option<u64>,
 ) {
+    let key = key.into();
+    let value = value.into();
+    if out
+        .metadata
+        .iter()
+        .any(|m| m.group == group && m.key == key && m.value == value)
+    {
+        return;
+    }
     if out.metadata.len() < MAX_METADATA_ENTRIES {
         out.metadata.push(MetadataEntry {
             group: group.to_string(),
-            key: key.into(),
-            value: value.into(),
+            key,
+            value,
             offset,
         });
     }
