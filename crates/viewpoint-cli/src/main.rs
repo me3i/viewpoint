@@ -797,6 +797,19 @@ fn format_report(
         );
     }
 
+    // 3b. WHO & WHEN (authorship, device, tool chain, GPS, timestamps — only real extracted fields)
+    let who_when = viewpoint_core::verdict::build_who_and_when(report);
+    if !who_when.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  {}WHO & WHEN{}", theme.accent_bold, theme.reset);
+        for (label, val) in who_when {
+            let line = format!("{label:<7} {val}");
+            for wrapped in wrap_text(&line, effective_w.saturating_sub(4)) {
+                let _ = writeln!(out, "    {}{wrapped}{}", theme.white, theme.reset);
+            }
+        }
+    }
+
     // 4. INSIDE (grouped routine children; individual lines for any child with flag/finding)
     let inside_lines = summarize_inside(report);
     if !inside_lines.is_empty() {

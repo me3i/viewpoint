@@ -48,3 +48,34 @@ All 10 clean fixtures produced zero `Medium`/`High`/`Critical` findings:
 - Dynamic execution / sandbox detonation (VIEWPOINT is strictly static, never executes analyzed files).
 - Encrypted/packed C2 configs or shellcode payloads requiring runtime decryption keys.
 - Signature-based detection parity claims against commercial AV engines.
+
+---
+
+## v1.11.0 — WHO & WHEN Block + Steganography CRACK Feasibility Assessment
+
+### Part 1: `WHO & WHEN` Authorship & Provenance Block
+Implemented `viewpoint_core::verdict::build_who_and_when(&InvestigationReport)` and surfaced it on both the **CLI summary** and the **TUI `OVERVIEW` tab** (single- and multi-artifact files). Every entry comes strictly from already-extracted metadata; absent fields are omitted.
+
+Verified on real files:
+- **`letter-image.jpg`**:
+  - `Device`: `Make: Canon | Model: Canon EOS R6 | BodySerialNumber: 083021002010 | LensModel: EF50mm f/1.8 STM | LensSerialNumber: 000029720b`
+  - `Tools`: `GIMP 2.10.28 -> 2.10.28 -> Adobe Photoshop Lightroom Classic 10.2 (Macintosh) -> Adobe Photoshop Camera Raw 14.0 -> Adobe Photoshop Camera Raw 14.0.1 (Windows) -> Adobe Photoshop 22.4 (Windows) (+1 more)`
+  - `GPS`: `GPSLatitude: 51.514418° (N), GPSLongitude: -0.094093° (W), GPSTimeStamp: 13:37:33 UTC`
+  - `When`: `CreateDate: 2022:02:25 13:37:33 | DateCreated: 20220215 | DateTime: 2022:02:15 17:23:40 | ...`
+- **`ransom-letter.doc`**:
+  - `Who`: `author: Ann Gree Shepherd | last_modified_by: user`
+  - `Tools`: `Normal -> Microsoft Office Word`
+  - `When`: `created: 2022-02-16 10:13:00 UTC | modified: 2022-02-23 09:09:00 UTC`
+  - `Revs`: `office revision: 4`
+- **`ransom-letter.pdf`**:
+  - `Who`: `author: Ann Gree Shepherd`
+  - `Tools`: `Microsoft® Word 2016`
+  - `When`: `creation_date: 2022-02-23 11:10:36+02:00 | mod_date: 2022-02-23 11:10:36+02:00 | ...`
+  - `Revs`: `pdf revisions: 2`
+
+### Part 2: Steganography Passphrase Attacks (Honest Feasibility Assessment)
+Neither `steghide`, `outguess`, nor `DeepSound` reference binaries are installed in this offline environment to generate ground-truth compatibility fixtures. Following the project's honesty rules (never ship unverified/fake crackers):
+- **steghide** (JPEG/BMP/WAV/AU): *Deferred / infeasible to verify blind* — requires bit-exact `MHashKeyGen` + `Selector` PRNG + `EmbData` + libmcrypt Rijndael-128 verification against real `steghide 0.5.1` output.
+- **outguess** (JPEG): *Deferred / infeasible to verify blind* — requires bit-exact version-specific RC4 PRNG + DCT coefficient header verification against real `outguess` output.
+- **DeepSound** (WAV): *Checked bytes on `3301.wav`* — no `DSCF` magic header found in raw bytes or 1/2/4-bit LSB streams (MSB-first). Full AES-256-CBC `DSCF` verifier deferred until a real DeepSound v2 reference fixture is available.
+- Consequently, `stegosteg_1559008553457.jpg` and `Cicada_3301_1586991734089.zip` (`3301.wav` + `welcome.jpg`) remain **honestly OUT-OF-SCOPE** (unsolved) without guessing or fabricating results.

@@ -543,6 +543,121 @@ fn push_unique(vec: &mut Vec<String>, item: String) {
     }
 }
 
+/// Build a unified, strictly evidence-backed "WHO & WHEN" authorship/provenance/timeline
+/// summary from metadata already extracted on the report's artifacts.
+/// Absent fields are omitted; nothing is guessed or defaulted.
+#[must_use]
+pub fn build_who_and_when(report: &InvestigationReport) -> Vec<(String, String)> {
+    let mut authors = Vec::new();
+    let mut orgs = Vec::new();
+    let mut devices = Vec::new();
+    let mut tools = Vec::new();
+    let mut gps = Vec::new();
+    let mut timestamps = Vec::new();
+    let mut revisions = Vec::new();
+
+    for art in &report.artifacts {
+        for m in &art.metadata {
+            let g = m.group.as_str();
+            let k = m.key.as_str();
+            let v = m.value.trim();
+            if v.is_empty() {
+                continue;
+            }
+            match (g, k) {
+                (
+                    "office" | "pdf_info" | "pdf" | "epub" | "exif" | "iptc" | "flac" | "ogg",
+                    "author" | "initial_creator" | "last_modified_by" | "printed_by" | "Artist"
+                    | "CameraOwnerName" | "By-line" | "artist",
+                ) => push_unique(&mut authors, format!("{k}: {v}")),
+                (
+                    "office" | "office_custom" | "pe_version",
+                    "company" | "manager" | "company_name",
+                ) => push_unique(&mut orgs, format!("{k}: {v}")),
+                (
+                    "exif",
+                    "Make" | "Model" | "BodySerialNumber" | "LensModel" | "LensSerialNumber"
+                    | "HostComputer",
+                ) => push_unique(&mut devices, format!("{k}: {v}")),
+                ("exif", "Software")
+                | ("office", "application" | "template")
+                | ("pdf_info", "creator" | "producer")
+                | (
+                    "xmp",
+                    "xmp:CreatorTool" | "stEvt:softwareAgent" | "pdf:Producer" | "GIMP:Version",
+                )
+                | ("elf", "compiler_comment")
+                | ("pe", "linker_version") => push_unique(&mut tools, v.to_string()),
+                (
+                    "exif_gps",
+                    "GPSLatitude" | "GPSLongitude" | "GPSAltitude" | "GPSTimeStamp"
+                    | "GPSDateStamp",
+                )
+                | ("isobmff_gps", "iso6709") => push_unique(&mut gps, format!("{k}: {v}")),
+                (
+                    "office" | "pdf_info" | "exif" | "iptc" | "image" | "pe" | "xmp",
+                    "created"
+                    | "modified"
+                    | "last_printed"
+                    | "creation_date"
+                    | "mod_date"
+                    | "DateTime"
+                    | "DateTimeOriginal"
+                    | "CreateDate"
+                    | "DateCreated"
+                    | "DigitalCreationDate"
+                    | "timestamp"
+                    | "build_timestamp"
+                    | "xmp:CreateDate"
+                    | "xmp:ModifyDate"
+                    | "stEvt:when",
+                ) => push_unique(&mut timestamps, format!("{k}: {v}")),
+                ("office" | "pdf", "revision" | "revisions") => {
+                    push_unique(&mut revisions, format!("{g} {k}: {v}"))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    if !authors.is_empty() {
+        out.push(("Who".to_string(), authors.join(" | ")));
+    }
+    if !orgs.is_empty() {
+        out.push(("Org".to_string(), orgs.join(" | ")));
+    }
+    if !devices.is_empty() {
+        out.push(("Device".to_string(), devices.join(" | ")));
+    }
+    if !tools.is_empty() {
+        let preview = if tools.len() > 6 {
+            let first: Vec<&str> = tools.iter().take(6).map(String::as_str).collect();
+            format!("{} (+{} more)", first.join(" -> "), tools.len() - 6)
+        } else {
+            tools.join(" -> ")
+        };
+        out.push(("Tools".to_string(), preview));
+    }
+    if !gps.is_empty() {
+        out.push(("GPS".to_string(), gps.join(", ")));
+    }
+    if !timestamps.is_empty() {
+        timestamps.sort();
+        let preview = if timestamps.len() > 6 {
+            let first: Vec<&str> = timestamps.iter().take(6).map(String::as_str).collect();
+            format!("{} (+{} more)", first.join(" | "), timestamps.len() - 6)
+        } else {
+            timestamps.join(" | ")
+        };
+        out.push(("When".to_string(), preview));
+    }
+    if !revisions.is_empty() {
+        out.push(("Revs".to_string(), revisions.join(", ")));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

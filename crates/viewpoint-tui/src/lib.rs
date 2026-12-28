@@ -2098,6 +2098,22 @@ impl App {
                     ]));
                 }
 
+                // 3b. WHO & WHEN (authorship, device, tool chain, GPS, timestamps)
+                let who_when = viewpoint_core::verdict::build_who_and_when(report);
+                if !who_when.is_empty() {
+                    out.push(Line::from(""));
+                    out.push(Line::from(Span::styled("  WHO & WHEN", accent)));
+                    for (label, val) in who_when {
+                        out.push(Line::from(Span::styled(
+                            format!(
+                                "    {label:<7} {}",
+                                clip_plain(&val, text_w.saturating_sub(14))
+                            ),
+                            self.text_style(),
+                        )));
+                    }
+                }
+
                 // 4. Inside (grouped routine PDF streams; always show flagged/finding children)
                 let children: Vec<&ArtifactRecord> = report.artifacts.iter().skip(1).collect();
                 if !children.is_empty() {
