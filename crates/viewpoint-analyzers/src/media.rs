@@ -34,15 +34,15 @@ impl Analyzer for MediaAnalyzer {
         } else if is_riff_avi(d) {
             analyze_avi(d, ctx.name, &mut out);
         } else if is_flac(d) {
-            analyze_flac(d, &mut out);
+            analyze_flac(d, ctx.name, &mut out);
         } else if is_ogg(d) {
-            analyze_ogg(d, &mut out);
+            analyze_ogg(d, ctx.name, &mut out);
         } else if is_isobmff_media(d) {
             analyze_isobmff(d, ctx.name, &mut out);
         } else if is_ebml(d) {
             analyze_ebml(d, &mut out);
         } else if is_mp3(d) {
-            analyze_mp3(d, &mut out);
+            analyze_mp3(d, ctx.name, &mut out);
         }
         out
     }
@@ -135,6 +135,8 @@ fn analyze_wav(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
             if list_type == b"INFO" {
                 parse_riff_info(&data[payload_start + 4..payload_end], "wav", out);
             }
+        } else if (id == b"id3 " || id == b"ID3 ") && payload_end - payload_start >= 10 {
+            analyze_mp3(&data[payload_start..payload_end], root_name, out);
         }
 
         out.structure.push(StructureNode {
@@ -308,7 +310,7 @@ fn check_riff_trailing(
     }
 }
 
-fn analyze_flac(data: &[u8], out: &mut AnalyzerOutput) {
+fn analyze_flac(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
     let mut pos = 4usize;
     let mut blocks = 0usize;
     while pos + 4 <= data.len() && blocks < 64 {
@@ -373,7 +375,7 @@ fn analyze_flac(data: &[u8], out: &mut AnalyzerOutput) {
                 let count =
                     u32::from_le_bytes([vc[vp], vc[vp + 1], vc[vp + 2], vc[vp + 3]]) as usize;
                 vp += 4;
-                for _ in 0..count.min(32) {
+                for _ in 0..count.min(128) {
                     if vp + 4 > vc.len() {
                         break;
                     }
@@ -385,16 +387,33 @@ fn analyze_flac(data: &[u8], out: &mut AnalyzerOutput) {
                     }
                     let comment = String::from_utf8_lossy(&vc[vp..vp + clen]).into_owned();
                     if let Some((k, v)) = comment.split_once('=') {
+                        let kl = k.to_ascii_lowercase();
                         out.metadata.push(MetadataEntry {
                             group: "flac".to_string(),
-                            key: k.to_ascii_lowercase(),
+                            key: kl.clone(),
                             value: v.to_string(),
                             offset: Some((start + vp) as u64),
                         });
+                        if kl == "lyrics" && !v.is_empty() {
+                            out.extracted.push(ExtractedArtifact {
+                                name: format!("{root_name}.lyrics.txt"),
+                                data: v.as_bytes().to_vec(),
+                                step: TransformationStep {
+                                    method: "flac_lyrics".to_string(),
+                                    detail: "FLAC Vorbis LYRICS comment".to_string(),
+                                    offset: Some((start + vp) as u64),
+                                    length: Some(v.len() as u64),
+                                },
+                                is_decode_step: false,
+                            });
+                        }
                     }
                     vp += clen;
                 }
             }
+        } else if btype == 6 && end - start >= 32 {
+            // FLAC METADATA_BLOCK_PICTURE (cover art)
+            parse_flac_picture(&data[start..end], root_name, start as u64, out);
         }
 
         out.structure.push(StructureNode {
@@ -414,7 +433,67 @@ fn analyze_flac(data: &[u8], out: &mut AnalyzerOutput) {
     }
 }
 
-fn analyze_ogg(data: &[u8], out: &mut AnalyzerOutput) {
+fn parse_flac_picture(pic: &[u8], root_name: &str, base_off: u64, out: &mut AnalyzerOutput) {
+    let mut p = 4usize; // skip picture_type (4)
+    if p + 4 > pic.len() {
+        return;
+    }
+    let mime_len = u32::from_be_bytes([pic[p], pic[p + 1], pic[p + 2], pic[p + 3]]) as usize;
+    p += 4;
+    if p.saturating_add(mime_len) + 4 > pic.len() {
+        return;
+    }
+    let mime = String::from_utf8_lossy(&pic[p..p + mime_len]).into_owned();
+    p += mime_len;
+    let desc_len = u32::from_be_bytes([pic[p], pic[p + 1], pic[p + 2], pic[p + 3]]) as usize;
+    p += 4;
+    if p.saturating_add(desc_len) + 20 > pic.len() {
+        return;
+    }
+    p += desc_len;
+    // Skip width(4), height(4), depth(4), colors(4)
+    p += 16;
+    let img_len = u32::from_be_bytes([pic[p], pic[p + 1], pic[p + 2], pic[p + 3]]) as usize;
+    p += 4;
+    if img_len == 0 || img_len > 4 * 1024 * 1024 || p.saturating_add(img_len) > pic.len() {
+        return;
+    }
+    let ext = image_ext_for_mime(&mime);
+    out.metadata.push(MetadataEntry {
+        group: "flac".to_string(),
+        key: "cover_art".to_string(),
+        value: format!("{mime} ({img_len} bytes)"),
+        offset: Some(base_off),
+    });
+    out.extracted.push(ExtractedArtifact {
+        name: format!("{root_name}.cover.{ext}"),
+        data: pic[p..p + img_len].to_vec(),
+        step: TransformationStep {
+            method: "flac_picture".to_string(),
+            detail: format!("FLAC embedded cover art ({mime})"),
+            offset: Some(base_off + p as u64),
+            length: Some(img_len as u64),
+        },
+        is_decode_step: false,
+    });
+}
+
+fn image_ext_for_mime(mime: &str) -> &'static str {
+    let m = mime.to_ascii_lowercase();
+    if m.contains("png") {
+        "png"
+    } else if m.contains("jpeg") || m.contains("jpg") {
+        "jpg"
+    } else if m.contains("webp") {
+        "webp"
+    } else if m.contains("gif") {
+        "gif"
+    } else {
+        "bin"
+    }
+}
+
+fn analyze_ogg(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
     let mut pos = 0usize;
     let mut pages = 0usize;
     while pos + 27 <= data.len() && pages < MAX_OGG_PAGES {
@@ -473,6 +552,66 @@ fn analyze_ogg(data: &[u8], out: &mut AnalyzerOutput) {
                 value: format!("0x{serial:08x}"),
                 offset: Some((pos + 14) as u64),
             });
+        } else if (pages == 1 || pages == 2) && body_end > body_start {
+            let body = &data[body_start..body_end];
+            let vc_slice = body
+                .strip_prefix(b"\x03vorbis")
+                .or_else(|| body.strip_prefix(b"OpusTags"));
+            if let Some(vc) = vc_slice
+                && vc.len() >= 8
+            {
+                let vendor_len = u32::from_le_bytes([vc[0], vc[1], vc[2], vc[3]]) as usize;
+                if 4 + vendor_len + 4 <= vc.len() {
+                    let vendor = String::from_utf8_lossy(&vc[4..4 + vendor_len]).into_owned();
+                    if !vendor.is_empty() {
+                        out.metadata.push(MetadataEntry {
+                            group: "ogg".to_string(),
+                            key: "vendor".to_string(),
+                            value: vendor,
+                            offset: Some(body_start as u64),
+                        });
+                    }
+                    let mut vp = 4 + vendor_len;
+                    let count =
+                        u32::from_le_bytes([vc[vp], vc[vp + 1], vc[vp + 2], vc[vp + 3]]) as usize;
+                    vp += 4;
+                    for _ in 0..count.min(64) {
+                        if vp + 4 > vc.len() {
+                            break;
+                        }
+                        let clen = u32::from_le_bytes([vc[vp], vc[vp + 1], vc[vp + 2], vc[vp + 3]])
+                            as usize;
+                        vp += 4;
+                        if vp.saturating_add(clen) > vc.len() {
+                            break;
+                        }
+                        let comment = String::from_utf8_lossy(&vc[vp..vp + clen]).into_owned();
+                        if let Some((k, v)) = comment.split_once('=') {
+                            let kl = k.to_ascii_lowercase();
+                            out.metadata.push(MetadataEntry {
+                                group: "ogg".to_string(),
+                                key: kl.clone(),
+                                value: v.to_string(),
+                                offset: Some((body_start + vp) as u64),
+                            });
+                            if kl == "lyrics" && !v.is_empty() {
+                                out.extracted.push(ExtractedArtifact {
+                                    name: format!("{root_name}.lyrics.txt"),
+                                    data: v.as_bytes().to_vec(),
+                                    step: TransformationStep {
+                                        method: "ogg_lyrics".to_string(),
+                                        detail: "OGG Vorbis LYRICS comment".to_string(),
+                                        offset: Some((body_start + vp) as u64),
+                                        length: Some(v.len() as u64),
+                                    },
+                                    is_decode_step: false,
+                                });
+                            }
+                        }
+                        vp += clen;
+                    }
+                }
+            }
         }
 
         if pages < 16 {
@@ -539,7 +678,7 @@ fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn analyze_mp3(data: &[u8], out: &mut AnalyzerOutput) {
+fn analyze_mp3(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
     let mut audio_off = 0usize;
     if data.len() >= 10 && data.starts_with(b"ID3") {
         let ver_major = data[3];
@@ -589,6 +728,58 @@ fn analyze_mp3(data: &[u8], out: &mut AnalyzerOutput) {
                         offset: Some(p as u64),
                     });
                 }
+            } else if fid == "COMM" && frame_end - (p + 10) > 4 {
+                let payload = &data[p + 10..frame_end];
+                let enc = payload[0];
+                let rest = &payload[4..]; // skip encoding(1) + lang(3)
+                let text = decode_id3_text_with_enc(enc, rest);
+                if !text.is_empty() {
+                    out.metadata.push(MetadataEntry {
+                        group: "id3v2".to_string(),
+                        key: "COMM".to_string(),
+                        value: text,
+                        offset: Some(p as u64),
+                    });
+                }
+            } else if fid == "USLT" && frame_end - (p + 10) > 4 {
+                let payload = &data[p + 10..frame_end];
+                let enc = payload[0];
+                let rest = &payload[4..];
+                let text = decode_id3_text_with_enc(enc, rest);
+                if !text.is_empty() {
+                    out.metadata.push(MetadataEntry {
+                        group: "id3v2".to_string(),
+                        key: "USLT".to_string(),
+                        value: format!("{} bytes (extracted)", text.len()),
+                        offset: Some(p as u64),
+                    });
+                    out.extracted.push(ExtractedArtifact {
+                        name: format!("{root_name}.lyrics.txt"),
+                        data: text.into_bytes(),
+                        step: TransformationStep {
+                            method: "id3v2_uslt".to_string(),
+                            detail: "ID3v2 USLT unsynchronized lyrics".to_string(),
+                            offset: Some(p as u64),
+                            length: Some(fsize as u64),
+                        },
+                        is_decode_step: false,
+                    });
+                }
+            } else if fid == "APIC" && frame_end - (p + 10) > 4 {
+                parse_id3_apic(&data[p + 10..frame_end], root_name, p as u64, out);
+            } else if fid.starts_with('W') && frame_end > p + 10 {
+                let url = String::from_utf8_lossy(&data[p + 10..frame_end])
+                    .trim_matches('\0')
+                    .trim()
+                    .to_string();
+                if !url.is_empty() {
+                    out.metadata.push(MetadataEntry {
+                        group: "id3v2".to_string(),
+                        key: fid,
+                        value: url,
+                        offset: Some(p as u64),
+                    });
+                }
             }
             p = frame_end;
             frames += 1;
@@ -599,26 +790,32 @@ fn analyze_mp3(data: &[u8], out: &mut AnalyzerOutput) {
     if data.len() >= 128 {
         let v1 = &data[data.len() - 128..];
         if &v1[0..3] == b"TAG" {
-            let title = String::from_utf8_lossy(&v1[3..33])
-                .trim_end_matches(['\0', ' '])
-                .to_string();
-            let artist = String::from_utf8_lossy(&v1[33..63])
-                .trim_end_matches(['\0', ' '])
-                .to_string();
-            if !title.is_empty() {
-                out.metadata.push(MetadataEntry {
-                    group: "id3v1".to_string(),
-                    key: "title".to_string(),
-                    value: title,
-                    offset: Some((data.len() - 128) as u64),
-                });
+            let base = (data.len() - 128) as u64;
+            for (slice, key, off_add) in [
+                (&v1[3..33], "title", 3u64),
+                (&v1[33..63], "artist", 33),
+                (&v1[63..93], "album", 63),
+                (&v1[93..97], "year", 93),
+                (&v1[97..125], "comment", 97),
+            ] {
+                let val = String::from_utf8_lossy(slice)
+                    .trim_end_matches(['\0', ' '])
+                    .to_string();
+                if !val.is_empty() {
+                    out.metadata.push(MetadataEntry {
+                        group: "id3v1".to_string(),
+                        key: key.to_string(),
+                        value: val,
+                        offset: Some(base + off_add),
+                    });
+                }
             }
-            if !artist.is_empty() {
+            if v1[127] != 255 {
                 out.metadata.push(MetadataEntry {
                     group: "id3v1".to_string(),
-                    key: "artist".to_string(),
-                    value: artist,
-                    offset: Some((data.len() - 128 + 33) as u64),
+                    key: "genre_id".to_string(),
+                    value: v1[127].to_string(),
+                    offset: Some(base + 127),
                 });
             }
         }
@@ -789,6 +986,10 @@ fn analyze_isobmff(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
                     });
                 }
             }
+            // Extract MP4/MOV udta atoms: GPS (©xyz), meta/ilst tags, cover art (covr), lyrics (©lyr).
+            if let Some(udta) = find_subbox(body, b"udta") {
+                parse_mp4_udta(udta, root_name, pos as u64, out);
+            }
         }
 
         out.structure.push(StructureNode {
@@ -822,6 +1023,66 @@ fn analyze_isobmff(data: &[u8], root_name: &str, out: &mut AnalyzerOutput) {
     }
 }
 
+fn decode_id3_text_with_enc(encoding: u8, body: &[u8]) -> String {
+    let raw = match encoding {
+        1 => {
+            if body.len() >= 2 && body[0] == 0xFE && body[1] == 0xFF {
+                decode_utf16_bytes(&body[2..], false)
+            } else if body.len() >= 2 && body[0] == 0xFF && body[1] == 0xFE {
+                decode_utf16_bytes(&body[2..], true)
+            } else {
+                decode_utf16_bytes(body, true)
+            }
+        }
+        2 => decode_utf16_bytes(body, false),
+        _ => String::from_utf8_lossy(body).into_owned(),
+    };
+    raw.trim_matches('\0').trim().to_string()
+}
+
+fn parse_id3_apic(payload: &[u8], root_name: &str, base_off: u64, out: &mut AnalyzerOutput) {
+    let enc = payload[0];
+    let rest = &payload[1..];
+    let Some(mime_end) = rest.iter().position(|&b| b == 0) else {
+        return;
+    };
+    let mime = String::from_utf8_lossy(&rest[..mime_end]).into_owned();
+    let after_mime = rest.get(mime_end + 2..).unwrap_or(&[]); // skip NUL + pic_type(1)
+    let img_start = if enc == 1 || enc == 2 {
+        after_mime
+            .windows(2)
+            .position(|w| w == [0, 0])
+            .map(|p| p + 2)
+    } else {
+        after_mime.iter().position(|&b| b == 0).map(|p| p + 1)
+    };
+    let Some(istart) = img_start else {
+        return;
+    };
+    let img = &after_mime[istart..];
+    if img.is_empty() || img.len() > 4 * 1024 * 1024 {
+        return;
+    }
+    let ext = image_ext_for_mime(&mime);
+    out.metadata.push(MetadataEntry {
+        group: "id3v2".to_string(),
+        key: "APIC".to_string(),
+        value: format!("{mime} ({} bytes)", img.len()),
+        offset: Some(base_off),
+    });
+    out.extracted.push(ExtractedArtifact {
+        name: format!("{root_name}.cover.{ext}"),
+        data: img.to_vec(),
+        step: TransformationStep {
+            method: "id3v2_apic".to_string(),
+            detail: format!("ID3v2 APIC cover art ({mime})"),
+            offset: Some(base_off),
+            length: Some(img.len() as u64),
+        },
+        is_decode_step: false,
+    });
+}
+
 fn find_subbox<'a>(parent: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
     let mut p = 0usize;
     while p + 8 <= parent.len() {
@@ -836,6 +1097,120 @@ fn find_subbox<'a>(parent: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
         p += sz;
     }
     None
+}
+
+fn parse_mp4_udta(udta: &[u8], root_name: &str, base_off: u64, out: &mut AnalyzerOutput) {
+    // Direct ©xyz ISO-6709 GPS coordinates inside udta (common in phone-recorded MP4/MOV).
+    if let Some(xyz) = find_subbox(udta, b"\xa9xyz")
+        && xyz.len() >= 4
+    {
+        let str_len = u16::from_be_bytes([xyz[0], xyz[1]]) as usize;
+        let start = 4usize.min(xyz.len());
+        let end = start.saturating_add(str_len).min(xyz.len());
+        let val = String::from_utf8_lossy(&xyz[start..end])
+            .trim_matches('\0')
+            .trim()
+            .to_string();
+        if !val.is_empty() {
+            out.metadata.push(MetadataEntry {
+                group: "isobmff_gps".to_string(),
+                key: "iso6709".to_string(),
+                value: val,
+                offset: Some(base_off),
+            });
+        }
+    }
+    // meta box (4-byte fullbox version/flags before child boxes) -> ilst
+    if let Some(meta) = find_subbox(udta, b"meta")
+        && meta.len() > 4
+        && let Some(ilst) = find_subbox(&meta[4..], b"ilst")
+    {
+        let mut p = 0usize;
+        let mut atoms = 0usize;
+        while p + 8 <= ilst.len() && atoms < 64 {
+            let sz = u32::from_be_bytes([ilst[p], ilst[p + 1], ilst[p + 2], ilst[p + 3]]) as usize;
+            if sz < 8 || p + sz > ilst.len() {
+                break;
+            }
+            let atom = &ilst[p + 4..p + 8];
+            let abody = &ilst[p + 8..p + sz];
+            if let Some(data_box) = find_subbox(abody, b"data")
+                && data_box.len() > 8
+            {
+                let payload = &data_box[8..];
+                if atom == b"covr" && !payload.is_empty() && payload.len() <= 4 * 1024 * 1024 {
+                    let ext = if payload.starts_with(b"\x89PNG") {
+                        "png"
+                    } else if payload.starts_with(b"\xFF\xD8\xFF") {
+                        "jpg"
+                    } else {
+                        "bin"
+                    };
+                    out.metadata.push(MetadataEntry {
+                        group: "isobmff_tag".to_string(),
+                        key: "cover_art".to_string(),
+                        value: format!("{} bytes", payload.len()),
+                        offset: Some(base_off + p as u64),
+                    });
+                    out.extracted.push(ExtractedArtifact {
+                        name: format!("{root_name}.cover.{ext}"),
+                        data: payload.to_vec(),
+                        step: TransformationStep {
+                            method: "mp4_covr".to_string(),
+                            detail: "MP4 embedded cover art (covr atom)".to_string(),
+                            offset: Some(base_off + p as u64),
+                            length: Some(payload.len() as u64),
+                        },
+                        is_decode_step: false,
+                    });
+                } else {
+                    let key = match atom {
+                        b"\xa9nam" => "title",
+                        b"\xa9ART" => "artist",
+                        b"aART" => "album_artist",
+                        b"\xa9alb" => "album",
+                        b"\xa9day" => "date",
+                        b"\xa9gen" => "genre",
+                        b"\xa9too" => "encoder",
+                        b"\xa9cmt" => "comment",
+                        b"\xa9lyr" => "lyrics",
+                        b"\xa9wrt" => "composer",
+                        b"\xa9xyz" => "gps_iso6709",
+                        _ => "",
+                    };
+                    if !key.is_empty() {
+                        let val = String::from_utf8_lossy(payload)
+                            .trim_matches('\0')
+                            .trim()
+                            .to_string();
+                        if !val.is_empty() {
+                            out.metadata.push(MetadataEntry {
+                                group: "isobmff_tag".to_string(),
+                                key: key.to_string(),
+                                value: val.clone(),
+                                offset: Some(base_off + p as u64),
+                            });
+                            if key == "lyrics" {
+                                out.extracted.push(ExtractedArtifact {
+                                    name: format!("{root_name}.lyrics.txt"),
+                                    data: val.into_bytes(),
+                                    step: TransformationStep {
+                                        method: "mp4_lyrics".to_string(),
+                                        detail: "MP4 ©lyr lyrics atom".to_string(),
+                                        offset: Some(base_off + p as u64),
+                                        length: None,
+                                    },
+                                    is_decode_step: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            p += sz;
+            atoms += 1;
+        }
+    }
 }
 
 fn analyze_ebml(data: &[u8], out: &mut AnalyzerOutput) {
@@ -1005,7 +1380,7 @@ mod tests {
         si[13] = 0xF0; // bps low=15 (16-bit)
         flac.extend_from_slice(&si);
         let mut out_flac = AnalyzerOutput::default();
-        analyze_flac(&flac, &mut out_flac);
+        analyze_flac(&flac, "test.flac", &mut out_flac);
         assert!(
             out_flac
                 .metadata
@@ -1018,7 +1393,7 @@ mod tests {
         mp3.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x10");
         mp3.extend_from_slice(b"TIT2\x00\x00\x00\x06\x00\x00\x00Hello");
         let mut out_mp3 = AnalyzerOutput::default();
-        analyze_mp3(&mp3, &mut out_mp3);
+        analyze_mp3(&mp3, "test.mp3", &mut out_mp3);
         assert!(
             out_mp3
                 .metadata
@@ -1033,7 +1408,7 @@ mod tests {
         ogg.push(8);
         ogg.extend_from_slice(b"OpusHead");
         let mut out_ogg = AnalyzerOutput::default();
-        analyze_ogg(&ogg, &mut out_ogg);
+        analyze_ogg(&ogg, "test.ogg", &mut out_ogg);
         assert!(
             out_ogg
                 .metadata
@@ -1071,6 +1446,115 @@ mod tests {
                 .any(|u| u.reason.to_ascii_lowercase().contains("drm")),
             "expected DRM unresolved item, got: {:?}",
             out.unresolved
+        );
+    }
+
+    #[test]
+    fn extracts_id3_apic_uslt_flac_picture_and_mp4_gps_covr_lyr() {
+        // ID3v2.3 with COMM, USLT, and APIC
+        let mut apic_body = vec![0u8]; // encoding latin-1
+        apic_body.extend_from_slice(b"image/png\0\x03cover\0\x89PNG\r\n\x1a\nDATA");
+        let mut uslt_body = vec![0u8];
+        uslt_body.extend_from_slice(b"enghello lyrics line");
+        let mut comm_body = vec![0u8];
+        comm_body.extend_from_slice(b"engsample comment");
+
+        let mut frames = Vec::new();
+        for (id, body) in [
+            (b"COMM", comm_body.as_slice()),
+            (b"USLT", uslt_body.as_slice()),
+            (b"APIC", apic_body.as_slice()),
+        ] {
+            frames.extend_from_slice(id);
+            frames.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            frames.extend_from_slice(&[0, 0]);
+            frames.extend_from_slice(body);
+        }
+        let sz = frames.len() as u32;
+        let syncsafe = [
+            ((sz >> 21) & 0x7F) as u8,
+            ((sz >> 14) & 0x7F) as u8,
+            ((sz >> 7) & 0x7F) as u8,
+            (sz & 0x7F) as u8,
+        ];
+        let mut mp3 = b"ID3\x03\x00\x00".to_vec();
+        mp3.extend_from_slice(&syncsafe);
+        mp3.extend_from_slice(&frames);
+        let mut out_mp3 = AnalyzerOutput::default();
+        analyze_mp3(&mp3, "song.mp3", &mut out_mp3);
+        assert!(out_mp3.metadata.iter().any(|m| m.key == "COMM"));
+        assert!(
+            out_mp3
+                .extracted
+                .iter()
+                .any(|e| e.name == "song.mp3.lyrics.txt")
+        );
+        assert!(
+            out_mp3
+                .extracted
+                .iter()
+                .any(|e| e.name == "song.mp3.cover.png")
+        );
+
+        // MP4 udta with ©xyz GPS + meta/ilst ©nam + ©lyr + covr
+        let mut udta_body = Vec::new();
+        let gps = b"+37.7749-122.4194/";
+        let mut xyz = Vec::new();
+        xyz.extend_from_slice(&(gps.len() as u16).to_be_bytes());
+        xyz.extend_from_slice(&[0x15, 0xC7]);
+        xyz.extend_from_slice(gps);
+        udta_body.extend_from_slice(&((8 + xyz.len()) as u32).to_be_bytes());
+        udta_body.extend_from_slice(b"\xa9xyz");
+        udta_body.extend_from_slice(&xyz);
+
+        let mut ilst = Vec::new();
+        for (atom, payload) in [
+            (b"\xa9nam", b"Track Title".as_slice()),
+            (b"\xa9lyr", b"Line 1\nLine 2".as_slice()),
+            (b"covr", b"\xFF\xD8\xFF\xE0JPEG".as_slice()),
+        ] {
+            let data_sz = 16 + payload.len();
+            let atom_sz = 8 + data_sz;
+            ilst.extend_from_slice(&(atom_sz as u32).to_be_bytes());
+            ilst.extend_from_slice(atom);
+            ilst.extend_from_slice(&(data_sz as u32).to_be_bytes());
+            ilst.extend_from_slice(b"data");
+            ilst.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+            ilst.extend_from_slice(payload);
+        }
+        let meta_sz = 12 + 8 + ilst.len();
+        udta_body.extend_from_slice(&(meta_sz as u32).to_be_bytes());
+        udta_body.extend_from_slice(b"meta");
+        udta_body.extend_from_slice(&[0, 0, 0, 0]);
+        udta_body.extend_from_slice(&((8 + ilst.len()) as u32).to_be_bytes());
+        udta_body.extend_from_slice(b"ilst");
+        udta_body.extend_from_slice(&ilst);
+
+        let mut out_mp4 = AnalyzerOutput::default();
+        parse_mp4_udta(&udta_body, "clip.mp4", 0, &mut out_mp4);
+        assert!(
+            out_mp4
+                .metadata
+                .iter()
+                .any(|m| m.group == "isobmff_gps" && m.value.contains("+37.7749-122.4194"))
+        );
+        assert!(
+            out_mp4
+                .metadata
+                .iter()
+                .any(|m| m.key == "title" && m.value == "Track Title")
+        );
+        assert!(
+            out_mp4
+                .extracted
+                .iter()
+                .any(|e| e.name == "clip.mp4.lyrics.txt")
+        );
+        assert!(
+            out_mp4
+                .extracted
+                .iter()
+                .any(|e| e.name == "clip.mp4.cover.jpg")
         );
     }
 }
