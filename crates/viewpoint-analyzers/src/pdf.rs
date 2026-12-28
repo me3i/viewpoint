@@ -46,7 +46,8 @@ impl Analyzer for PdfAnalyzer {
             });
         }
 
-        // Best-effort metadata: page count, /Author, and /Encrypt presence.
+        // Best-effort metadata: page count, /Info dictionary (all standard & custom keys),
+        // XMP packet, incremental revision count, and /Encrypt presence.
         let page_count = memmem::find_iter(data, b"/Page")
             .filter(|&p| {
                 let next = data.get(p + 5).copied().unwrap_or(b' ');
@@ -61,21 +62,14 @@ impl Analyzer for PdfAnalyzer {
                 offset: None,
             });
         }
-        if let Some(ap) = find_pdf_name(data, b"/Author") {
-            let rest = trim_pdf_ws(&data[(ap + 7).min(data.len())..data.len().min(ap + 263)]);
-            if let Some(inner) = rest.strip_prefix(b"(")
-                && let Some(end) = inner.iter().position(|&b| b == b')')
-            {
-                let author = String::from_utf8_lossy(&inner[..end]).into_owned();
-                if !author.is_empty() {
-                    out.metadata.push(MetadataEntry {
-                        group: "pdf".to_string(),
-                        key: "author".to_string(),
-                        value: author,
-                        offset: Some(ap as u64),
-                    });
-                }
-            }
+        let eof_count = memmem::find_iter(data, b"%%EOF").count();
+        if eof_count > 1 {
+            out.metadata.push(MetadataEntry {
+                group: "pdf".to_string(),
+                key: "revisions".to_string(),
+                value: eof_count.to_string(),
+                offset: None,
+            });
         }
         out.metadata.push(MetadataEntry {
             group: "pdf".to_string(),
@@ -202,6 +196,10 @@ impl Analyzer for PdfAnalyzer {
             value: obj_count.to_string(),
             offset: None,
         });
+
+        // 2b. Extract full /Info dictionary metadata (standard & custom keys) and uncompressed XMP.
+        extract_pdf_info_dict(data, &objects, &mut out);
+        extract_pdf_xmp(data, &mut out);
 
         // 3. Scan top-level non-stream bytes for whole-token PDF names.
         scan_pdf_structure(data, &stream_ranges, &objects, &objstm_texts, &mut out);
@@ -558,6 +556,245 @@ fn parse_indirect_ref(bytes: &[u8]) -> Option<u32> {
         num_s.parse::<u32>().ok()
     } else {
         None
+    }
+}
+
+fn extract_pdf_info_dict(data: &[u8], objects: &HashMap<u32, &[u8]>, out: &mut AnalyzerOutput) {
+    let mut dict_slice: Option<(&[u8], u64)> = None;
+    if let Some(info_pos) = find_pdf_name(data, b"/Info") {
+        let after =
+            trim_pdf_ws(&data[(info_pos + 5).min(data.len())..data.len().min(info_pos + 256)]);
+        if after.starts_with(b"<<") {
+            if let Some(end) = memmem::find(after, b">>") {
+                dict_slice = Some((&after[2..end], info_pos as u64));
+            }
+        } else if let Some(obj_num) = parse_indirect_ref(after)
+            && let Some(&body) = objects.get(&obj_num)
+            && let Some(start) = memmem::find(body, b"<<")
+            && let Some(end) = memmem::rfind(&body[start + 2..], b">>")
+        {
+            dict_slice = Some((&body[start + 2..start + 2 + end], info_pos as u64));
+        }
+    }
+
+    let std_keys: &[(&[u8], &str)] = &[
+        (b"/Title", "title"),
+        (b"/Author", "author"),
+        (b"/Subject", "subject"),
+        (b"/Keywords", "keywords"),
+        (b"/Creator", "creator"),
+        (b"/Producer", "producer"),
+        (b"/CreationDate", "creation_date"),
+        (b"/ModDate", "mod_date"),
+        (b"/Trapped", "trapped"),
+    ];
+
+    if let Some((dict, base_off)) = dict_slice {
+        let mut p = 0usize;
+        let mut emitted = 0usize;
+        while p < dict.len() && emitted < 64 {
+            while p < dict.len() && (dict[p].is_ascii_whitespace() || dict[p] == 0) {
+                p += 1;
+            }
+            if p >= dict.len() || dict[p] != b'/' {
+                p += 1;
+                continue;
+            }
+            let key_start = p;
+            p += 1;
+            while p < dict.len() && !is_pdf_name_end(dict[p]) {
+                p += 1;
+            }
+            let raw_key = &dict[key_start..p];
+            let key_name = std_keys
+                .iter()
+                .find(|(k, _)| *k == raw_key)
+                .map(|(_, label)| (*label).to_string())
+                .unwrap_or_else(|| String::from_utf8_lossy(&raw_key[1..]).into_owned());
+            let rest = trim_pdf_ws(&dict[p..]);
+            let consumed_ws = dict.len() - p - rest.len();
+            p += consumed_ws;
+
+            if let Some((val, used)) = parse_pdf_string_value(rest) {
+                let formatted = if matches!(key_name.as_str(), "creation_date" | "mod_date") {
+                    format_pdf_date(&val).unwrap_or(val)
+                } else {
+                    val
+                };
+                if !formatted.is_empty() {
+                    let group = if std_keys.iter().any(|(k, _)| *k == raw_key) {
+                        "pdf_info"
+                    } else {
+                        "pdf_info_custom"
+                    };
+                    out.metadata.push(MetadataEntry {
+                        group: group.to_string(),
+                        key: key_name.clone(),
+                        value: formatted.clone(),
+                        offset: Some(base_off),
+                    });
+                    if key_name == "author" {
+                        out.metadata.push(MetadataEntry {
+                            group: "pdf".to_string(),
+                            key: "author".to_string(),
+                            value: formatted,
+                            offset: Some(base_off),
+                        });
+                    }
+                    emitted += 1;
+                }
+                p += used;
+            } else if let Some(name_rest) = rest.strip_prefix(b"/") {
+                let mut np = 0usize;
+                while np < name_rest.len() && !is_pdf_name_end(name_rest[np]) {
+                    np += 1;
+                }
+                let val = String::from_utf8_lossy(&name_rest[..np]).into_owned();
+                if !val.is_empty() {
+                    out.metadata.push(MetadataEntry {
+                        group: "pdf_info".to_string(),
+                        key: key_name,
+                        value: val,
+                        offset: Some(base_off),
+                    });
+                    emitted += 1;
+                }
+                p += 1 + np;
+            }
+        }
+    } else {
+        // Fallback: check top-level /Author if no /Info dict resolved cleanly.
+        if let Some(ap) = find_pdf_name(data, b"/Author") {
+            let rest = trim_pdf_ws(&data[(ap + 7).min(data.len())..data.len().min(ap + 263)]);
+            if let Some((author, _)) = parse_pdf_string_value(rest)
+                && !author.is_empty()
+            {
+                out.metadata.push(MetadataEntry {
+                    group: "pdf".to_string(),
+                    key: "author".to_string(),
+                    value: author,
+                    offset: Some(ap as u64),
+                });
+            }
+        }
+    }
+}
+
+fn parse_pdf_string_value(s: &[u8]) -> Option<(String, usize)> {
+    if let Some(inner) = s.strip_prefix(b"(") {
+        let mut out = Vec::new();
+        let mut depth = 1usize;
+        let mut i = 0usize;
+        while i < inner.len() && out.len() < 1024 {
+            let b = inner[i];
+            if b == b'\\' && i + 1 < inner.len() {
+                let next = inner[i + 1];
+                match next {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'(' | b')' | b'\\' => out.push(next),
+                    _ => out.push(next),
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'(' {
+                depth += 1;
+                out.push(b);
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    let decoded = decode_pdf_text_bytes(&out);
+                    return Some((decoded, i + 2));
+                }
+                out.push(b);
+            } else {
+                out.push(b);
+            }
+            i += 1;
+        }
+        None
+    } else if let Some(inner) = s.strip_prefix(b"<")
+        && !s.starts_with(b"<<")
+    {
+        let end = inner.iter().position(|&b| b == b'>')?;
+        let hex: String = inner[..end]
+            .iter()
+            .filter(|b| !b.is_ascii_whitespace())
+            .map(|&b| b as char)
+            .collect();
+        let mut raw = Vec::with_capacity(hex.len() / 2);
+        let bytes = hex.as_bytes();
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            let pair = std::str::from_utf8(&bytes[i..i + 2]).ok()?;
+            raw.push(u8::from_str_radix(pair, 16).ok()?);
+            i += 2;
+        }
+        Some((decode_pdf_text_bytes(&raw), end + 2))
+    } else {
+        None
+    }
+}
+
+fn decode_pdf_text_bytes(raw: &[u8]) -> String {
+    if raw.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|p| u16::from_be_bytes([p[0], p[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+            .trim_matches('\0')
+            .trim()
+            .to_string()
+    } else if raw.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+            .trim_matches('\0')
+            .trim()
+            .to_string()
+    } else {
+        String::from_utf8_lossy(raw)
+            .trim_matches('\0')
+            .trim()
+            .to_string()
+    }
+}
+
+fn format_pdf_date(raw: &str) -> Option<String> {
+    let s = raw.strip_prefix("D:").unwrap_or(raw);
+    if s.len() < 8 || !s[..8].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y = &s[0..4];
+    let mo = &s[4..6];
+    let d = &s[6..8];
+    if s.len() >= 14 && s[8..14].bytes().all(|b| b.is_ascii_digit()) {
+        let h = &s[8..10];
+        let mi = &s[10..12];
+        let sec = &s[12..14];
+        let tz = s[14..].replace('\'', ":").trim_end_matches(':').to_string();
+        if tz.is_empty() {
+            Some(format!("{y}-{mo}-{d} {h}:{mi}:{sec}"))
+        } else {
+            Some(format!("{y}-{mo}-{d} {h}:{mi}:{sec}{tz}"))
+        }
+    } else {
+        Some(format!("{y}-{mo}-{d}"))
+    }
+}
+
+fn extract_pdf_xmp(data: &[u8], out: &mut AnalyzerOutput) {
+    if let Some(start) = memmem::find(data, b"<x:xmpmeta") {
+        let limit = data.len().min(start + 64 * 1024);
+        if let Some(end_rel) = memmem::find(&data[start..limit], b"</x:xmpmeta>") {
+            let xmp = &data[start..start + end_rel + 12];
+            crate::image_meta::parse_xmp_metadata(xmp, start as u64, out);
+        }
     }
 }
 

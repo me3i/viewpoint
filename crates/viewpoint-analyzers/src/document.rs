@@ -229,14 +229,22 @@ fn analyze_office(data: &[u8], kind: &str, out: &mut AnalyzerOutput) {
         }
     }
 
-    // Core & App metadata (OOXML)
+    // Core, App, Custom, and review/hidden-content metadata (OOXML)
     if let Some(core_xml) = read_zip_part(&mut archive, "docProps/core.xml") {
         for (tag, key) in [
             ("dc:title", "title"),
+            ("dc:subject", "subject"),
             ("dc:creator", "author"),
+            ("cp:keywords", "keywords"),
+            ("dc:description", "description"),
             ("cp:lastModifiedBy", "last_modified_by"),
+            ("cp:revision", "revision"),
+            ("cp:lastPrinted", "last_printed"),
             ("dcterms:created", "created"),
             ("dcterms:modified", "modified"),
+            ("cp:category", "category"),
+            ("cp:contentStatus", "content_status"),
+            ("dc:language", "language"),
         ] {
             if let Some(val) = extract_xml_tag_text(&core_xml, tag) {
                 out.metadata.push(MetadataEntry {
@@ -250,9 +258,23 @@ fn analyze_office(data: &[u8], kind: &str, out: &mut AnalyzerOutput) {
     }
     if let Some(app_xml) = read_zip_part(&mut archive, "docProps/app.xml") {
         for (tag, key) in [
+            ("Template", "template"),
+            ("TotalTime", "total_edit_time_min"),
+            ("Pages", "pages"),
+            ("Words", "words"),
+            ("Characters", "characters"),
             ("Application", "application"),
+            ("DocSecurity", "doc_security"),
+            ("Lines", "lines"),
+            ("Paragraphs", "paragraphs"),
             ("Company", "company"),
+            ("Manager", "manager"),
             ("AppVersion", "app_version"),
+            ("Slides", "slides"),
+            ("Notes", "notes"),
+            ("HiddenSlides", "hidden_slides"),
+            ("MMClips", "mm_clips"),
+            ("SharedDoc", "shared_doc"),
         ] {
             if let Some(val) = extract_xml_tag_text(&app_xml, tag) {
                 out.metadata.push(MetadataEntry {
@@ -264,21 +286,104 @@ fn analyze_office(data: &[u8], kind: &str, out: &mut AnalyzerOutput) {
             }
         }
     }
-    // ODT metadata
-    if kind == "odt"
-        && let Some(meta_xml) = read_zip_part(&mut archive, "meta.xml")
+    if let Some(custom_xml) = read_zip_part(&mut archive, "docProps/custom.xml") {
+        parse_ooxml_custom_props(&custom_xml, out);
+    }
+    // Comment, tracked-changes, and hidden sheet/slide presence.
+    let comment_parts: Vec<&String> = part_names
+        .iter()
+        .filter(|n| {
+            let l = n.to_ascii_lowercase();
+            l.ends_with("comments.xml")
+                || l.contains("threadedcomments")
+                || l.ends_with("commentsextended.xml")
+        })
+        .collect();
+    if !comment_parts.is_empty() {
+        out.metadata.push(MetadataEntry {
+            group: "office".to_string(),
+            key: "has_comments".to_string(),
+            value: format!("true ({} part(s))", comment_parts.len()),
+            offset: None,
+        });
+    }
+    if kind == "docx" {
+        let mut tracked = false;
+        if let Some(settings) = read_zip_part(&mut archive, "word/settings.xml")
+            && settings.contains("trackRevisions")
+        {
+            tracked = true;
+        }
+        if let Some(doc_xml) = read_zip_part(&mut archive, "word/document.xml")
+            && (doc_xml.contains("<w:ins ") || doc_xml.contains("<w:del "))
+        {
+            tracked = true;
+        }
+        if tracked {
+            out.metadata.push(MetadataEntry {
+                group: "office".to_string(),
+                key: "has_tracked_changes".to_string(),
+                value: "true".to_string(),
+                offset: None,
+            });
+        }
+    } else if kind == "xlsx"
+        && let Some(wb_xml) = read_zip_part(&mut archive, "xl/workbook.xml")
     {
-        for (tag, key) in [
-            ("dc:title", "title"),
-            ("dc:creator", "author"),
-            ("meta:generator", "application"),
-            ("meta:creation-date", "created"),
-        ] {
-            if let Some(val) = extract_xml_tag_text(&meta_xml, tag) {
+        let hidden = wb_xml.matches("state=\"hidden\"").count()
+            + wb_xml.matches("state=\"veryHidden\"").count();
+        if hidden > 0 {
+            out.metadata.push(MetadataEntry {
+                group: "office".to_string(),
+                key: "hidden_sheets".to_string(),
+                value: hidden.to_string(),
+                offset: None,
+            });
+        }
+    }
+    // ODT metadata
+    if kind == "odt" {
+        if let Some(meta_xml) = read_zip_part(&mut archive, "meta.xml") {
+            for (tag, key) in [
+                ("dc:title", "title"),
+                ("dc:subject", "subject"),
+                ("dc:description", "description"),
+                ("dc:creator", "author"),
+                ("meta:initial-creator", "initial_creator"),
+                ("meta:keyword", "keywords"),
+                ("meta:generator", "application"),
+                ("meta:creation-date", "created"),
+                ("dc:date", "modified"),
+                ("meta:editing-cycles", "revision"),
+                ("meta:editing-duration", "edit_duration"),
+                ("meta:print-date", "last_printed"),
+                ("meta:printed-by", "printed_by"),
+            ] {
+                if let Some(val) = extract_xml_tag_text(&meta_xml, tag) {
+                    out.metadata.push(MetadataEntry {
+                        group: "office".to_string(),
+                        key: key.to_string(),
+                        value: val,
+                        offset: None,
+                    });
+                }
+            }
+            parse_odf_user_defined(&meta_xml, out);
+        }
+        if let Some(content_xml) = read_zip_part(&mut archive, "content.xml") {
+            if content_xml.contains("<text:tracked-changes") {
                 out.metadata.push(MetadataEntry {
                     group: "office".to_string(),
-                    key: key.to_string(),
-                    value: val,
+                    key: "has_tracked_changes".to_string(),
+                    value: "true".to_string(),
+                    offset: None,
+                });
+            }
+            if content_xml.contains("<office:annotation") {
+                out.metadata.push(MetadataEntry {
+                    group: "office".to_string(),
+                    key: "has_comments".to_string(),
+                    value: "true".to_string(),
                     offset: None,
                 });
             }
@@ -419,8 +524,15 @@ fn analyze_epub(data: &[u8], out: &mut AnalyzerOutput) {
             for (tag, key) in [
                 ("dc:title", "title"),
                 ("dc:creator", "author"),
+                ("dc:contributor", "contributor"),
+                ("dc:subject", "subject"),
+                ("dc:description", "description"),
+                ("dc:publisher", "publisher"),
+                ("dc:date", "date"),
+                ("dc:rights", "rights"),
                 ("dc:language", "language"),
                 ("dc:identifier", "identifier"),
+                ("dc:source", "source"),
             ] {
                 if let Some(val) = extract_xml_tag_text(&opf_xml, tag) {
                     out.metadata.push(MetadataEntry {
@@ -764,6 +876,71 @@ fn analyze_html(data: &[u8], out: &mut AnalyzerOutput) {
             offset: Some(pos as u64),
             extraction_hint: None,
         });
+    }
+}
+
+fn parse_ooxml_custom_props(xml: &str, out: &mut AnalyzerOutput) {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while let Some(rel) = xml[pos..].find("<property ") {
+        if count >= 64 {
+            break;
+        }
+        let start = pos + rel;
+        let Some(gt_rel) = xml[start..].find('>') else {
+            break;
+        };
+        let header = &xml[start..start + gt_rel + 1];
+        let body_start = start + gt_rel + 1;
+        let Some(close_rel) = xml[body_start..].find("</property>") else {
+            break;
+        };
+        let body = &xml[body_start..body_start + close_rel];
+        if let Some(name) = extract_attr_value(header, "name") {
+            let val = strip_xml_tags(body).trim().to_string();
+            if !val.is_empty() {
+                out.metadata.push(MetadataEntry {
+                    group: "office_custom".to_string(),
+                    key: name,
+                    value: val.chars().take(256).collect(),
+                    offset: None,
+                });
+                count += 1;
+            }
+        }
+        pos = body_start + close_rel + 11;
+    }
+}
+
+fn parse_odf_user_defined(xml: &str, out: &mut AnalyzerOutput) {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while let Some(rel) = xml[pos..].find("<meta:user-defined ") {
+        if count >= 64 {
+            break;
+        }
+        let start = pos + rel;
+        let Some(gt_rel) = xml[start..].find('>') else {
+            break;
+        };
+        let header = &xml[start..start + gt_rel + 1];
+        let body_start = start + gt_rel + 1;
+        let Some(close_rel) = xml[body_start..].find("</meta:user-defined>") else {
+            break;
+        };
+        let body = xml[body_start..body_start + close_rel].trim();
+        if let Some(name) = extract_attr_value(header, "meta:name")
+            && !body.is_empty()
+        {
+            out.metadata.push(MetadataEntry {
+                group: "office_custom".to_string(),
+                key: name,
+                value: body.chars().take(256).collect(),
+                offset: None,
+            });
+            count += 1;
+        }
+        pos = body_start + close_rel + 20;
     }
 }
 

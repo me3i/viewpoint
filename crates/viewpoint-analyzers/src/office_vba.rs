@@ -76,6 +76,157 @@ impl Analyzer for OleOfficeAnalyzer {
     }
 }
 
+/// Parse `[MS-OLEPS]` `\x05SummaryInformation` or `\x05DocumentSummaryInformation` stream.
+fn parse_ole_property_set(data: &[u8], is_doc_summary: bool, out: &mut AnalyzerOutput) {
+    // PropertySetStream header: byteOrder(2=0xFFFE), version(2), sysId(4), clsid(16), numPropSets(4)
+    if data.len() < 48 {
+        return;
+    }
+    let byte_order = u16::from_le_bytes([data[0], data[1]]);
+    if byte_order != 0xFFFE {
+        return;
+    }
+    let num_sets = u32::from_le_bytes([data[24], data[25], data[26], data[27]]) as usize;
+    if num_sets == 0 || num_sets > 8 {
+        return;
+    }
+    // Each FMTID+Offset entry is 20 bytes starting at offset 28.
+    let set_off = u32::from_le_bytes([data[44], data[45], data[46], data[47]]) as usize;
+    let Some(ps) = data.get(set_off..) else {
+        return;
+    };
+    if ps.len() < 8 {
+        return;
+    }
+    let num_props = u32::from_le_bytes([ps[4], ps[5], ps[6], ps[7]]) as usize;
+    for i in 0..num_props.min(64) {
+        let e = 8 + i * 8;
+        if e + 8 > ps.len() {
+            break;
+        }
+        let pid = u32::from_le_bytes([ps[e], ps[e + 1], ps[e + 2], ps[e + 3]]);
+        let val_off = u32::from_le_bytes([ps[e + 4], ps[e + 5], ps[e + 6], ps[e + 7]]) as usize;
+        if val_off + 4 > ps.len() {
+            continue;
+        }
+        let key = if is_doc_summary {
+            match pid {
+                2 => "category",
+                14 => "manager",
+                15 => "company",
+                _ => continue,
+            }
+        } else {
+            match pid {
+                2 => "title",
+                3 => "subject",
+                4 => "author",
+                5 => "keywords",
+                6 => "comments",
+                7 => "template",
+                8 => "last_modified_by",
+                9 => "revision",
+                10 => "edit_time_min",
+                11 => "last_printed",
+                12 => "created",
+                13 => "modified",
+                14 => "pages",
+                15 => "words",
+                16 => "characters",
+                18 => "application",
+                _ => continue,
+            }
+        };
+        let vt = u32::from_le_bytes([
+            ps[val_off],
+            ps[val_off + 1],
+            ps[val_off + 2],
+            ps[val_off + 3],
+        ]) & 0xFFFF;
+        let payload = &ps[val_off + 4..];
+        let val = match vt {
+            // VT_I4 (3)
+            3 if payload.len() >= 4 => {
+                let n = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                Some(n.to_string())
+            }
+            // VT_LPSTR (30)
+            30 if payload.len() >= 4 => {
+                let len =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                let end = 4usize.saturating_add(len.min(512)).min(payload.len());
+                let raw = &payload[4..end];
+                let clean = raw.split(|&b| b == 0).next().unwrap_or(raw);
+                let s = String::from_utf8_lossy(clean).trim().to_string();
+                if s.is_empty() { None } else { Some(s) }
+            }
+            // VT_LPWSTR (31)
+            31 if payload.len() >= 4 => {
+                let chars =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                let byte_len = chars.min(256).saturating_mul(2);
+                let end = 4usize.saturating_add(byte_len).min(payload.len());
+                let units: Vec<u16> = payload[4..end]
+                    .chunks_exact(2)
+                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                    .take_while(|&u| u != 0)
+                    .collect();
+                let s = String::from_utf16_lossy(&units).trim().to_string();
+                if s.is_empty() { None } else { Some(s) }
+            }
+            // VT_FILETIME (64): 100-ns intervals since 1601-01-01 UTC
+            64 if payload.len() >= 8 => {
+                let ft = u64::from_le_bytes([
+                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
+                    payload[6], payload[7],
+                ]);
+                if pid == 10 {
+                    // EditTime is a duration in 100-ns ticks.
+                    let mins = ft / 600_000_000;
+                    Some(mins.to_string())
+                } else if ft > 116_444_736_000_000_000 {
+                    let unix_secs = ((ft - 116_444_736_000_000_000) / 10_000_000) as i64;
+                    format_unix_utc(unix_secs)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(v) = val {
+            out.metadata.push(MetadataEntry {
+                group: "office".to_string(),
+                key: key.to_string(),
+                value: v,
+                offset: Some((set_off + val_off) as u64),
+            });
+        }
+    }
+}
+
+fn format_unix_utc(unix_secs: i64) -> Option<String> {
+    if !(0..=4_102_444_800).contains(&unix_secs) {
+        return None;
+    }
+    let days = unix_secs / 86_400;
+    let rem = unix_secs % 86_400;
+    let h = rem / 3_600;
+    let m = (rem % 3_600) / 60;
+    let s = rem % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    Some(format!("{yr:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02} UTC"))
+}
+
 /// Inspect raw OLE2/CFBF bytes (either a legacy Office document or an extracted `vbaProject.bin`).
 /// Extracts any VBA macro source streams into `out.extracted` and emits findings when auto-run
 /// triggers are combined with program launch or download indicators.
@@ -131,6 +282,12 @@ fn inspect_ole_vba_inner(data: &[u8], parent_name: &str, depth: usize, out: &mut
         }
         if lower_name == "encryptedpackage" {
             has_encrypted_package = true;
+            continue;
+        }
+        // OLE2 PropertySet streams (\x05SummaryInformation & \x05DocumentSummaryInformation).
+        if lower_name.ends_with("summaryinformation") && depth == 0 {
+            let is_doc_summary = lower_name.ends_with("documentsummaryinformation");
+            parse_ole_property_set(bytes, is_doc_summary, out);
             continue;
         }
         // Embedded OLE10Native packages inside legacy Office documents (e.g. .lnk / .exe / .pdf).
