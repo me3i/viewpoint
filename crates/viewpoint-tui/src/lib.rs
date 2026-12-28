@@ -1247,64 +1247,38 @@ impl App {
             self.dim_style()
         };
 
-        if self.screen == Screen::Home {
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(1)])
-                .split(area);
-            self.render_home(frame, chunks[0]);
-            let footer = Paragraph::new(Span::styled(clip_plain(&footer_text, w), footer_style));
-            frame.render_widget(footer, chunks[1]);
-        } else {
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(3),
-                    Constraint::Min(1),
-                    Constraint::Length(1),
-                ])
-                .split(area);
+        let screen_label = match self.screen {
+            Screen::Home => "HOME",
+            Screen::Browser if self.picking_wordlist => "PICK WORDLIST",
+            Screen::Browser if self.picking_rule_file => "PICK RULE FILE",
+            Screen::Browser => "BROWSER",
+            Screen::Investigation if self.tab == Tab::Crack => "INVESTIGATION // CRACK",
+            Screen::Investigation => "INVESTIGATION",
+            Screen::Workspaces => "WORKSPACES",
+            Screen::History => "HISTORY",
+            Screen::CanScan => "CAN SCAN",
+        };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        self.render_top_bar(frame, chunks[0], screen_label);
 
-            let screen_label = match self.screen {
-                Screen::Home => "HOME",
-                Screen::Browser if self.picking_wordlist => "PICK WORDLIST",
-                Screen::Browser if self.picking_rule_file => "PICK RULE FILE",
-                Screen::Browser => "BROWSER",
-                Screen::Investigation if self.tab == Tab::Crack => "INVESTIGATION // CRACK",
-                Screen::Investigation => "INVESTIGATION",
-                Screen::Workspaces => "WORKSPACES",
-                Screen::History => "HISTORY",
-                Screen::CanScan => "CAN SCAN",
-            };
-            let header_line = if w < 46 {
-                Line::from(vec![
-                    Span::styled(" [X] ", self.border_style()),
-                    Span::styled("VIEWPOINT ", self.accent_style()),
-                    Span::styled(format!("[{screen_label}]"), self.text_style()),
-                ])
-            } else {
-                Line::from(vec![
-                    Span::styled(" [X] ", self.border_style()),
-                    Span::styled("VIEWPOINT ", self.accent_style()),
-                    Span::styled("// THE OMNISCIENT EYE  ", self.dim_style()),
-                    Span::styled(format!("[{screen_label}]"), self.text_style()),
-                ])
-            };
-            let header = Paragraph::new(header_line).block(self.rounded_block(""));
-            frame.render_widget(header, chunks[0]);
-
-            match self.screen {
-                Screen::Home => self.render_home(frame, chunks[1]),
-                Screen::Browser => self.render_browser(frame, chunks[1]),
-                Screen::Investigation => self.render_investigation(frame, chunks[1]),
-                Screen::Workspaces => self.render_workspaces(frame, chunks[1]),
-                Screen::History => self.render_history(frame, chunks[1]),
-                Screen::CanScan => self.render_can_scan(frame, chunks[1]),
-            }
-
-            let footer = Paragraph::new(Span::styled(clip_plain(&footer_text, w), footer_style));
-            frame.render_widget(footer, chunks[2]);
+        match self.screen {
+            Screen::Home => self.render_home(frame, chunks[1]),
+            Screen::Browser => self.render_browser(frame, chunks[1]),
+            Screen::Investigation => self.render_investigation(frame, chunks[1]),
+            Screen::Workspaces => self.render_workspaces(frame, chunks[1]),
+            Screen::History => self.render_history(frame, chunks[1]),
+            Screen::CanScan => self.render_can_scan(frame, chunks[1]),
         }
+
+        let footer = Paragraph::new(Span::styled(clip_plain(&footer_text, w), footer_style));
+        frame.render_widget(footer, chunks[2]);
 
         if self.post_crack_pending.is_some() {
             self.render_analyzing_overlay(frame, area);
@@ -1314,6 +1288,76 @@ impl App {
         } else if self.show_export {
             self.render_export_overlay(frame, area);
         }
+    }
+
+    /// Persistent top chrome rendered on every screen: medium-small VIEWPOINT
+    /// wordmark, small version number, lowercase `by me3i`, and right-aligned
+    /// screen pill.
+    fn render_top_bar(&self, frame: &mut Frame<'_>, area: Rect, screen_label: &str) {
+        let inner_w = area.width.saturating_sub(2) as usize;
+        let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let mark_style = if self.color_support.enabled() {
+            Style::default()
+                .fg(self.crimson())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
+        };
+        let title_style = self.accent_style().add_modifier(Modifier::BOLD);
+        let ver_style = self.dim_style();
+        let author_style = self.dim_style().add_modifier(Modifier::ITALIC);
+
+        let line = if inner_w >= 64 {
+            let brand = "◈ V I E W P O I N T";
+            let left_text = format!(" {brand}  {ver} · by me3i");
+            let right_text = format!("[{screen_label}] ");
+            let left_w = display_width(&left_text);
+            let right_w = display_width(&right_text);
+            let gap = inner_w.saturating_sub(left_w + right_w);
+            Line::from(vec![
+                Span::styled(" ◈ ", mark_style),
+                Span::styled("V I E W P O I N T", title_style),
+                Span::styled("  ", self.dim_style()),
+                Span::styled(ver, ver_style),
+                Span::styled(" · ", self.dim_style()),
+                Span::styled("by me3i", author_style),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(right_text, self.text_style()),
+            ])
+        } else if inner_w >= 44 {
+            let left_text = format!(" ◈ VIEWPOINT {ver} by me3i");
+            let right_text = format!("[{screen_label}] ");
+            let left_w = display_width(&left_text);
+            let right_w = display_width(&right_text);
+            if left_w + right_w < inner_w {
+                let gap = inner_w.saturating_sub(left_w + right_w);
+                Line::from(vec![
+                    Span::styled(" ◈ ", mark_style),
+                    Span::styled("VIEWPOINT ", title_style),
+                    Span::styled(ver, ver_style),
+                    Span::styled(" by me3i", author_style),
+                    Span::raw(" ".repeat(gap)),
+                    Span::styled(right_text, self.text_style()),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(" ◈ ", mark_style),
+                    Span::styled("VIEWPOINT ", title_style),
+                    Span::styled(ver, ver_style),
+                    Span::styled(" by me3i", author_style),
+                ])
+            }
+        } else {
+            Line::from(vec![
+                Span::styled(" ◈ ", mark_style),
+                Span::styled("VIEWPOINT ", title_style),
+                Span::styled(ver, ver_style),
+                Span::styled(" by me3i", author_style),
+            ])
+        };
+
+        let header = Paragraph::new(line).block(self.rounded_block(""));
+        frame.render_widget(header, area);
     }
 
     fn render_analyzing_overlay(&self, frame: &mut Frame<'_>, area: Rect) {
