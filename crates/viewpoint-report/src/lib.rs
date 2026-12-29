@@ -1,6 +1,9 @@
-//! Report generators (JSON, Markdown, self-contained HTML) and safe artifact exporter.
+//! Report generators (JSON, Markdown, self-contained HTML, pure-Rust PDF) and safe artifact exporter.
 
 #![forbid(unsafe_code)]
+
+mod pdf_export;
+pub use pdf_export::render_pdf;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -8,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use viewpoint_core::verdict::compute_verdict;
+use viewpoint_core::verdict::{build_who_and_when, compute_verdict};
 use viewpoint_core::{ArtifactRecord, InvestigationReport, Severity};
 
 /// Errors produced when rendering or writing reports.
@@ -96,6 +99,16 @@ pub fn render_markdown(report: &InvestigationReport) -> String {
     }
     let _ = writeln!(out);
 
+    let who_when = build_who_and_when(report);
+    if !who_when.is_empty() {
+        let _ = writeln!(out, "## WHO & WHEN");
+        let _ = writeln!(out);
+        for (label, value) in &who_when {
+            let _ = writeln!(out, "- **{}:** {}", md_escape(label), md_escape(value));
+        }
+        let _ = writeln!(out);
+    }
+
     if let Some(root) = report.artifacts.first() {
         let _ = writeln!(out, "## Root Hashes");
         let _ = writeln!(out);
@@ -157,11 +170,93 @@ pub fn render_markdown(report: &InvestigationReport) -> String {
                 f.artifact_id,
                 off,
                 md_escape(&f.title),
-                md_escape(&f.evidence.chars().take(100).collect::<String>())
+                md_escape(&f.evidence)
             );
         }
     }
     let _ = writeln!(out);
+
+    let total_ind: usize = report.artifacts.iter().map(|a| a.indicators.len()).sum();
+    if total_ind > 0 {
+        let _ = writeln!(out, "## Indicators ({total_ind})");
+        let _ = writeln!(out);
+        for a in &report.artifacts {
+            if a.indicators.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "### {} `{}`", a.id, md_escape(&a.name));
+            for ind in &a.indicators {
+                let off = ind
+                    .offset
+                    .map(|o| format!(" @ `0x{o:x}`"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "- **{}**: `{}`{off}",
+                    md_escape(&ind.kind),
+                    md_escape(&ind.value)
+                );
+            }
+            let _ = writeln!(out);
+        }
+    }
+
+    let total_meta: usize = report.artifacts.iter().map(|a| a.metadata.len()).sum();
+    if total_meta > 0 {
+        let _ = writeln!(out, "## Full Metadata ({total_meta} entries)");
+        let _ = writeln!(out);
+        for a in &report.artifacts {
+            if a.metadata.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "### {} `{}`", a.id, md_escape(&a.name));
+            let _ = writeln!(out, "| Group | Key | Value | Offset |");
+            let _ = writeln!(out, "|---|---|---|---|");
+            for m in &a.metadata {
+                let off = m
+                    .offset
+                    .map(|o| format!("0x{o:x}"))
+                    .unwrap_or_else(|| "-".to_string());
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {off} |",
+                    md_escape(&m.group),
+                    md_escape(&m.key),
+                    md_escape(&m.value)
+                );
+            }
+            let _ = writeln!(out);
+        }
+    }
+
+    let previews: Vec<_> = report
+        .artifacts
+        .iter()
+        .filter(|a| {
+            a.text_preview
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .collect();
+    if !previews.is_empty() {
+        let _ = writeln!(out, "## Text Previews & Decoded Output");
+        let _ = writeln!(out);
+        for a in previews {
+            if let Some(prev) = &a.text_preview {
+                let _ = writeln!(
+                    out,
+                    "### {} `{}` ({} bytes)",
+                    a.id,
+                    md_escape(&a.name),
+                    a.size
+                );
+                let _ = writeln!(out, "```text");
+                let _ = writeln!(out, "{prev}");
+                let _ = writeln!(out, "```");
+                let _ = writeln!(out);
+            }
+        }
+    }
 
     if !report.unresolved.is_empty() {
         let _ = writeln!(out, "## Unresolved Items & Limits");
@@ -269,6 +364,20 @@ ul{{margin:6px 0;padding-left:20px}}
     );
     let _ = writeln!(out, "</section>");
 
+    let who_when = build_who_and_when(report);
+    if !who_when.is_empty() {
+        let _ = writeln!(out, "<h2>WHO &amp; WHEN</h2><table><tbody>");
+        for (label, value) in &who_when {
+            let _ = writeln!(
+                out,
+                "<tr><th>{}</th><td>{}</td></tr>",
+                html_escape(label),
+                html_escape(value)
+            );
+        }
+        let _ = writeln!(out, "</tbody></table>");
+    }
+
     if let Some(root) = report.artifacts.first() {
         let _ = writeln!(out, "<h2>Root Hashes</h2><table><tbody>");
         for (alg, val) in [
@@ -338,10 +447,89 @@ ul{{margin:6px 0;padding-left:20px}}
             f.status,
             html_escape(&f.artifact_id.0),
             html_escape(&f.title),
-            html_escape(&f.evidence.chars().take(180).collect::<String>())
+            html_escape(&f.evidence)
         );
     }
     let _ = writeln!(out, "</tbody></table>");
+
+    let total_ind: usize = report.artifacts.iter().map(|a| a.indicators.len()).sum();
+    if total_ind > 0 {
+        let _ = writeln!(
+            out,
+            "<h2>Indicators ({total_ind})</h2><table><thead><tr><th>Artifact</th><th>Kind</th><th>Value</th><th>Offset</th></tr></thead><tbody>"
+        );
+        for a in &report.artifacts {
+            for ind in &a.indicators {
+                let off = ind
+                    .offset
+                    .map(|o| format!("0x{o:x}"))
+                    .unwrap_or_else(|| "-".to_string());
+                let _ = writeln!(
+                    out,
+                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td><code>{off}</code></td></tr>",
+                    html_escape(&a.id.0),
+                    html_escape(&ind.kind),
+                    html_escape(&ind.value)
+                );
+            }
+        }
+        let _ = writeln!(out, "</tbody></table>");
+    }
+
+    let total_meta: usize = report.artifacts.iter().map(|a| a.metadata.len()).sum();
+    if total_meta > 0 {
+        let _ = writeln!(out, "<h2>Full Metadata ({total_meta} entries)</h2>");
+        for a in &report.artifacts {
+            if a.metadata.is_empty() {
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "<h3>{} — <code>{}</code></h3><table><thead><tr><th>Group</th><th>Key</th><th>Value</th><th>Offset</th></tr></thead><tbody>",
+                html_escape(&a.id.0),
+                html_escape(&a.name)
+            );
+            for m in &a.metadata {
+                let off = m
+                    .offset
+                    .map(|o| format!("0x{o:x}"))
+                    .unwrap_or_else(|| "-".to_string());
+                let _ = writeln!(
+                    out,
+                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td><code>{off}</code></td></tr>",
+                    html_escape(&m.group),
+                    html_escape(&m.key),
+                    html_escape(&m.value)
+                );
+            }
+            let _ = writeln!(out, "</tbody></table>");
+        }
+    }
+
+    let previews: Vec<_> = report
+        .artifacts
+        .iter()
+        .filter(|a| {
+            a.text_preview
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .collect();
+    if !previews.is_empty() {
+        let _ = writeln!(out, "<h2>Text Previews &amp; Decoded Output</h2>");
+        for a in previews {
+            if let Some(prev) = &a.text_preview {
+                let _ = writeln!(
+                    out,
+                    "<div class=\"card\"><h3>{} — <code>{}</code> ({} bytes)</h3><pre>{}</pre></div>",
+                    html_escape(&a.id.0),
+                    html_escape(&a.name),
+                    a.size,
+                    html_escape(prev)
+                );
+            }
+        }
+    }
 
     if !report.unresolved.is_empty() {
         let _ = writeln!(out, "<h2>Unresolved Items &amp; Limits</h2><ul>");
@@ -404,6 +592,13 @@ pub fn write_bundle(
         source,
     })?;
     written.push(html_path);
+
+    let pdf_path = out_dir.join("report.pdf");
+    fs::write(&pdf_path, render_pdf(report)).map_err(|source| ReportError::Io {
+        path: pdf_path.display().to_string(),
+        source,
+    })?;
+    written.push(pdf_path);
 
     let extracted_dir = out_dir.join("extracted");
     let mut created_extracted = false;
@@ -573,7 +768,11 @@ mod tests {
         let out_dir = std::env::temp_dir().join(format!("vp_report_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out_dir);
         let written = write_bundle(&report, &out_dir).expect("write bundle");
-        assert!(written.len() >= 3);
+        assert!(written.len() >= 4);
+        assert!(out_dir.join("report.pdf").exists());
+        let pdf_bytes = render_pdf(&report);
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf_bytes.ends_with(b"%%EOF\n"));
         let _ = std::fs::remove_dir_all(&out_dir);
     }
 
