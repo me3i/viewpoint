@@ -362,6 +362,12 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         level: SupportLevel::Full,
         notes: "Parses $I v1 (544-byte) and v2 metadata files for original path, original size, and deletion timestamp.",
     },
+    CapabilityEntry {
+        group: CapabilityGroup::WindowsArtifacts,
+        format: "Memory dumps (crashdump / hibernation / ELF core / raw)",
+        level: SupportLevel::Partial,
+        notes: "Indicator extraction and carving only; not full process/memory reconstruction (carves PE/ELF/REGF fragments, process-name strings, and IP:port strings).",
+    },
     // Network captures
     CapabilityEntry {
         group: CapabilityGroup::NetworkCaptures,

@@ -84,6 +84,7 @@ Support levels:
 | EVTX event logs | `PARTIAL` | Parses .evtx records via evtx crate and surfaces 4624/4625/4688/7045/4103/4104 (with 4104 script block child extraction); damaged-chunk carving not enabled. |
 | Prefetch (.pf) | `FULL` | MAM/Xpress-Huffman decompression and SCCA v30/31 via prefetch-core (executable, run count, last run times, volumes, referenced files) plus legacy SCCA v17/23/26 header fallback. |
 | Recycle Bin ($I) | `FULL` | Parses $I v1 (544-byte) and v2 metadata files for original path, original size, and deletion timestamp. |
+| Memory dumps (crashdump / hibernation / ELF core / raw) | `PARTIAL` | Indicator extraction and carving only; not full process/memory reconstruction (carves PE/ELF/REGF fragments, process-name strings, and IP:port strings). |
 
 ## Network captures
 

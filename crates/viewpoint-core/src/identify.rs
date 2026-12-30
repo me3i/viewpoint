@@ -743,6 +743,46 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
     }
 
     // Windows forensic artifacts
+    if data.len() >= 16 && (data.starts_with(b"PAGEDUMP") || data.starts_with(b"PAGEDU64")) {
+        push(
+            out,
+            "win_crashdump",
+            "Windows crash dump",
+            "application/x-windows-crashdump",
+            FormatCategory::Data,
+            97,
+            "PAGEDUMP/PAGEDU64 crash dump signature",
+        );
+    }
+    if data.len() >= 16 && (data.starts_with(b"HIBR") || data.starts_with(b"WAKE")) {
+        push(
+            out,
+            "win_hiberfil",
+            "Windows hibernation file",
+            "application/x-windows-hibernation",
+            FormatCategory::Data,
+            90,
+            "HIBR/WAKE hibernation signature",
+        );
+    }
+    if data.len() >= 20 && data.starts_with(b"\x7FELF") {
+        let e_type = if data[5] == 2 {
+            u16::from_be_bytes([data[16], data[17]])
+        } else {
+            u16::from_le_bytes([data[16], data[17]])
+        };
+        if e_type == 4 {
+            push(
+                out,
+                "elf_core",
+                "ELF core dump",
+                "application/x-coredump",
+                FormatCategory::Data,
+                99,
+                "ELF header with e_type=ET_CORE (4)",
+            );
+        }
+    }
     if data.starts_with(b"regf") && data.len() >= 32 {
         push(
             out,

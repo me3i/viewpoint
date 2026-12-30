@@ -486,6 +486,23 @@ run_case "win_prefetch"   "$FIX/POWERSHELL.EXE-VERIFY01.pf" "POWERSHELL.EXE"
 log_result "NOT_TESTED" "win_regf_live" "no real NTUSER.DAT/SYSTEM hive or python-registry on this host"
 log_result "NOT_TESTED" "win_evtx_live" "no real .evtx fixture or evtx_dump tool on this host"
 
+# Memory dump basic indicators (Group B)
+python3 - "$FIX" <<'PY'
+import os, struct, sys
+fix = sys.argv[1]
+buf = bytearray(8192)
+buf[0:8] = b"PAGEDU64"
+msg = b"explorer.exe powershell.exe 10.20.30.40:8443 "
+buf[128:128+len(msg)] = msg
+buf[512:514] = b"MZ"
+struct.pack_into("<I", buf, 512+60, 64)
+buf[512+64:512+68] = b"PE\x00\x00"
+with open(os.path.join(fix, "test_crash.dmp"), "wb") as f:
+    f.write(buf)
+PY
+run_case "mem_crashdump" "$FIX/test_crash.dmp" "10\\.20\\.30\\.40:8443"
+log_result "NOT_TESTED" "mem_live_ram" "no multi-GB Digital Corpora/MemLabs RAM image bundled in git"
+
 run_case "media_wav"     "$FIX/test.wav"   "WAV|RIFF"
 run_case "media_avi"     "$FIX/test.avi"   "AVI|RIFF"
 run_case "media_flac"    "$FIX/test.flac"  "FLAC"

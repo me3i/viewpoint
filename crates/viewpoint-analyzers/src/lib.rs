@@ -21,6 +21,7 @@ pub mod jpeg;
 pub mod jpeg_forensics;
 pub mod lnk;
 pub mod media;
+pub mod memory;
 pub mod network;
 pub mod office_vba;
 pub mod pdf;
@@ -60,6 +61,7 @@ pub fn default_registry() -> AnalyzerRegistry {
     registry.register(windows::EvtxAnalyzer);
     registry.register(windows::PrefetchAnalyzer);
     registry.register(windows::RecycleBinAnalyzer);
+    registry.register(memory::MemoryDumpAnalyzer);
     registry.register(network::NetworkAnalyzer);
     registry.register(media::MediaAnalyzer);
     registry.register(sqlite::SqliteAnalyzer);
