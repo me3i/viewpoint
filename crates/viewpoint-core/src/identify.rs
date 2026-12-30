@@ -789,6 +789,100 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
             "MAM\\x04 Xpress-Huffman prefetch wrapper",
         );
     }
+
+    // Disk and filesystem images
+    if data.len() >= 32_768 + 7 && &data[32_768..32_768 + 7] == b"\x01CD001\x01" {
+        push(
+            out,
+            "iso9660",
+            "ISO9660 disc image",
+            "application/x-iso9660-image",
+            FormatCategory::Archive,
+            98,
+            "ECMA-119 CD001 primary volume descriptor at offset 0x8000",
+        );
+    }
+    if data.len() >= 512 && data[510] == 0x55 && data[511] == 0xAA && &data[3..11] == b"NTFS    " {
+        push(
+            out,
+            "ntfs",
+            "NTFS filesystem image",
+            "application/x-ntfs-image",
+            FormatCategory::Archive,
+            97,
+            "NTFS OEM signature with 0x55AA boot sector marker",
+        );
+    }
+    if data.len() >= 512
+        && data[510] == 0x55
+        && data[511] == 0xAA
+        && (matches!(&data[54..62], b"FAT12   " | b"FAT16   " | b"FAT     ")
+            || &data[82..90] == b"FAT32   ")
+    {
+        let label = if &data[82..90] == b"FAT32   " {
+            "FAT32 filesystem image"
+        } else if &data[54..62] == b"FAT16   " {
+            "FAT16 filesystem image"
+        } else if &data[54..62] == b"FAT12   " {
+            "FAT12 filesystem image"
+        } else {
+            "FAT filesystem image"
+        };
+        push(
+            out,
+            "fat",
+            label,
+            "application/x-fat-image",
+            FormatCategory::Archive,
+            94,
+            "FAT BPB signature with 0x55AA boot sector marker",
+        );
+    }
+    if data.len() >= 512
+        && (data.starts_with(b"conectix") || data[data.len() - 512..].starts_with(b"conectix"))
+    {
+        push(
+            out,
+            "vhd",
+            "VHD virtual disk image",
+            "application/x-vhd",
+            FormatCategory::Archive,
+            96,
+            "MS-VHD 'conectix' cookie signature",
+        );
+    } else if data.len() >= 1024 && data[510] == 0x55 && data[511] == 0xAA {
+        // Check MBR partition table entries (offsets 446..510)
+        let mut has_valid_part = false;
+        for i in 0..4 {
+            let e = &data[446 + i * 16..446 + (i + 1) * 16];
+            let status = e[0];
+            let ptype = e[4];
+            let lba_start = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as u64;
+            let sectors = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as u64;
+            if (status == 0x00 || status == 0x80)
+                && ptype != 0
+                && lba_start > 0
+                && sectors > 0
+                && lba_start
+                    .checked_mul(512)
+                    .is_some_and(|off| off < data.len() as u64)
+            {
+                has_valid_part = true;
+                break;
+            }
+        }
+        if has_valid_part {
+            push(
+                out,
+                "mbr_disk",
+                "Raw MBR disk image",
+                "application/x-raw-disk-image",
+                FormatCategory::Archive,
+                75,
+                "MBR 0x55AA signature with valid partition entry",
+            );
+        }
+    }
 }
 
 fn detect_windows_by_name(data: &[u8], name: &str, out: &mut Vec<FormatDetection>) {

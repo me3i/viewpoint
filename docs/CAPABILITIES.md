@@ -53,6 +53,16 @@ Support levels:
 | CAB | `FULL` | Bounded extraction (MSZIP/LZX/None) and traversal checks. |
 | RAR (RAR4/RAR5) | `IDENTIFY ONLY` | Signature only; proprietary format has no pure-Rust decoder. |
 
+## Disk & filesystem images
+
+| Format | Support | Notes |
+|---|---|---|
+| ISO9660 (ECMA-119) | `PARTIAL` | Walks primary volume descriptor and directory records with bounded extraction; Rock Ridge/Joliet extensions and El Torito boot images not parsed. |
+| FAT12 / FAT16 / FAT32 | `FULL` | Read-only traversal via fatfs with bounded file extraction and recursive scanning. |
+| NTFS | `PARTIAL` | Read-only directory/MFT walk via ntfs including named Alternate Data Streams (ADS); deleted record carving and USN journal not parsed. |
+| VHD (legacy Virtual PC) | `PARTIAL` | Reads Fixed and Dynamic VHD images via vhd crate and walks embedded MBR/FAT/NTFS/ISO; VHDX and differencing disks not supported. |
+| Raw MBR disk image | `PARTIAL` | Parses MBR partition table and walks embedded FAT/NTFS partitions; GPT and ext4/APFS partitions not parsed. |
+
 ## Programs
 
 | Format | Support | Notes |

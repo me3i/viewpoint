@@ -48,6 +48,9 @@ yara-x = { version = "=1.5.0", default-features = false, features = ["constant-f
 notatin = { version = "1.0.2", default-features = false }
 evtx = { version = "0.18.0", default-features = false }
 prefetch-core = "0.1.1"
+fatfs = "0.3.6"
+ntfs = "0.4.0"
+vhd = "0.1.1"
 viewpoint-core = { path = "crates/viewpoint-core" }
 viewpoint-analyzers = { path = "crates/viewpoint-analyzers" }
 viewpoint-report = { path = "crates/viewpoint-report" }

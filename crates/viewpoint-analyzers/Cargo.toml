@@ -29,6 +29,9 @@ yara-x.workspace = true
 notatin.workspace = true
 evtx.workspace = true
 prefetch-core.workspace = true
+fatfs.workspace = true
+ntfs.workspace = true
+vhd.workspace = true
 
 [lints]
 workspace = true

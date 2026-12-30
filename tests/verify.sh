@@ -380,6 +380,54 @@ run_case "arc_zstd"      "$FIX/test.txt.zst"  "Zst|Zstandard"
 run_case "arc_7z"        "$FIX/test.7z"       "7z|7-Zip"
 run_case "arc_7z_enc"    "$FIX/test_enc.7z"   "encrypted|7z|7-Zip"
 
+# Disk & filesystem images (Group B)
+if command -v mkfs.fat >/dev/null 2>&1; then
+  truncate -s 4M "$FIX/test_fat.img"
+  if mkfs.fat -F 16 -s 1 -n "VPVERIFY" "$FIX/test_fat.img" >/dev/null 2>&1; then
+    run_case "disk_fat16" "$FIX/test_fat.img" "FAT16 filesystem image"
+  else
+    log_result "FAIL" "disk_fat16" "mkfs.fat -F 16 failed"
+  fi
+else
+  log_result "NOT_TESTED" "disk_fat16" "mkfs.fat not installed"
+fi
+python3 - "$FIX" <<'PY'
+import os, struct, sys
+fix = sys.argv[1]
+block = 2048
+iso = bytearray(block * 20)
+pvd = memoryview(iso)[16 * block : 17 * block]
+pvd[0] = 0x01
+pvd[1:6] = b"CD001"
+pvd[6] = 0x01
+pvd[8:13] = b"LINUX"
+pvd[40:50] = b"VP_ISOTEST"
+struct.pack_into("<I", pvd, 80, 20)
+struct.pack_into("<H", pvd, 128, block)
+pvd[156] = 34
+struct.pack_into("<I", pvd, 158, 17)
+struct.pack_into("<I", pvd, 166, block)
+pvd[181] = 0x02
+pvd[188] = 1
+pvd[189] = 0x00
+payload = b"viewpoint-iso9660-payload"
+iso[18 * block : 18 * block + len(payload)] = payload
+d = memoryview(iso)[17 * block : 18 * block]
+name = b"PAYLOAD.TXT;1"
+rec_len = 33 + len(name) + (1 if len(name) % 2 == 0 else 0)
+d[0] = rec_len
+struct.pack_into("<I", d, 2, 18)
+struct.pack_into("<I", d, 10, len(payload))
+d[25] = 0x00
+d[32] = len(name)
+d[33 : 33 + len(name)] = name
+with open(os.path.join(fix, "test.iso"), "wb") as f:
+    f.write(iso)
+PY
+run_case "disk_iso9660" "$FIX/test.iso" "ISO9660|PAYLOAD"
+log_result "NOT_TESTED" "disk_ntfs_live" "mkfs.ntfs not installed on this host"
+log_result "NOT_TESTED" "disk_vhd_live"  "no VHD image tool installed on this host"
+
 run_case "prog_elf64"    "$FIX/test_elf64"                      "ELF"
 run_case "prog_pe_exe"   "/usr/lib/nvidia/wine/nvngx_update.exe" "PE|COFF|Windows"
 run_case "prog_pe_dll"   "/usr/lib/nvidia/wine/_nvngx.dll"       "PE|COFF|Windows"

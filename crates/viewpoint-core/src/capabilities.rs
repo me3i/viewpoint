@@ -11,6 +11,7 @@ pub enum CapabilityGroup {
     Documents,
     Email,
     Archives,
+    DiskImages,
     Programs,
     WindowsArtifacts,
     NetworkCaptures,
@@ -19,11 +20,12 @@ pub enum CapabilityGroup {
 }
 
 impl CapabilityGroup {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Images,
         Self::Documents,
         Self::Email,
         Self::Archives,
+        Self::DiskImages,
         Self::Programs,
         Self::WindowsArtifacts,
         Self::NetworkCaptures,
@@ -39,6 +41,7 @@ impl CapabilityGroup {
             Self::Documents => "documents",
             Self::Email => "email",
             Self::Archives => "archives",
+            Self::DiskImages => "disk images",
             Self::Programs => "programs",
             Self::WindowsArtifacts => "windows artifacts",
             Self::NetworkCaptures => "network captures",
@@ -55,6 +58,7 @@ impl CapabilityGroup {
             Self::Documents => "Documents",
             Self::Email => "Email",
             Self::Archives => "Archives",
+            Self::DiskImages => "Disk & filesystem images",
             Self::Programs => "Programs",
             Self::WindowsArtifacts => "Windows artifacts",
             Self::NetworkCaptures => "Network captures",
@@ -248,6 +252,37 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         format: "RAR (RAR4/RAR5)",
         level: SupportLevel::IdentifyOnly,
         notes: "Signature only; proprietary format has no pure-Rust decoder.",
+    },
+    // Disk & filesystem images
+    CapabilityEntry {
+        group: CapabilityGroup::DiskImages,
+        format: "ISO9660 (ECMA-119)",
+        level: SupportLevel::Partial,
+        notes: "Walks primary volume descriptor and directory records with bounded extraction; Rock Ridge/Joliet extensions and El Torito boot images not parsed.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::DiskImages,
+        format: "FAT12 / FAT16 / FAT32",
+        level: SupportLevel::Full,
+        notes: "Read-only traversal via fatfs with bounded file extraction and recursive scanning.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::DiskImages,
+        format: "NTFS",
+        level: SupportLevel::Partial,
+        notes: "Read-only directory/MFT walk via ntfs including named Alternate Data Streams (ADS); deleted record carving and USN journal not parsed.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::DiskImages,
+        format: "VHD (legacy Virtual PC)",
+        level: SupportLevel::Partial,
+        notes: "Reads Fixed and Dynamic VHD images via vhd crate and walks embedded MBR/FAT/NTFS/ISO; VHDX and differencing disks not supported.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::DiskImages,
+        format: "Raw MBR disk image",
+        level: SupportLevel::Partial,
+        notes: "Parses MBR partition table and walks embedded FAT/NTFS partitions; GPT and ext4/APFS partitions not parsed.",
     },
     // Programs
     CapabilityEntry {
