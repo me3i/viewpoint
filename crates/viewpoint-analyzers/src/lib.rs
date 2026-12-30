@@ -26,6 +26,7 @@ pub mod office_vba;
 pub mod pdf;
 pub mod png;
 pub mod puzzle;
+pub mod rtf;
 pub mod script;
 pub mod sqlite;
 pub mod sstv;
@@ -50,6 +51,7 @@ pub fn default_registry() -> AnalyzerRegistry {
     registry.register(disk::MbrAnalyzer);
     registry.register(binary::BinaryAnalyzer);
     registry.register(pdf::PdfAnalyzer);
+    registry.register(rtf::RtfAnalyzer);
     registry.register(document::DocumentAnalyzer);
     registry.register(eml::EmlAnalyzer);
     registry.register(office_vba::OleOfficeAnalyzer);

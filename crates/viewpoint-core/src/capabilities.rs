@@ -191,7 +191,13 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         group: CapabilityGroup::Documents,
-        format: "RTF / Markdown / YAML / CSV",
+        format: "RTF",
+        level: SupportLevel::Full,
+        notes: "Bounded RTF parser decoding hex (\\'xx) and Unicode (\\uN?) escapes, extracting \\object/\\objdata payloads as child artifacts, flagging \\objupdate/\\objautlink, and detecting DDE/DDEAUTO fields.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Documents,
+        format: "Markdown / YAML / CSV",
         level: SupportLevel::IdentifyOnly,
         notes: "Generic text fallback only.",
     },

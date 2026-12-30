@@ -363,6 +363,19 @@ run_case "doc_xml"       "$FIX/test.xml"   "XML"
 run_case "doc_html"      "$FIX/test.html"  "HTML"
 run_case "doc_sqlite"    "$FIX/test.sqlite" "SQLite"
 run_case "doc_rtf"       "$FIX/test.rtf"   "RTF"
+python3 - "$FIX" <<'PY'
+import os, sys
+fix = sys.argv[1]
+ole_payload = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"VIEWPOINT_RTF_OBJDATA_VERIFY_PAYLOAD"
+hex_blob = ole_payload.hex()
+mal_rtf = (
+    r"{\rtf1\ansi{\field{\*\fldinst \'44\'44\u69?AUTO cmd.exe /c calc.exe}{\fldrslt x}}"
+    r"{\object\objemb\objupdate{\*\objdata " + hex_blob + r"}}}"
+)
+with open(os.path.join(fix, "malicious.rtf"), "w") as f:
+    f.write(mal_rtf)
+PY
+run_case "doc_rtf_mal"   "$FIX/malicious.rtf" "DDEAUTO"
 run_case "doc_md"        "$FIX/test.md"    "Markdown|text"
 run_case "doc_yaml"      "$FIX/test.yaml"  "YAML|text"
 run_case "doc_csv"       "$FIX/test.csv"   "CSV|text"
@@ -512,9 +525,10 @@ PY
 run_case "crypto_jwt_alg_none" "$FIX/alg_none.jwt" "alg: none|signature bypass"
 if command -v ssh-keygen >/dev/null 2>&1; then
   ssh-keygen -t ed25519 -N "" -C "vp-verify" -f "$FIX/id_ed25519_verify" >/dev/null 2>&1 || true
-  SSH_FP="$(ssh-keygen -lf "$FIX/id_ed25519_verify.pub" | awk '{print $2}' | sed 's/[.+*?^$()[\]{}|\\]/\\&/g')"
-  run_case "crypto_ssh_pubkey" "$FIX/id_ed25519_verify.pub" "$SSH_FP"
-  run_case "crypto_ssh_privkey" "$FIX/id_ed25519_verify" "$SSH_FP"
+  SSH_FP="$(ssh-keygen -lf "$FIX/id_ed25519_verify.pub" | awk '{print $2}')"
+  SSH_FP_RE="$(python3 -c 'import re, sys; print(re.escape(sys.argv[1]))' "$SSH_FP")"
+  run_case "crypto_ssh_pubkey" "$FIX/id_ed25519_verify.pub" "$SSH_FP_RE"
+  run_case "crypto_ssh_privkey" "$FIX/id_ed25519_verify" "$SSH_FP_RE"
 else
   log_result "NOT_TESTED" "crypto_ssh_pubkey" "ssh-keygen not installed"
   log_result "NOT_TESTED" "crypto_ssh_privkey" "ssh-keygen not installed"
