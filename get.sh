@@ -26,16 +26,30 @@ if [ "$USE_COLOR" = "1" ]; then
         C_RED=$'\033[38;2;192;48;58m'
         C_RED_BOLD=$'\033[1;38;2;192;48;58m'
         C_PINK=$'\033[38;2;244;167;185m'
-        C_DIM=$'\033[38;2;130;130;145m'
-        C_TRACK=$'\033[38;2;65;65;78m'
-        C_OK=$'\033[1;38;2;130;210;150m'
+        C_CYAN=$'\033[38;2;110;231;242m'
+        C_DIM=$'\033[38;2;120;124;142m'
+        C_TRACK=$'\033[38;2;52;56;70m'
+        C_OK=$'\033[1;38;2;74;222;128m'
+        G0=$'\033[1;38;2;244;167;185m'
+        G1=$'\033[1;38;2;246;185;199m'
+        G2=$'\033[1;38;2;248;202;213m'
+        G3=$'\033[1;38;2;250;220;227m'
+        G4=$'\033[1;38;2;253;237;241m'
+        G5=$'\033[1;38;2;255;255;255m'
     else
         C_RED=$'\033[31m'
         C_RED_BOLD=$'\033[1;31m'
         C_PINK=$'\033[38;5;217m'
+        C_CYAN=$'\033[36m'
         C_DIM=$'\033[2m'
         C_TRACK=$'\033[90m'
         C_OK=$'\033[1;32m'
+        G0=$'\033[1;38;5;217m'
+        G1=$'\033[1;38;5;218m'
+        G2=$'\033[1;38;5;224m'
+        G3=$'\033[1;38;5;225m'
+        G4=$'\033[1;38;5;230m'
+        G5=$'\033[1;38;5;231m'
     fi
     C_BOLD=$'\033[1m'
     C_RESET=$'\033[0m'
@@ -43,9 +57,11 @@ else
     C_RED=''
     C_RED_BOLD=''
     C_PINK=''
+    C_CYAN=''
     C_DIM=''
     C_TRACK=''
     C_OK=''
+    G0='' G1='' G2='' G3='' G4='' G5=''
     C_BOLD=''
     C_RESET=''
 fi
@@ -81,25 +97,42 @@ print_banner() {
         CURSOR_HIDDEN=1
     fi
     printf '\n'
-    printf '%s  ██╗   ██╗██╗███████╗██╗    ██╗██████╗  ██████╗ ██╗███╗   ██╗████████╗%s\n' "$C_RED_BOLD" "$C_RESET"
-    printf '%s  ██║   ██║██║██╔════╝██║    ██║██╔══██╗██╔═══██╗██║████╗  ██║╚══██╔══╝%s\n' "$C_RED_BOLD" "$C_RESET"
-    printf '%s  ██║   ██║██║█████╗  ██║ █╗ ██║██████╔╝██║   ██║██║██╔██╗ ██║   ██║%s\n' "$C_RED" "$C_RESET"
-    printf '%s  ╚██╗ ██╔╝██║██╔══╝  ██║███╗██║██╔═══╝ ██║   ██║██║██║╚██╗██║   ██║%s\n' "$C_RED" "$C_RESET"
-    printf '%s   ╚████╔╝ ██║███████╗╚███╔███╔╝██║     ╚██████╔╝██║██║ ╚████║   ██║%s\n' "$C_RED" "$C_RESET"
-    printf '%s    ╚═══╝  ╚═╝╚══════╝ ╚══╝╚══╝ ╚═╝      ╚═════╝ ╚═╝╚═╝  ╚═══╝   ╚═╝%s\n' "$C_RED" "$C_RESET"
-    printf '%s                                                            by %s%sme3i%s\n' "$C_DIM" "$C_RESET" "$C_PINK" "$C_RESET"
+    printf '  %s┌─────────────────────────────────────────────────────────────────────────┐%s\n' "$C_RED" "$C_RESET"
+    printf '  %s│%s %s██╗   ██╗██╗███████╗██╗    ██╗██████╗  ██████╗ ██╗███╗   ██╗████████╗%s %s│%s\n' "$C_RED" "$C_RESET" "$G0" "$C_RESET" "$C_RED" "$C_RESET"
+    printf '  %s│%s %s██║   ██║██║██╔════╝██║    ██║██╔══██╗██╔═══██╗██║████╗  ██║╚══██╔══╝%s %s│%s\n' "$C_RED" "$C_RESET" "$G1" "$C_RESET" "$C_RED" "$C_RESET"
+    printf '  %s│%s %s██║   ██║██║█████╗  ██║ █╗ ██║██████╔╝██║   ██║██║██╔██╗ ██║   ██║   %s %s│%s\n' "$C_RED" "$C_RESET" "$G2" "$C_RESET" "$C_RED" "$C_RESET"
+    printf '  %s│%s %s╚██╗ ██╔╝██║██╔══╝  ██║███╗██║██╔═══╝ ██║   ██║██║██║╚██╗██║   ██║   %s %s│%s\n' "$C_RED" "$C_RESET" "$G3" "$C_RESET" "$C_RED" "$C_RESET"
+    printf '  %s│%s %s ╚████╔╝ ██║███████╗╚███╔███╔╝██║     ╚██████╔╝██║██║ ╚████║   ██║   %s %s│%s\n' "$C_RED" "$C_RESET" "$G4" "$C_RESET" "$C_RED" "$C_RESET"
+    printf '  %s│%s %s  ╚═══╝  ╚═╝╚══════╝ ╚══╝╚══╝ ╚═╝      ╚═════╝ ╚═╝╚═╝  ╚═══╝   ╚═╝   %s %s│%s\n' "$C_RED" "$C_RESET" "$G5" "$C_RESET" "$C_RED" "$C_RESET"
+    printf '  %s├─────────────────────────────────────────────────────────────────────────┤%s\n' "$C_RED" "$C_RESET"
+    printf '  %s│%s  %s// THE OMNISCIENT EYE%s  %s·%s  %sOFFLINE%s  %s·%s  %sPURE RUST%s  %s·%s  %sby %sme3i%s               %s│%s\n' \
+        "$C_RED" "$C_RESET" "$C_PINK" "$C_RESET" "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$C_DIM" "$C_PINK" "$C_RESET" "$C_RED" "$C_RESET"
+    printf '  %s└─────────────────────────────────────────────────────────────────────────┘%s\n' "$C_RED" "$C_RESET"
+    if [ "$IS_TTY" = "1" ]; then
+        printf '\n'
+        printf '  %s◈%s %sTARGET%s   linux-x86_64-musl (static)\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        sleep 0.04
+        printf '  %s◈%s %sACCESS%s   user-space (zero sudo required)\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        sleep 0.04
+        printf '  %s◈%s %sVERIFY%s   SHA-256 cryptographic checksum gate\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+        sleep 0.04
+    fi
     printf '\n'
 }
 
+SPINNER_IDX=0
 render_bar() {
     local pct="$1"
     local label="$2"
-    local width=30
+    local width=28
     local filled=$(( pct * width / 100 ))
     local empty=$(( width - filled ))
     local bar_fill=""
     local bar_empty=""
     local i
+    local frames=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+    local spin="${frames[$(( SPINNER_IDX % 10 ))]}"
+    SPINNER_IDX=$(( SPINNER_IDX + 1 ))
 
     if [ "$IS_TTY" != "1" ]; then
         printf '[viewpoint] %3d%%  %s\n' "$pct" "$label"
@@ -107,13 +140,18 @@ render_bar() {
     fi
 
     for ((i = 0; i < filled; i++)); do
-        bar_fill="${bar_fill}█"
+        bar_fill="${bar_fill}▰"
     done
     for ((i = 0; i < empty; i++)); do
-        bar_empty="${bar_empty}░"
+        bar_empty="${bar_empty}▱"
     done
 
-    printf '\r\033[2K  %s[%s%s%s%s%s]%s %s%3d%%%s  %s%s%s' \
+    if [ "$pct" -ge 100 ]; then
+        spin="✔"
+    fi
+
+    printf '\r\033[2K  %s%s%s %s[%s%s%s%s%s]%s %s%3d%%%s  %s%s%s' \
+        "$C_CYAN" "$spin" "$C_RESET" \
         "$C_DIM" \
         "$C_RED_BOLD" "$bar_fill" \
         "$C_TRACK" "$bar_empty" \
@@ -434,12 +472,16 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 VER="$("$BIN_PATH" --version 2>/dev/null || printf 'viewpoint')"
-step_to 99 100 "Done!"
+step_to 99 100 "SYSTEM ONLINE"
 printf '\n\n'
-printf '  %s✓%s  %s%s installed%s\n' "$C_OK" "$C_RESET" "$C_BOLD" "$VER" "$C_RESET"
-printf '     %sBinary%s    %s\n' "$C_DIM" "$C_RESET" "$BIN_PATH"
-printf '     %sLauncher%s  %s\n' "$C_DIM" "$C_RESET" "$DESKTOP_DEST"
-printf '     %sShells%s    bash · zsh · fish\n' "$C_DIM" "$C_RESET"
+printf '  %s┌────────────────────────────────────────────────────────────────────┐%s\n' "$C_OK" "$C_RESET"
+printf '  %s│%s  %s✔ %s INSTALLED%s  %s// READY FOR INVESTIGATION%s\n' "$C_OK" "$C_RESET" "$C_OK" "$VER" "$C_RESET" "$C_DIM" "$C_RESET"
+printf '  %s├────────────────────────────────────────────────────────────────────┤%s\n' "$C_DIM" "$C_RESET"
+printf '  %s│%s  %sBINARY%s    %s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$BIN_PATH"
+printf '  %s│%s  %sLAUNCHER%s  %s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$DESKTOP_DEST"
+printf '  %s│%s  %sSHELLS%s    bash · zsh · fish\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf '  %s│%s  %sVERIFY%s    SHA-256 matched · zero sudo\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf '  %s└────────────────────────────────────────────────────────────────────┘%s\n' "$C_OK" "$C_RESET"
 printf '\n'
 printf '  %sOpen a new terminal (or run: %sexport PATH="%s:$PATH"%s%s) and type %sviewpoint%s\n\n' \
     "$C_DIM" "$C_PINK" "$BIN_DIR" "$C_RESET" "$C_DIM" "$C_RED_BOLD" "$C_RESET"
