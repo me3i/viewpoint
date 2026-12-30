@@ -229,7 +229,12 @@ impl Analyzer for CryptoAnalyzer {
         // Single-byte and repeating-key XOR brute-force candidate search in --deep mode.
         // Skip recognized structured/binary formats, PDF stream artifacts, and already-readable
         // text/XML to avoid false positives on benign files.
+        let is_der_cert = ctx.data.len() >= 32
+            && ctx.data[0] == 0x30
+            && matches!(ctx.data[1], 0x81..=0x83)
+            && ctx.data.windows(3).any(|w| w == [0x2A, 0x86, 0x48]); // PKCS#1 / X.509 OID prefix
         let skip_xor_format = is_structured_format_for_xor(&ctx.identification.primary.id)
+            || is_der_cert
             || ctx.name.contains(".stream_")
             || ctx.name.contains(".xor_0x")
             || ctx.name.contains(".rxor_");

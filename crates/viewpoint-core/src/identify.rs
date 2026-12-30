@@ -936,11 +936,14 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
 }
 
 fn detect_windows_by_name(data: &[u8], name: &str, out: &mut Vec<FormatDetection>) {
-    let base = Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
-    let looks_like_i = base.len() >= 2 && base[..2].eq_ignore_ascii_case("$I");
+    // Handle child artifact prefixes from archives/filesystems:
+    // e.g. `case.zip.$I123.txt`, `case.zip:$I123`, `fat:/$I123`, `C:\$Recycle.Bin\$I123`.
+    let base = name.rsplit(['/', '\\', ':']).next().unwrap_or(name);
+    let looks_like_i = base
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"$I"))
+        || base.to_ascii_lowercase().contains(".$i");
     if !looks_like_i || data.len() < 28 {
         return;
     }
