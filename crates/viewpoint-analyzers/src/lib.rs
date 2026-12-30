@@ -7,6 +7,7 @@ pub mod archive_ext;
 pub mod audio_forensics;
 pub mod binary;
 pub mod binary_ext;
+pub mod browser;
 pub mod certs;
 pub mod crack;
 pub mod crypto;
@@ -65,6 +66,7 @@ pub fn default_registry() -> AnalyzerRegistry {
     registry.register(network::NetworkAnalyzer);
     registry.register(media::MediaAnalyzer);
     registry.register(sqlite::SqliteAnalyzer);
+    registry.register(browser::BrowserSqliteAnalyzer);
     registry.register(script::ScriptAnalyzer);
     registry.register(crypto::CryptoAnalyzer);
     registry.register(certs::CertAndKeyAnalyzer);

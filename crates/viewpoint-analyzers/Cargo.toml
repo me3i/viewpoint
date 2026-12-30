@@ -33,6 +33,7 @@ fatfs.workspace = true
 ntfs.workspace = true
 vhd.workspace = true
 x509-parser.workspace = true
+rusqlite.workspace = true
 
 [lints]
 workspace = true

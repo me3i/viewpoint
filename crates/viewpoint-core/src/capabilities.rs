@@ -187,7 +187,7 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         group: CapabilityGroup::Documents,
         format: "SQLite 3",
         level: SupportLevel::Partial,
-        notes: "Header metadata only; table rows are not dumped.",
+        notes: "Header metadata plus schema-aware read-only Chrome/Firefox History, places.sqlite, downloads, and Cookies (values redacted/present-only); arbitrary table rows are not dumped.",
     },
     CapabilityEntry {
         group: CapabilityGroup::Documents,

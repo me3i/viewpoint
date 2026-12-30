@@ -362,6 +362,36 @@ run_case "doc_json"      "$FIX/test.json"  "JSON"
 run_case "doc_xml"       "$FIX/test.xml"   "XML"
 run_case "doc_html"      "$FIX/test.html"  "HTML"
 run_case "doc_sqlite"    "$FIX/test.sqlite" "SQLite"
+python3 - "$FIX" <<'PY'
+import os, sqlite3, sys
+fix = sys.argv[1]
+wt = (1705320000 + 11644473600) * 1000000
+p = os.path.join(fix, "chrome_history.sqlite")
+if os.path.exists(p): os.remove(p)
+con = sqlite3.connect(p)
+con.executescript(f"""
+CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
+INSERT INTO urls VALUES (1, 'https://dfir.example/report', 'DFIR Report', 5, {wt});
+CREATE TABLE downloads (id INTEGER PRIMARY KEY, target_path TEXT, tab_url TEXT, start_time INTEGER, total_bytes INTEGER);
+CREATE TABLE downloads_url_chains (id INTEGER, url TEXT);
+INSERT INTO downloads VALUES (1, '/home/user/payload.bin', 'https://dl.example/p', {wt}, 1024);
+INSERT INTO downloads_url_chains VALUES (1, 'https://dl.example/payload.bin');
+CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, is_secure INTEGER, is_httponly INTEGER, expires_utc INTEGER);
+INSERT INTO cookies VALUES ('.dfir.example', 'auth', 'DO_NOT_LEAK_COOKIE_TOKEN_777', NULL, 1, 1, 0);
+""")
+con.close()
+PY
+run_case "browser_chrome" "$FIX/chrome_history.sqlite" "2024-01-15T12:00:00Z"
+if python3 -c "
+import json, sys
+d = json.load(open(sys.argv[1]))
+bad = [f for f in d['findings'] if f.get('category') == 'browser_artifact' and 'DO_NOT_LEAK_COOKIE_TOKEN_777' in (f.get('description','') + f.get('evidence',''))]
+sys.exit(1 if bad else 0)
+" "$RES/browser_chrome.json"; then
+  log_result "PASS" "browser_cookie_redact" "raw cookie value redacted in browser_artifact findings"
+else
+  log_result "FAIL" "browser_cookie_redact" "raw cookie value leaked in browser_artifact findings"
+fi
 run_case "doc_rtf"       "$FIX/test.rtf"   "RTF"
 python3 - "$FIX" <<'PY'
 import os, sys

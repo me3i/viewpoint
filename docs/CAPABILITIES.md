@@ -30,7 +30,7 @@ Support levels:
 | PDF | `FULL` | Structure, full /Info dictionary (standard/custom keys, UTF-16BE, dates), uncompressed XMP, incremental revisions, FlateDecode streams, JS/OpenAction/AA, and embedded files. |
 | Office (DOC/XLS/PPT, DOCX, XLSX, PPTX, ODT, EPUB) | `PARTIAL` | Full OOXML core/app/custom properties, comments/tracked-changes/hidden-sheet flags, ODT meta.xml/user-defined props, EPUB OPF metadata, OLE2 SummaryInformation/DocumentSummaryInformation, text preview, external links, and VBA macro extraction; XLM macro sheets and encrypted/DRM documents are not decoded. |
 | JSON / XML / HTML | `FULL` | Structural parsing and embedded content inspection. |
-| SQLite 3 | `PARTIAL` | Header metadata only; table rows are not dumped. |
+| SQLite 3 | `PARTIAL` | Header metadata plus schema-aware read-only Chrome/Firefox History, places.sqlite, downloads, and Cookies (values redacted/present-only); arbitrary table rows are not dumped. |
 | RTF | `FULL` | Bounded RTF parser decoding hex (\'xx) and Unicode (\uN?) escapes, extracting \object/\objdata payloads as child artifacts, flagging \objupdate/\objautlink, and detecting DDE/DDEAUTO fields. |
 | Markdown / YAML / CSV | `IDENTIFY ONLY` | Generic text fallback only. |
 
