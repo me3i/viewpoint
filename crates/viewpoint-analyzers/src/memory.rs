@@ -666,6 +666,36 @@ fn parse_minidump(data: &[u8], out: &mut AnalyzerOutput) {
                     value: num_ranges.to_string(),
                     offset: Some(off as u64),
                 });
+                let max_walk = num_ranges.min(100_000) as usize;
+                let mut total_va_bytes = 0u64;
+                let mut largest_region = 0u64;
+                for r in 0..max_walk {
+                    let Some(r_off) = off.checked_add(16 + r.saturating_mul(16)) else {
+                        break;
+                    };
+                    if let Some(region_size) = read_u64_le(data, r_off + 8) {
+                        total_va_bytes = total_va_bytes.saturating_add(region_size);
+                        if region_size > largest_region {
+                            largest_region = region_size;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if total_va_bytes > 0 {
+                    out.metadata.push(MetadataEntry {
+                        group: "minidump".to_string(),
+                        key: "memory64_total_bytes".to_string(),
+                        value: total_va_bytes.to_string(),
+                        offset: Some(off as u64),
+                    });
+                    out.metadata.push(MetadataEntry {
+                        group: "minidump".to_string(),
+                        key: "memory64_largest_region_bytes".to_string(),
+                        value: largest_region.to_string(),
+                        offset: Some(off as u64),
+                    });
+                }
             }
             // MiscInfoStream
             15 if size >= 16 => {
@@ -820,6 +850,25 @@ fn scan_minidump_forensics(data: &[u8], out: &mut AnalyzerOutput) {
             offset: None,
             extraction_hint: None,
         });
+        // Emit recovered PowerShell indicator lines as a child .ps1 artifact so
+        // script deobfuscation, decoding, and YARA rules run automatically on them.
+        let script_body = ps_hits.iter().cloned().collect::<Vec<_>>().join("\n");
+        if script_body.len() >= 16 {
+            out.extracted.push(ExtractedArtifact {
+                name: "mdmp_recovered_ps_strings.ps1".to_string(),
+                data: script_body.into_bytes(),
+                step: TransformationStep {
+                    method: "mdmp_powershell_extract".to_string(),
+                    detail: format!(
+                        "Extracted {} unique PowerShell/script indicator string(s) from MDMP memory",
+                        ps_hits.len()
+                    ),
+                    offset: None,
+                    length: None,
+                },
+                is_decode_step: false,
+            });
+        }
     }
     if !cred_hits.is_empty() {
         let list: Vec<String> = cred_hits.into_iter().collect();

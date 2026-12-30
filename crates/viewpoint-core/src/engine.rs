@@ -469,23 +469,92 @@ impl Engine {
                 limits: &limits,
             };
 
-            for analyzer in self.registry.iter() {
-                if !analyzer.applies_to(&ctx) {
-                    continue;
-                }
-                if let Some(cb) = on_progress {
-                    cb(ProgressEvent {
-                        artifacts_done: artifacts.len(),
-                        artifacts_queued: queue.len(),
-                        findings_count: findings.len(),
-                        current_artifact: item.name.clone(),
-                        current_analyzer: analyzer.name().to_string(),
-                        elapsed_ms: start.elapsed().as_millis() as u64,
-                    });
-                }
+            let applicable: Vec<&dyn Analyzer> = self
+                .registry
+                .iter()
+                .filter(|a| a.applies_to(&ctx))
+                .collect();
 
-                let run_start = Instant::now();
-                let output = analyzer.analyze(&ctx);
+            // Run independent analyzers in parallel for non-trivial artifacts,
+            // merging outputs in exact deterministic registry order.
+            let run_results: Vec<(&dyn Analyzer, AnalyzerOutput, u64)> =
+                if applicable.len() >= 2 && item.data.len() >= 32 * 1024 {
+                    if let Some(cb) = on_progress {
+                        cb(ProgressEvent {
+                            artifacts_done: artifacts.len(),
+                            artifacts_queued: queue.len(),
+                            findings_count: findings.len(),
+                            current_artifact: item.name.clone(),
+                            current_analyzer: format!("parallel({} analyzers)", applicable.len()),
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                        });
+                    }
+                    let workers = std::thread::available_parallelism()
+                        .map(std::num::NonZeroUsize::get)
+                        .unwrap_or(2)
+                        .clamp(1, 8)
+                        .min(applicable.len());
+                    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                    let mut collected: Vec<(usize, &dyn Analyzer, AnalyzerOutput, u64)> =
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = (0..workers)
+                                .map(|_| {
+                                    let applicable_ref = &applicable;
+                                    let next_idx_ref = &next_idx;
+                                    let ctx_ref = &ctx;
+                                    scope.spawn(move || {
+                                        let mut local = Vec::new();
+                                        loop {
+                                            let idx = next_idx_ref
+                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            if idx >= applicable_ref.len() {
+                                                break;
+                                            }
+                                            let analyzer = applicable_ref[idx];
+                                            let t0 = Instant::now();
+                                            let output = analyzer.analyze(ctx_ref);
+                                            let ms = t0.elapsed().as_millis() as u64;
+                                            local.push((idx, analyzer, output, ms));
+                                        }
+                                        local
+                                    })
+                                })
+                                .collect();
+                            let mut all = Vec::with_capacity(applicable.len());
+                            for h in handles {
+                                if let Ok(mut local) = h.join() {
+                                    all.append(&mut local);
+                                }
+                            }
+                            all
+                        });
+                    collected.sort_by_key(|(idx, _, _, _)| *idx);
+                    collected
+                        .into_iter()
+                        .map(|(_, analyzer, output, ms)| (analyzer, output, ms))
+                        .collect()
+                } else {
+                    let mut sequential = Vec::with_capacity(applicable.len());
+                    for analyzer in applicable {
+                        if let Some(cb) = on_progress {
+                            cb(ProgressEvent {
+                                artifacts_done: artifacts.len(),
+                                artifacts_queued: queue.len(),
+                                findings_count: findings.len(),
+                                current_artifact: item.name.clone(),
+                                current_analyzer: analyzer.name().to_string(),
+                                elapsed_ms: start.elapsed().as_millis() as u64,
+                            });
+                        }
+                        let t0 = Instant::now();
+                        let output = analyzer.analyze(&ctx);
+                        let ms = t0.elapsed().as_millis() as u64;
+                        sequential.push((analyzer, output, ms));
+                    }
+                    sequential
+                };
+
+            for (analyzer, output, run_ms) in run_results {
                 let mut extracted_count = 0usize;
                 let mut hint_to_id: BTreeMap<String, ArtifactId> = BTreeMap::new();
 
@@ -637,7 +706,7 @@ impl Engine {
                 analyses_run.push(AnalysisRun {
                     artifact_id: item.id.clone(),
                     analyzer: analyzer.name().to_string(),
-                    duration_ms: run_start.elapsed().as_millis() as u64,
+                    duration_ms: run_ms,
                     findings_count: f_count,
                     extracted_count,
                     status: "ok".to_string(),

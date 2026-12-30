@@ -599,6 +599,197 @@ impl WordDeduper {
     }
 }
 
+/// Fixed-memory probabilistic Bloom filter deduplicator for huge streaming wordlists.
+/// Uses FNV-1a + Sip-style double hashing with 4 probes (zero external dependencies).
+pub struct BloomDeduper {
+    bits: Vec<u64>,
+    bit_count: usize,
+    inserted: usize,
+}
+
+impl BloomDeduper {
+    /// Allocate a Bloom filter with `size_bytes` (clamped to 1 KiB..=64 MiB).
+    #[must_use]
+    pub fn with_bytes(size_bytes: usize) -> Self {
+        let clamped = size_bytes.clamp(1024, 64 * 1024 * 1024);
+        let words = (clamped / 8).max(128);
+        Self {
+            bits: vec![0u64; words],
+            bit_count: words * 64,
+            inserted: 0,
+        }
+    }
+
+    /// Record `word`. Returns `true` if likely unseen, `false` if probably already seen.
+    pub fn insert(&mut self, word: &str) -> bool {
+        let (h1, h2) = bloom_hashes(word.as_bytes());
+        let mut already_set = true;
+        for i in 0..4u64 {
+            let idx = (h1.wrapping_add(i.wrapping_mul(h2))) as usize % self.bit_count;
+            let w = idx / 64;
+            let mask = 1u64 << (idx % 64);
+            if (self.bits[w] & mask) == 0 {
+                already_set = false;
+                self.bits[w] |= mask;
+            }
+        }
+        if !already_set {
+            self.inserted = self.inserted.saturating_add(1);
+        }
+        !already_set
+    }
+
+    /// Approximate count of distinct items inserted.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inserted
+    }
+
+    /// Returns `true` if no items have been inserted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inserted == 0
+    }
+}
+
+fn bloom_hashes(bytes: &[u8]) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+    for &b in bytes {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.rotate_left(13) ^ u64::from(b).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    }
+    (h1, h2 | 1)
+}
+
+/// Generate combinator candidates (`a + b` and optional `a + sep + b`) bounded by `max_out`.
+#[must_use]
+pub fn combinator_candidates(
+    left: &[String],
+    right: &[String],
+    separator: &str,
+    max_out: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for a in left {
+        if a.is_empty() || a.len() > MAX_WORD_BYTES {
+            continue;
+        }
+        for b in right {
+            if out.len() >= max_out {
+                return out;
+            }
+            if b.is_empty() || b.len() > MAX_WORD_BYTES {
+                continue;
+            }
+            let cand = if separator.is_empty() {
+                format!("{a}{b}")
+            } else {
+                format!("{a}{separator}{b}")
+            };
+            if cand.len() <= MAX_WORD_BYTES && seen.insert(cand.clone()) {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+/// Generate hybrid `word + suffix` candidates from a base word and a suffix mask list,
+/// bounded by `max_out`.
+#[must_use]
+pub fn hybrid_wordlist_mask(
+    words: &[String],
+    mask_pattern: &str,
+    prepend: bool,
+    max_out: usize,
+) -> Vec<String> {
+    let Ok(mask) = MaskSpec::parse("", mask_pattern, 0) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let total = mask
+        .total_keyspace()
+        .unwrap_or(0)
+        .min(max_out.max(1) as u128);
+    let mut part = String::new();
+    for w in words {
+        if w.is_empty() || w.len() > MAX_WORD_BYTES {
+            continue;
+        }
+        for idx in 0..total {
+            if out.len() >= max_out {
+                return out;
+            }
+            if !mask.candidate_at(idx, &mut part) {
+                break;
+            }
+            let cand = if prepend {
+                format!("{part}{w}")
+            } else {
+                format!("{w}{part}")
+            };
+            if cand.len() <= MAX_WORD_BYTES {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+/// Harvest a prioritized, deduplicated case-context dictionary from extracted strings,
+/// filenames, comments, and metadata tokens (bounded by `max_words`).
+#[must_use]
+pub fn context_wordlist_from_strings<'a>(
+    sources: impl IntoIterator<Item = &'a str>,
+    max_words: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for src in sources {
+        for raw in src.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '/' | '\\'
+                        | ':'
+                        | ';'
+                        | ','
+                        | '"'
+                        | '\''
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '<'
+                        | '>'
+                        | '='
+                )
+        }) {
+            let tok = raw.trim_matches(|c: char| matches!(c, '.' | '!' | '?' | '-' | '_'));
+            if !(3..=64).contains(&tok.len()) {
+                continue;
+            }
+            if seen.insert(tok.to_string()) {
+                out.push(tok.to_string());
+                if out.len() >= max_words {
+                    return out;
+                }
+            }
+            let lc = tok.to_ascii_lowercase();
+            if lc != tok && seen.insert(lc.clone()) {
+                out.push(lc);
+                if out.len() >= max_words {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 impl Default for WordDeduper {
     fn default() -> Self {
         Self::new()
@@ -1236,6 +1427,27 @@ mod tests {
         assert!(!capped.insert("first"));
         // Unseen entries beyond the cap are allowed through rather than dropped.
         assert!(capped.insert("fourth"));
+    }
+
+    #[test]
+    fn bloom_combinator_hybrid_and_context_wordlist() {
+        let mut bloom = BloomDeduper::with_bytes(16 * 1024);
+        assert!(bloom.insert("alpha"));
+        assert!(!bloom.insert("alpha"));
+        assert!(bloom.insert("beta"));
+        assert_eq!(bloom.len(), 2);
+
+        let left = vec!["red".to_string(), "blue".to_string()];
+        let right = vec!["sky".to_string(), "fox".to_string()];
+        let combos = combinator_candidates(&left, &right, "_", 10);
+        assert_eq!(combos, vec!["red_sky", "red_fox", "blue_sky", "blue_fox"]);
+
+        let hybrid = hybrid_wordlist_mask(&["pass".to_string()], "?d", false, 5);
+        assert_eq!(hybrid, vec!["pass0", "pass1", "pass2", "pass3", "pass4"]);
+
+        let ctx = context_wordlist_from_strings(["SecretKey=MyFile.zip https://example.com"], 20);
+        assert!(ctx.iter().any(|w| w == "SecretKey"));
+        assert!(ctx.iter().any(|w| w == "secretkey"));
     }
 
     #[test]

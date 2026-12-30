@@ -175,6 +175,9 @@ pub fn analyze_pcm_wav(
         return;
     }
 
+    // 1c. Goertzel spectral-band energy check (low/voice/high/near-ultrasonic).
+    probe_spectral_bands(&mono, sample_rate, out);
+
     // 2. Segment active bursts vs silence gaps.
     let bursts = segment_bursts(&mono, sample_rate);
     if bursts.is_empty() {
@@ -417,6 +420,68 @@ fn goertzel_mag(samples: &[f64], sample_rate: f64, freq: f64) -> f64 {
     }
     let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
     power.sqrt() * (2.0 / n as f64)
+}
+
+/// Measure relative Goertzel energy at representative frequencies across
+/// low, voice, high, and near-ultrasonic bands (bounded sample window).
+fn probe_spectral_bands(mono: &[f64], sample_rate: u32, out: &mut AnalyzerOutput) {
+    let win = mono.len().min(65_536);
+    if win < 512 || sample_rate < 8_000 {
+        return;
+    }
+    let slice = &mono[..win];
+    let nyquist = f64::from(sample_rate) / 2.0;
+    let probe = |freq: f64| -> f64 {
+        if freq >= nyquist * 0.95 {
+            return 0.0;
+        }
+        let k = (0.5 + (win as f64 * freq) / f64::from(sample_rate)).floor();
+        let omega = (2.0 * std::f64::consts::PI * k) / win as f64;
+        let coeff = 2.0 * omega.cos();
+        let mut q1 = 0.0f64;
+        let mut q2 = 0.0f64;
+        for &s in slice {
+            let q0 = coeff * q1 - q2 + s;
+            q2 = q1;
+            q1 = q0;
+        }
+        (q1 * q1 + q2 * q2 - q1 * q2 * coeff).max(0.0).sqrt() / win as f64
+    };
+
+    let low = probe(250.0).max(probe(500.0));
+    let voice = probe(1_000.0).max(probe(2_000.0));
+    let high = probe(8_000.0).max(probe(12_000.0));
+    let ultra = if nyquist > 17_000.0 {
+        probe(17_500.0).max(probe(19_000.0))
+    } else {
+        0.0
+    };
+
+    out.metadata.push(MetadataEntry {
+        group: "audio_signal".to_string(),
+        key: "spectral_band_energy".to_string(),
+        value: format!(
+            "low={low:.5}, voice={voice:.5}, high={high:.5}, near_ultrasonic={ultra:.5}"
+        ),
+        offset: None,
+    });
+
+    let baseline = low.max(voice).max(1e-6);
+    if ultra > 0.01 && ultra > baseline * 0.5 {
+        out.findings.push(FindingDraft {
+            title: "Anomalous near-ultrasonic energy in WAV audio".to_string(),
+            category: "steganography".to_string(),
+            severity: Severity::Medium,
+            confidence: Confidence::Medium,
+            status: EvidenceStatus::Heuristic,
+            description: format!(
+                "Strong energy detected in the 17.5–19 kHz band (near_ultrasonic={ultra:.5} vs baseline={baseline:.5}), which may indicate hidden spectrogram data or an acoustic covert channel."
+            ),
+            evidence: format!("near_ultrasonic={ultra:.5}, baseline={baseline:.5}"),
+            offset: None,
+            extraction_hint: None,
+        });
+    }
 }
 
 fn segment_bursts(mono: &[f64], sample_rate: u32) -> Vec<Burst> {
