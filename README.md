@@ -4,31 +4,31 @@
 
 <p align="center">
   <strong>THE OMNISCIENT EYE. Nothing goes unseen.</strong><br>
-  Local, offline, pure-Rust forensic investigation engine.
+  Local, offline, pure-Rust static forensic investigation engine.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.12.1-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Version 1.12.1">
-  <img src="https://img.shields.io/badge/Rust-1.85%2B-C0303A?style=flat-square&labelColor=0d0d12" alt="Rust 1.85+">
-  <img src="https://img.shields.io/badge/offline-zero%20external%20tools-F4A7B9?style=flat-square&labelColor=0d0d12" alt="Offline, zero external tools">
-  <img src="https://img.shields.io/badge/license-MIT-C0303A?style=flat-square&labelColor=0d0d12" alt="MIT License">
+  <img src="https://img.shields.io/badge/version-1.12.1-333333?style=flat-square&labelColor=111111" alt="Version 1.12.1">
+  <img src="https://img.shields.io/badge/Rust-1.85%2B-333333?style=flat-square&labelColor=111111" alt="Rust 1.85+">
+  <img src="https://img.shields.io/badge/offline-zero%20external%20tools-333333?style=flat-square&labelColor=111111" alt="Offline, zero external tools">
+  <img src="https://img.shields.io/badge/license-MIT-333333?style=flat-square&labelColor=111111" alt="MIT License">
 </p>
 
 ---
 
-**VIEWPOINT** takes any digital artifact and automatically identifies, analyzes, extracts, decodes recursively, correlates evidence, and explains what is inside — without requiring you to guess which tool or flag to run. For encrypted **ZIP, 7z, PDF, and Office** files, it also includes a built-in, offline **CRACK** tab (external wordlists, mask/brute-force, rule chains, Markov ranking, and pause/resume) that decrypts and continues inspecting what was inside. Originals are never modified, nothing analyzed is ever executed, and all processing runs locally with zero network use or telemetry.
+**VIEWPOINT** takes a file or directory and automatically identifies formats, extracts embedded data, decodes obfuscated layers recursively, correlates findings across artifacts, summarizes authorship and timestamps (**WHO & WHEN**), and explains what was found with offsets and evidence.
+
+For encrypted **ZIP, 7z, PDF, and Office** files, the interactive TUI includes an offline **CRACK** tab (external wordlists, mask/brute-force, rule chains, Markov ranking, and pause/resume) that decrypts verified matches and re-runs the full pipeline on the recovered contents. Originals are never modified, nothing analyzed is ever executed, and there is zero network use or telemetry.
 
 ## Quick Install (Linux x86_64)
-
-One command — no `sudo`, no Rust required:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/me3i/viewpoint/main/get.sh | bash
 ```
 
-`get.sh` downloads the latest GitHub Release over HTTPS, verifies its SHA-256 checksum, installs `viewpoint` to `~/.local/bin`, configures `PATH` for **bash**, **zsh**, and **fish**, adds the desktop launcher entry and icon, and records what it added in `~/.local/share/viewpoint/install-manifest`. Re-run the same command at any time to update.
+`get.sh` downloads the latest GitHub Release over HTTPS, verifies its SHA-256 checksum, installs `viewpoint` to `~/.local/bin`, updates `PATH` for **bash**, **zsh**, and **fish**, installs the desktop launcher entry and icon, and records what it added in `~/.local/share/viewpoint/install-manifest`. Re-run the same command to update.
 
-### Manual Install (Build from Source)
+### Build From Source
 
 ```bash
 git clone https://github.com/me3i/viewpoint.git
@@ -38,15 +38,11 @@ viewpoint
 ```
 
 `install.sh` never uses `sudo`. It:
-- Checks for **Rust ≥ 1.85** (`rustc`/`cargo`) and a **C compiler** (`cc`/`gcc`/`clang`), explaining how to install anything missing.
-- Builds and installs with `cargo install --path crates/viewpoint-cli --locked --force`.
-- Adds `~/.cargo/bin` to your `PATH` cleanly for **bash**, **zsh**, and **fish**.
-- Installs the Linux desktop launcher (`viewpoint.desktop`) and SVG icon (`viewpoint.svg`) so VIEWPOINT appears in your app menu and opens in a terminal.
-- Records what it added in `~/.local/share/viewpoint/install-manifest` so `./uninstall.sh` removes only what it created.
-
-### Update
-
-Re-run the one-line installer (or, if installed from source, run `git pull && ./install.sh`).
+- Checks for **Rust >= 1.85** (`rustc`/`cargo`) and a **C compiler** (`cc`/`gcc`/`clang`).
+- Installs with `cargo install --path crates/viewpoint-cli --locked --force`.
+- Adds `~/.cargo/bin` to `PATH` for **bash**, **zsh**, and **fish**.
+- Installs the Linux desktop launcher (`viewpoint.desktop`) and SVG icon (`viewpoint.svg`).
+- Records added paths in `~/.local/share/viewpoint/install-manifest` so `./uninstall.sh` removes only what it created.
 
 ### Uninstall
 
@@ -54,7 +50,7 @@ Re-run the one-line installer (or, if installed from source, run `git pull && ./
 ./uninstall.sh
 ```
 
-`uninstall.sh` removes only the binary, desktop entry, icon, and shell PATH entries added by `get.sh` or `install.sh`. Your history database (`~/.local/share/viewpoint/history.db`) and custom YARA rules (`~/.config/viewpoint/rules/`) are left untouched.
+Removes only the binary, desktop entry, icon, and shell `PATH` entries created by `get.sh` or `install.sh`. History (`~/.local/share/viewpoint/history.db`) and custom YARA rules (`~/.config/viewpoint/rules/`) are left untouched.
 
 ---
 
@@ -62,16 +58,24 @@ Re-run the one-line installer (or, if installed from source, run `git pull && ./
 
 | Command | Behavior |
 |---|---|
-| `viewpoint` | Open the interactive terminal environment (TUI) |
+| `viewpoint` | Open the interactive TUI |
 | `viewpoint <path>` | Full automatic discovery of a file or directory |
 | `viewpoint <a> <b>` | Investigate and compare two files |
-| `viewpoint <path> --deep` | Compatibility alias (maximum analysis capacity is always active) |
-| `viewpoint <path> --out <dir>` | Save HTML, Markdown, JSON reports and extracted files |
+| `viewpoint <path> --deep` | Compatibility alias (maximum analysis limits are always active) |
+| `viewpoint <path> --out <dir>` | Save `report.pdf`, `report.html`, `report.md`, `report.json`, and `extracted/` |
 | `viewpoint <path> --out -` | Print JSON report to stdout |
 | `viewpoint -` | Read artifact from stdin |
 | `viewpoint doctor` | Version, capabilities, limits, and health check |
 
-> Encrypted **ZIP** and encrypted **7z** archives prompt once for a password on an interactive terminal. Input is hidden, never stored, never logged, and zeroed in memory after use.
+Encrypted **ZIP** and **7z** archives prompt once for a password on an interactive terminal. Input is hidden, never stored, never logged, and zeroed in memory after use.
+
+### Report Outputs (`--out <dir>`)
+
+- **`report.pdf`** — multi-page, searchable pure-Rust PDF 1.4 report (no external fonts or tools) containing the verdict, summary, **WHO & WHEN**, all 8 root hashes, full artifact tree, untruncated findings and evidence, indicators, full metadata tables, decoded text previews, and unresolved items.
+- **`report.html`** — self-contained, strictly escaped HTML report with zero remote assets containing the same complete sections.
+- **`report.md`** — Markdown report with the same complete sections.
+- **`report.json`** — structured machine-readable report including the computed verdict.
+- **`extracted/`** — safely sanitized extracted and decoded child artifacts.
 
 ### Exit Codes
 
@@ -82,29 +86,39 @@ Re-run the one-line installer (or, if installed from source, run `git pull && ./
 | `2` | Invalid command-line usage |
 | `130` | Interrupted (`Ctrl+C`) |
 
-Honors `NO_COLOR` and automatically disables color when stdout is not a TTY.
+Honors `NO_COLOR` and automatically disables ANSI output when stdout is not a TTY.
 
 ---
 
 ## Interactive TUI
 
-- **Theme:** Blush pink (`#F4A7B9`) accents fading to white with crimson (`#C0303A`) borders.
-- **Screens:** `[h]` Home · `[b]`/`[i]` Browse · `[c]` Can Scan · `[w]` Workspaces · `[y]` History · Investigation view with tabs `[1]`–`[8]` (plus `[9]` **CRACK** when an encrypted ZIP, 7z, PDF, or Office file is loaded).
-- **Offline CRACK tab (TUI only, no new CLI command):** Appears as tab `[9]` for encrypted **ZIP** (ZipCrypto, WinZip AES-128/192/256), **7z** (7zAES), **PDF** (R2–R6), and **Office** (Agile, Standard, legacy 97–2003 RC4 verification) files. Runs offline across all CPU cores with real attempts/sec, ETA, a 200-line attempt log, and no bundled wordlists (bring your own external wordlist file). Unsupported ciphers are reported honestly instead of hanging.
+- **Persistent header:** Displays `VIEWPOINT`, current version, `by me3i`, and the active screen across every view.
+- **Screens:** `[h]` Home · `[b]`/`[i]` Browse · `[c]` Can Scan · `[w]` Workspaces · `[y]` History · Investigation view with tabs `[1]`–`[8]`, plus:
+  - **WHO & WHEN** authorship, device, tool chain, GPS, revision, and timeline summary on **OVERVIEW** (also shown in CLI output).
+  - **SPECTROGRAM** tab when a WAV spectrogram artifact (`*.spectrogram.txt`) is extracted.
+  - **CRACK** tab (`[9]`) when an encrypted ZIP, 7z, PDF, or Office file is loaded.
 
-#### Cracking an encrypted file
+### Offline CRACK Tab
 
-1. Open an encrypted ZIP, 7z, PDF, or Office file inside the TUI and press `9` to switch to **CRACK**.
-2. Press `b` (or `Enter`) to pick your **external wordlist file** (or press `m` for **Mask / brute-force** mode).
-3. Press `Enter` (or `s` in Mask mode) to start; press `p` to pause & save a session checkpoint, `R` to resume later, or `c`/`Esc` to cancel.
-4. When **PASSWORD FOUND** appears, press `Enter` to run **"Analyzing decrypted contents..."** and view the decrypted files, findings, flags, and updated verdict in **OVERVIEW**.
+Runs across all CPU cores with live attempts/sec, ETA, and a 200-line attempt log. No wordlists are bundled; supply your own external wordlist file or use Mask / brute-force mode. Supported formats:
+- **ZIP:** ZipCrypto, WinZip AES-128/192/256
+- **7z:** 7zAES
+- **PDF:** R2–R6 (R5/R6 uses raw UTF-8 without SASLprep normalization)
+- **Office:** Agile, Standard, and legacy 97–2003 RC4 password verification
 
-#### Keybindings
+Unsupported ciphers are reported explicitly instead of hanging.
+
+1. Open an encrypted ZIP, 7z, PDF, or Office file in the TUI and press `9` to open **CRACK**.
+2. Press `b` (or `Enter`) to select an external wordlist file, or press `m` for Mask mode.
+3. Press `Enter` (or `s` in Mask mode) to start; `p` pauses and saves a session checkpoint, `R` resumes later, and `c`/`Esc` cancels.
+4. When a password is verified, press `Enter` to re-run the full pipeline on the decrypted contents.
+
+### Keybindings
 
 | Keys | Action |
 |---|---|
-| `j`/`k`, `Up`/`Down` · `PgUp`/`PgDn`/`Home` | Move, scroll, or jump |
-| `1`–`9`, `Tab`/`Shift+Tab`, `Left`/`Right`/`l` | Switch tabs (`9` is **CRACK** when encrypted) |
+| `j`/`k`, `Up`/`Down`, `PgUp`/`PgDn`, `Home` | Move, scroll, or jump |
+| `1`–`9`, `Tab`/`Shift+Tab`, `Left`/`Right`/`l` | Switch tabs |
 | `[` / `]` | Switch artifact in Hex view |
 | `/` · `e` · `.` · `r` | Search · Export · Hidden files (Browse) · Re-open (Home) |
 | `?` · `Esc` · `q` / `Ctrl+C` | Help · Clear / back · Quit |
@@ -118,36 +132,41 @@ Honors `NO_COLOR` and automatically disables color when stdout is not a TTY.
 
 ---
 
-## What VIEWPOINT Can Scan
+## Capabilities
 
-Run `viewpoint doctor` (or press `c` in the TUI) for the full live capability list. Highlights:
+Run `viewpoint doctor` (or press `c` in the TUI) for the live capability registry (`docs/CAPABILITIES.md`).
 
-- **Images:** PNG, JPEG, GIF, BMP, TIFF, WebP, AVIF, ICO, PSD, SVG (metadata, chunks, LSB, trailing data, decompression bomb guards)
-- **Documents & Email:** PDF (actions, JavaScript, `/ObjStm`, `/FlateDecode`), DOCX/XLSX/PPTX/ODT/EPUB (OOXML/OLE/VBA macro extraction), EML (headers, MIME parts, attachments), JSON, XML, HTML, Windows `.lnk` shortcuts
-- **Scripts & Rules:** Shell, Python, JavaScript, PowerShell deobfuscation; built-in and custom **YARA-X** rules (`~/.config/viewpoint/rules/`)
-- **Archives & Compression:** ZIP (Central Directory, WinZip AES-128/192/256 & ZipCrypto), TAR, GZIP, BZIP2, XZ, Zstd, 7z (pure-Rust 7zAES inside CRACK tab; encrypted CLI prompt uses `sevenz-rust2` without `aes256`), CAB, RAR (signature only; extraction unsupported)
-- **Executables & Bytecode:** ELF (32/64; ELF32 not yet verified on an external sample), PE/COFF, Mach-O, Java `.class`/JAR (no manifest parser), WebAssembly
-- **Media, Databases & Captures:** WAV, FLAC, OGG, MP3, MP4/MOV/M4A, AVI, MKV/WebM (container metadata/trailing data only), SQLite (header metadata only, no row dump), PCAP/PCAPNG
-- **Recursive Decoding:** Base64, Base64URL, Base32, Base58, Ascii85, hex, binary, octal, URL `%XX`, HTML entities, `\u`/`\x` escapes, Morse, ROT13/ROT47, Caesar, single/repeating-key XOR, embedded signature carving
-
----
-
-## Safety, Verdicts & Limits
-
-- **Verdicts:** Evidence-based `DANGEROUS`, `SUSPICIOUS`, `INCOMPLETE CHECK`, or `NO THREATS FOUND` — never claims a file is "safe". Static check only, not an antivirus.
-- **Maximum (Deep) limits are always active** (`--deep` is kept as a compatibility alias):
-  - **Per-artifact cap:** `32 MiB` for decompression, archive extraction, carving, JSON parsing, UTF-16 scanning, and hex-view retention.
-  - **Text decoding cap:** `16 MiB` (reports partial prefix inspection when exceeded).
-  - **Engine caps:** max file `128 MiB`, total extracted `512 MiB`, recursion depth `12`, artifacts `512`, decode chain `10`, time budget `240s`.
-  - **Archive & bomb protection:** max `256` entries per archive; compression bomb guard stops `>= 100×` expansion for outputs `>= 1 MiB` across GZIP, Zlib, Deflate, ZIP, BZIP2, XZ, Zstd, 7z, PDF `/FlateDecode`, PNG `zTXt`/`iTXt`/`IDAT`, and PPT OLE streams, emitting a `HIGH` finding and `DANGEROUS` verdict.
-  - **Depth limit reporting:** hitting the decode chain or recursion depth limit records a `limit_hit` unresolved entry and yields `INCOMPLETE CHECK`.
-  - **Directory scan cap:** `64` files per invocation (prints a note to `stderr` when exceeded).
-  - **CRACK limits:** no GPU kernels, no bundled wordlists, `64 MiB` `WordDeduper` cap, PDF R5/R6 uses raw UTF-8 without SASLprep normalization, and legacy Office 97–2003 RC4 supports password verification only (full legacy stream decryption not implemented).
-- **Concurrency-safe history:** SQLite store uses `WAL` mode and a 30s `busy_timeout`, and reports history errors to `stderr`.
+- **Images:** PNG (chunks, CRC checks, `tEXt`/`zTXt`/`iTXt`, ImageMagick `Raw profile type exif` hex profiles, `eXIf`, `sRGB`/`gAMA`/ICC, `zsteg`-style LSB extraction across `RGB`/`RGBA`/`R`/`G`/`B`, MSB/LSB-first, NUL-terminated and repeating Base64 payloads), JPEG (segments, full EXIF/ExifIFD/GPS decimal degrees/MakerNote/IFD1 thumbnail, XMP, IPTC-NAA, COM, APP3–APP15 extraction, DQT quality estimate, baseline DCT stats/PoV chi-square, JSteg probe, trailing data), GIF, BMP, TIFF, WebP, AVIF/HEIC, ICO, PSD, SVG.
+- **Documents & Email:** PDF (`/Info`, XMP, incremental revisions, `/FlateDecode`, JS/`OpenAction`/`AA`, embedded files), Office/ODF/EPUB (OOXML core/app/custom properties, comments/tracked-changes/hidden-sheet flags, OLE2 properties, VBA macro extraction, external links), JSON/XML/HTML, SQLite 3 (header metadata only), Windows `.lnk` shortcuts, EML (also recognized in `.txt` files with RFC 5322 headers: `From`/`Reply-To` mismatch, URLs, mismatched anchor text, MIME attachments, `X-*` custom header extraction, hex/Base64 decoding, cross-header repeating-key XOR detection).
+- **Archives & Compression:** ZIP (Central Directory, data descriptors, ZipCrypto & WinZip AES), TAR, GZIP, BZIP2, XZ, Zstd, 7z (bounded extraction, encryption detection, 7zAES in CRACK tab), CAB, RAR (signature only).
+- **Executables & Bytecode:** ELF (32/64, GNU build-id, ABI tag, interpreter, `.comment`, `.gnu_debuglink`), PE/COFF (build timestamp, linker/subsystem, CodeView RSDS PDB path, `VS_VERSION_INFO`, embedded `RT_MANIFEST`, Authenticode presence, overlay), Mach-O (thin & fat 32/64, UUID, `LC_SOURCE_VERSION`, `LC_BUILD_VERSION`, `LC_VERSION_MIN_*`), WebAssembly, Java `.class`/JAR (no manifest parser).
+- **Network Captures (PCAP/PCAPNG):** L2–L4 parsing, TCP stream reassembly, bounded non-DNS UDP stream reassembly, UDP source-port ASCII covert channel decoding, DNS, HTTP/1.x (deduplicated), TLS metadata, IPv4 & IPv6 (including link-local) indicators, Windows SID (`S-1-5-...`) detection, credential hints, account-creation command detection (`net user /add`, `useradd`, `New-LocalUser`), and plaintext WinRM/PSRP/remoting transcript extraction.
+- **Media:** WAV PCM forensics (LSB probe, DTMF, Morse, ASCII spectrogram extraction, SSTV calibration VIS detection & FM demodulation for Scottie 1/2 and Martin 1/2 to `*.sstv.png`), MP3 (ID3v2/v1, `USLT` lyrics, `APIC` cover art), FLAC (Vorbis comments, `PICTURE`), OGG (Vorbis/OpusTags), MP4/MOV/M4A (`mvhd` duration, `©xyz` GPS, `meta`/`ilst`, `covr`, `©lyr`), AVI, MKV/WebM (container structure only).
+- **Scripts, Detection & Correlation:** Shell, Python, JavaScript, PowerShell static deobfuscation; download-and-run and LOLBin detection (`certutil`, `bitsadmin`, `mshta`, `regsvr32`, `rundll32`, `wmic`, `msiexec`, `schtasks`, `sc`); static process-injection and credential-dumping API/command combinations; built-in and custom **YARA-X** rules (`~/.config/viewpoint/rules/`); cross-artifact drop-and-flag correlation.
+- **Recursive Decoding & Crypto:** Base64, Base64URL, Base32, Base58, Ascii85, hex, binary, octal, URL `%XX`, HTML entities, `\u`/`\x` escapes, Morse, ROT13/ROT47, Caesar, zero-width & Unicode whitespace binary stego (`U+2003/SPACE`, `U+2002/SPACE`, `NBSP/SPACE`, `THINSP/SPACE`, `TAB/SPACE`), reversed text, single/repeating-key XOR, PEM/JWT/hash recognition, OpenSSL `Salted__` / `U2FsdGVkX1...` detection and pure-Rust AES-256-CBC auto-decrypt (`pbkdf2-sha256`, `evp-sha256`, `evp-md5`) when a candidate passphrase exists in the same investigation, embedded signature carving.
 
 ---
 
-## Build From Source & Verify
+## Verdicts, Limits & Known Non-Goals
+
+- **Verdicts:** Evidence-based `DANGEROUS`, `SUSPICIOUS`, `INCOMPLETE CHECK`, or `NO THREATS FOUND` — never claims a file is "safe". Static analysis only, not an antivirus.
+- **Safety bounds (always active):**
+  - Per-artifact cap: `32 MiB` (decompression, extraction, carving, JSON parsing, UTF-16 scanning, hex view)
+  - Text decoding cap: `16 MiB`
+  - Engine caps: max file `128 MiB`, total extracted `512 MiB`, recursion depth `12`, artifacts `512`, decode chain `10`, time budget `240s`, directory scan `64` files
+  - Archive & bomb protection: max `256` entries per archive; compression bomb guard stops `>= 100x` expansion (outputs `>= 1 MiB`) across GZIP, Zlib, Deflate, ZIP, BZIP2, XZ, Zstd, 7z, PDF `/FlateDecode`, PNG `zTXt`/`iTXt`, and PPT OLE streams, and `>= 1000x` for PNG `IDAT` (to avoid false positives on flat-color images)
+  - Limit hits record an `unresolved` entry with `limit_hit` and yield `INCOMPLETE CHECK`
+- **SQLite history:** `WAL` mode with 30s `busy_timeout`; errors reported to `stderr`.
+- **Known limitations / out-of-scope:**
+  - No live execution, dynamic sandboxing, or network/blockchain lookups.
+  - No OCR for text drawn inside image pixels.
+  - No `steghide`, `outguess`, or `DeepSound` passphrase cracking.
+  - SSTV demodulation currently uses a lightweight quadrature discriminator without full Hilbert filtering/PLL clock recovery, so decoded `*.sstv.png` images may retain diagonal slant or ripple.
+  - CRACK has no GPU kernels, no bundled wordlists, a `64 MiB` `WordDeduper` cap, and password-verification-only support for legacy Office 97–2003 RC4.
+
+---
+
+## Build & Verify
 
 ```bash
 cargo fmt --all -- --check
