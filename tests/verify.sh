@@ -477,6 +477,48 @@ run_case "prog_pe_dll"   "/usr/lib/nvidia/wine/_nvngx.dll"       "PE|COFF|Window
 run_case "prog_class"    "/usr/share/gettext/javaversion.class"  "Java|class"
 run_case "prog_jar"      "$FIX/test.jar"                         "JAR|ZIP"
 
+# Android APK (Group D)
+python3 - "$FIX" <<'PY'
+import os, struct, sys, zipfile
+fix = sys.argv[1]
+def string_pool(strs):
+    offsets, data = [], bytearray()
+    for s in strs:
+        offsets.append(len(data))
+        u = s.encode("utf-16le")
+        data += struct.pack("<H", len(s)) + u + b"\x00\x00"
+    hsz = 28
+    sstart = hsz + len(offsets) * 4
+    csz = sstart + len(data)
+    out = struct.pack("<HHIIIIII", 0x0001, hsz, csz, len(strs), 0, 0, sstart, 0)
+    out += b"".join(struct.pack("<I", o) for o in offsets) + bytes(data)
+    return out
+def start_elem(nidx, attrs):
+    ext = struct.pack("<IIHHHI", 0xFFFFFFFF, nidx, 20, 20, len(attrs), 0) + b"\x00\x00"
+    for aname, ty, val in attrs:
+        raw = val if ty == 0x03 else 0xFFFFFFFF
+        ext += struct.pack("<IIIHBB I", 0xFFFFFFFF, aname, raw, 8, 0, ty, val)
+    return struct.pack("<HHIII", 0x0102, 16, 16 + len(ext), 1, 0xFFFFFFFF) + ext
+strs = ["manifest","package","com.verify.demo","uses-permission","name","android.permission.SEND_SMS","application","debuggable","usesCleartextTraffic"]
+pool = string_pool(strs)
+e1 = start_elem(0, [(1, 0x03, 2)])
+e2 = start_elem(3, [(4, 0x03, 5)])
+e3 = start_elem(6, [(7, 0x12, 1), (8, 0x12, 1)])
+body = pool + e1 + e2 + e3
+axml = struct.pack("<II", 0x00080003, 8 + len(body)) + body
+dex = bytearray(256)
+dex[0:8] = b"dex\n035\x00"
+struct.pack_into("<I", dex, 56, 30)
+struct.pack_into("<I", dex, 88, 12)
+struct.pack_into("<I", dex, 96, 4)
+dex[128:142] = b"DexClassLoader"
+with zipfile.ZipFile(os.path.join(fix, "test_app.apk"), "w") as z:
+    z.writestr("AndroidManifest.xml", axml)
+    z.writestr("classes.dex", bytes(dex))
+PY
+run_case "prog_apk" "$FIX/test_app.apk" "com\\.verify\\.demo"
+log_result "NOT_TESTED" "prog_apk_real_diva" "DIVA/InsecureBankv2 APKs referenced in SOURCES.md; not bundled in git"
+
 # Windows artifacts (Group A)
 python3 - "$FIX" <<'PY'
 import os, struct, sys

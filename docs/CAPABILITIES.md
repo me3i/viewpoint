@@ -74,6 +74,7 @@ Support levels:
 | WebAssembly (WASM) | `PARTIAL` | Sections, imports, exports, and custom sections; no disassembly. |
 | Java .class | `PARTIAL` | Version, JDK mapping, and constant pool count; no bytecode disassembly. |
 | JAR | `PARTIAL` | Scanned as ZIP archive; no manifest parser. |
+| Android APK | `PARTIAL` | Parses binary AndroidManifest.xml (package, permissions, exported components, debuggable, usesCleartextTraffic) and classes.dex header counts/suspicious API strings; full Dalvik disassembly and signature verification not implemented. |
 | Windows .lnk | `FULL` | Parses shortcut target, working dir, window state, and arguments; recursively analyzes arguments. |
 
 ## Windows artifacts

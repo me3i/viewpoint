@@ -330,7 +330,17 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
         || data.starts_with(b"PK\x07\x08")
     {
         let window = &data[..data.len().min(512 * 1024)];
-        if memmem(window, b"META-INF/MANIFEST.MF") {
+        if memmem(window, b"AndroidManifest.xml") && memmem(window, b"classes.dex") {
+            push(
+                out,
+                "apk",
+                "Android APK package",
+                "application/vnd.android.package-archive",
+                FormatCategory::Executable,
+                96,
+                "ZIP with AndroidManifest.xml and classes.dex",
+            );
+        } else if memmem(window, b"META-INF/MANIFEST.MF") {
             push(
                 out,
                 "jar",

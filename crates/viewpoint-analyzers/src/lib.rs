@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod apk;
 pub mod archive;
 pub mod archive_ext;
 pub mod audio_forensics;
@@ -46,6 +47,7 @@ pub fn default_registry() -> AnalyzerRegistry {
     registry.register(jpeg::JpegAnalyzer);
     registry.register(image_ext::ExtendedImageAnalyzer);
     registry.register(archive::ArchiveAnalyzer);
+    registry.register(apk::ApkAnalyzer);
     registry.register(disk::Iso9660Analyzer);
     registry.register(disk::FatAnalyzer);
     registry.register(disk::NtfsAnalyzer);

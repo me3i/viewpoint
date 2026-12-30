@@ -333,6 +333,12 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
     },
     CapabilityEntry {
         group: CapabilityGroup::Programs,
+        format: "Android APK",
+        level: SupportLevel::Partial,
+        notes: "Parses binary AndroidManifest.xml (package, permissions, exported components, debuggable, usesCleartextTraffic) and classes.dex header counts/suspicious API strings; full Dalvik disassembly and signature verification not implemented.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Programs,
         format: "Windows .lnk",
         level: SupportLevel::Full,
         notes: "Parses shortcut target, working dir, window state, and arguments; recursively analyzes arguments.",
