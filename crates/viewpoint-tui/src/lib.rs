@@ -2200,9 +2200,9 @@ impl App {
                         format!("  FLAGS FOUND ({})", flags.len()),
                         accent,
                     )));
-                    for fl in flags.iter().take(4) {
+                    for fl in &flags {
                         out.push(Line::from(Span::styled(
-                            format!("    [ok] {}", clip_plain(fl, text_w.saturating_sub(10))),
+                            format!("    [ok] {fl}"),
                             self.green_style(),
                         )));
                     }
