@@ -27,6 +27,7 @@ pub mod puzzle;
 pub mod script;
 pub mod sqlite;
 pub mod sstv;
+pub mod windows;
 pub mod yara_rules;
 mod zip_aes;
 
@@ -46,6 +47,10 @@ pub fn default_registry() -> AnalyzerRegistry {
     registry.register(eml::EmlAnalyzer);
     registry.register(office_vba::OleOfficeAnalyzer);
     registry.register(lnk::LnkAnalyzer);
+    registry.register(windows::RegistryHiveAnalyzer);
+    registry.register(windows::EvtxAnalyzer);
+    registry.register(windows::PrefetchAnalyzer);
+    registry.register(windows::RecycleBinAnalyzer);
     registry.register(network::NetworkAnalyzer);
     registry.register(media::MediaAnalyzer);
     registry.register(sqlite::SqliteAnalyzer);

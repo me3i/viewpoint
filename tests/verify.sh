@@ -386,6 +386,45 @@ run_case "prog_pe_dll"   "/usr/lib/nvidia/wine/_nvngx.dll"       "PE|COFF|Window
 run_case "prog_class"    "/usr/share/gettext/javaversion.class"  "Java|class"
 run_case "prog_jar"      "$FIX/test.jar"                         "JAR|ZIP"
 
+# Windows artifacts (Group A)
+python3 - "$FIX" <<'PY'
+import os, struct, sys
+fix = sys.argv[1]
+def u16_nul(s):
+    return s.encode("utf-16le") + b"\x00\x00"
+
+# Recycle Bin $I v2
+p2 = u16_nul(r"C:\Users\alice\Desktop\secret_notes.txt")
+ft = (1705320000 + 11644473600) * 10000000
+with open(os.path.join(fix, "$I123456.txt"), "wb") as f:
+    f.write(struct.pack("<QQQI", 2, 4096, ft, len(p2)//2) + p2)
+
+# Recycle Bin $I v1 (544 bytes fixed)
+p1 = u16_nul(r"C:\temp\legacy_doc.doc")
+buf1 = bytearray(544)
+struct.pack_into("<QQQ", buf1, 0, 1, 512, ft)
+buf1[24:24+len(p1)] = p1
+with open(os.path.join(fix, "$IABCDEF.doc"), "wb") as f:
+    f.write(buf1)
+
+# Uncompressed SCCA v30 Prefetch (.pf)
+pf = bytearray(512)
+struct.pack_into("<I", pf, 0, 30)
+pf[4:8] = b"SCCA"
+struct.pack_into("<I", pf, 12, len(pf))
+exe = u16_nul("POWERSHELL.EXE")
+pf[16:16+len(exe)] = exe
+struct.pack_into("<Q", pf, 128, ft)
+struct.pack_into("<I", pf, 208, 7)
+with open(os.path.join(fix, "POWERSHELL.EXE-VERIFY01.pf"), "wb") as f:
+    f.write(pf)
+PY
+run_case "win_recycle_v2" "$FIX/\$I123456.txt"              "secret_notes.txt"
+run_case "win_recycle_v1" "$FIX/\$IABCDEF.doc"              "legacy_doc.doc"
+run_case "win_prefetch"   "$FIX/POWERSHELL.EXE-VERIFY01.pf" "POWERSHELL.EXE"
+log_result "NOT_TESTED" "win_regf_live" "no real NTUSER.DAT/SYSTEM hive or python-registry on this host"
+log_result "NOT_TESTED" "win_evtx_live" "no real .evtx fixture or evtx_dump tool on this host"
+
 run_case "media_wav"     "$FIX/test.wav"   "WAV|RIFF"
 run_case "media_avi"     "$FIX/test.avi"   "AVI|RIFF"
 run_case "media_flac"    "$FIX/test.flac"  "FLAC"

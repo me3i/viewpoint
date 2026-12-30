@@ -12,18 +12,20 @@ pub enum CapabilityGroup {
     Email,
     Archives,
     Programs,
+    WindowsArtifacts,
     NetworkCaptures,
     Media,
     Scripts,
 }
 
 impl CapabilityGroup {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Images,
         Self::Documents,
         Self::Email,
         Self::Archives,
         Self::Programs,
+        Self::WindowsArtifacts,
         Self::NetworkCaptures,
         Self::Media,
         Self::Scripts,
@@ -38,6 +40,7 @@ impl CapabilityGroup {
             Self::Email => "email",
             Self::Archives => "archives",
             Self::Programs => "programs",
+            Self::WindowsArtifacts => "windows artifacts",
             Self::NetworkCaptures => "network captures",
             Self::Media => "media",
             Self::Scripts => "scripts",
@@ -53,6 +56,7 @@ impl CapabilityGroup {
             Self::Email => "Email",
             Self::Archives => "Archives",
             Self::Programs => "Programs",
+            Self::WindowsArtifacts => "Windows artifacts",
             Self::NetworkCaptures => "Network captures",
             Self::Media => "Media",
             Self::Scripts => "Scripts",
@@ -287,6 +291,31 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         format: "Windows .lnk",
         level: SupportLevel::Full,
         notes: "Parses shortcut target, working dir, window state, and arguments; recursively analyzes arguments.",
+    },
+    // Windows artifacts
+    CapabilityEntry {
+        group: CapabilityGroup::WindowsArtifacts,
+        format: "Registry hives (REGF)",
+        level: SupportLevel::Partial,
+        notes: "Parses NTUSER.DAT/SYSTEM/SOFTWARE via notatin for Run/RunOnce, Services, AppInit_DLLs, USBSTOR, and RecentDocs with key path and offset; transaction logs and deleted-key recovery not yet applied.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::WindowsArtifacts,
+        format: "EVTX event logs",
+        level: SupportLevel::Partial,
+        notes: "Parses .evtx records via evtx crate and surfaces 4624/4625/4688/7045/4103/4104 (with 4104 script block child extraction); damaged-chunk carving not enabled.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::WindowsArtifacts,
+        format: "Prefetch (.pf)",
+        level: SupportLevel::Full,
+        notes: "MAM/Xpress-Huffman decompression and SCCA v30/31 via prefetch-core (executable, run count, last run times, volumes, referenced files) plus legacy SCCA v17/23/26 header fallback.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::WindowsArtifacts,
+        format: "Recycle Bin ($I)",
+        level: SupportLevel::Full,
+        notes: "Parses $I v1 (544-byte) and v2 metadata files for original path, original size, and deletion timestamp.",
     },
     // Network captures
     CapabilityEntry {

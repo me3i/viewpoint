@@ -65,6 +65,15 @@ Support levels:
 | JAR | `PARTIAL` | Scanned as ZIP archive; no manifest parser. |
 | Windows .lnk | `FULL` | Parses shortcut target, working dir, window state, and arguments; recursively analyzes arguments. |
 
+## Windows artifacts
+
+| Format | Support | Notes |
+|---|---|---|
+| Registry hives (REGF) | `PARTIAL` | Parses NTUSER.DAT/SYSTEM/SOFTWARE via notatin for Run/RunOnce, Services, AppInit_DLLs, USBSTOR, and RecentDocs with key path and offset; transaction logs and deleted-key recovery not yet applied. |
+| EVTX event logs | `PARTIAL` | Parses .evtx records via evtx crate and surfaces 4624/4625/4688/7045/4103/4104 (with 4104 script block child extraction); damaged-chunk carving not enabled. |
+| Prefetch (.pf) | `FULL` | MAM/Xpress-Huffman decompression and SCCA v30/31 via prefetch-core (executable, run count, last run times, volumes, referenced files) plus legacy SCCA v17/23/26 header fallback. |
+| Recycle Bin ($I) | `FULL` | Parses $I v1 (544-byte) and v2 metadata files for original path, original size, and deletion timestamp. |
+
 ## Network captures
 
 | Format | Support | Notes |

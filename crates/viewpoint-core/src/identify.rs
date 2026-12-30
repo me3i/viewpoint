@@ -24,6 +24,7 @@ pub fn identify(data: &[u8], name: &str) -> Identification {
 
     let mut detections = Vec::new();
     detect_magic(data, &mut detections);
+    detect_windows_by_name(data, name, &mut detections);
     // EPUB files with a deflated `mimetype` entry won't expose the raw
     // `mimetypeapplication/epub+zip` string in the ZIP header window.
     if extension_lower(name) == "epub"
@@ -739,6 +740,97 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
             99,
             "SQLite format 3 header",
         );
+    }
+
+    // Windows forensic artifacts
+    if data.starts_with(b"regf") && data.len() >= 32 {
+        push(
+            out,
+            "regf",
+            "Windows Registry hive (REGF)",
+            "application/x-windows-registry-hive",
+            FormatCategory::Data,
+            97,
+            "regf hive base block signature",
+        );
+    }
+    if data.starts_with(b"ElfFile\x00") && data.len() >= 128 {
+        push(
+            out,
+            "evtx",
+            "Windows Event Log (EVTX)",
+            "application/x-evtx",
+            FormatCategory::Data,
+            98,
+            "ElfFile\\0 header signature",
+        );
+    }
+    if data.len() >= 84 && &data[4..8] == b"SCCA" {
+        let ver = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        if matches!(ver, 17 | 23 | 26 | 30 | 31) {
+            push(
+                out,
+                "prefetch",
+                "Windows Prefetch (.pf)",
+                "application/x-windows-prefetch",
+                FormatCategory::Data,
+                96,
+                format!("SCCA v{ver} prefetch signature"),
+            );
+        }
+    } else if data.len() >= 8 && &data[0..3] == b"MAM" && data[3] == 0x04 {
+        push(
+            out,
+            "prefetch",
+            "Windows Prefetch (.pf, MAM compressed)",
+            "application/x-windows-prefetch",
+            FormatCategory::Data,
+            95,
+            "MAM\\x04 Xpress-Huffman prefetch wrapper",
+        );
+    }
+}
+
+fn detect_windows_by_name(data: &[u8], name: &str, out: &mut Vec<FormatDetection>) {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let looks_like_i = base.len() >= 2 && base[..2].eq_ignore_ascii_case("$I");
+    if !looks_like_i || data.len() < 28 {
+        return;
+    }
+    let version = u64::from_le_bytes([
+        data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+    ]);
+    if version == 1 && data.len() == 544 {
+        push(
+            out,
+            "recycle_bin_i",
+            "Windows Recycle Bin $I metadata (v1)",
+            "application/x-windows-recycle-bin",
+            FormatCategory::Data,
+            92,
+            "$I filename with v1 544-byte header",
+        );
+    } else if version == 2 {
+        let path_chars = u32::from_le_bytes([data[24], data[25], data[26], data[27]]) as usize;
+        if (2..=4096).contains(&path_chars)
+            && path_chars
+                .checked_mul(2)
+                .and_then(|b| b.checked_add(28))
+                .is_some_and(|total| total == data.len())
+        {
+            push(
+                out,
+                "recycle_bin_i",
+                "Windows Recycle Bin $I metadata (v2)",
+                "application/x-windows-recycle-bin",
+                FormatCategory::Data,
+                94,
+                "$I filename with v2 header and matching UTF-16 path length",
+            );
+        }
     }
 }
 
