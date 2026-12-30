@@ -816,33 +816,38 @@ fn format_report(
         let sep = if use_utf8 { " · " } else { " | " };
         let mut parts = Vec::new();
         if c_crit > 0 {
-            parts.push(format!("{}CRIT {c_crit}{}", theme.red, theme.reset));
+            parts.push(format!("{}{c_crit} Critical{}", theme.red, theme.reset));
         }
         if c_high > 0 {
-            parts.push(format!("{}HIGH {c_high}{}", theme.red, theme.reset));
+            parts.push(format!("{}{c_high} High{}", theme.red, theme.reset));
         }
         if c_med > 0 {
-            parts.push(format!("{}MED {c_med}{}", theme.yellow, theme.reset));
+            parts.push(format!("{}{c_med} Medium{}", theme.yellow, theme.reset));
         }
         if c_low > 0 {
-            parts.push(format!("{}LOW {c_low}{}", theme.dim, theme.reset));
+            parts.push(format!("{}{c_low} Low{}", theme.dim, theme.reset));
         }
         if c_info > 0 {
-            parts.push(format!("{}INFO {c_info}{}", theme.dim, theme.reset));
+            parts.push(format!("{}{c_info} Info{}", theme.dim, theme.reset));
         }
         let sev_summary = if parts.is_empty() {
             format!("{}0 findings{}", theme.green, theme.reset)
         } else {
             parts.join(&format!("{}{sep}{}", theme.dim, theme.reset))
         };
-        let tl_part = if report.timeline.is_empty() {
-            String::new()
+        let art_label = if report.artifacts.len() == 1 {
+            "1 artifact".to_string()
         } else {
-            format!("{sep}{} timeline", report.timeline.len())
+            format!("{} artifacts", report.artifacts.len())
+        };
+        let tl_part = match report.timeline.len() {
+            0 => String::new(),
+            1 => format!("{sep}1 timeline event"),
+            n => format!("{sep}{n} timeline events"),
         };
         let dur_s = (report.duration_ms as f64) / 1000.0;
         let plain_bar = format!(
-            "{}  {}  {} artifacts{tl_part}{sep}{dur_s:.2}s",
+            "{}  {}  {art_label}{tl_part}{sep}{dur_s:.2} seconds",
             if parts.is_empty() {
                 "0 findings".to_string()
             } else {
@@ -858,16 +863,14 @@ fn format_report(
                     .collect::<Vec<_>>()
                     .join(sep)
             },
-            if use_utf8 { "│" } else { "|" },
-            report.artifacts.len()
+            if use_utf8 { "│" } else { "|" }
         );
         if display_width(&plain_bar) + 2 <= effective_w {
             let _ = writeln!(
                 out,
-                "  {sev_summary}{}{}  {} artifacts{tl_part}{sep}{dur_s:.2}s{}",
+                "  {sev_summary}{}{}  {art_label}{tl_part}{sep}{dur_s:.2} seconds{}",
                 theme.dim,
                 if use_utf8 { "  │" } else { "  |" },
-                report.artifacts.len(),
                 theme.reset
             );
         } else {

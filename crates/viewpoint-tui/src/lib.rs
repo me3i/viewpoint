@@ -2126,7 +2126,7 @@ impl App {
                 }
                 let mut strip = vec![Span::styled("  ", self.dim_style())];
                 strip.push(Span::styled(
-                    format!("CRIT {c_crit}"),
+                    format!("{c_crit} Critical"),
                     if c_crit > 0 {
                         self.red_style()
                     } else {
@@ -2135,7 +2135,7 @@ impl App {
                 ));
                 strip.push(Span::styled(" · ", self.dim_style()));
                 strip.push(Span::styled(
-                    format!("HIGH {c_high}"),
+                    format!("{c_high} High"),
                     if c_high > 0 {
                         self.red_style()
                     } else {
@@ -2144,7 +2144,7 @@ impl App {
                 ));
                 strip.push(Span::styled(" · ", self.dim_style()));
                 strip.push(Span::styled(
-                    format!("MED {c_med}"),
+                    format!("{c_med} Medium"),
                     if c_med > 0 {
                         self.yellow_style()
                     } else {
@@ -2153,14 +2153,22 @@ impl App {
                 ));
                 strip.push(Span::styled(" · ", self.dim_style()));
                 strip.push(Span::styled(
-                    format!("LOW {c_low} · INFO {c_info}"),
+                    format!("{c_low} Low · {c_info} Info"),
                     self.dim_style(),
                 ));
+                let art_label = if report.artifacts.len() == 1 {
+                    "1 artifact".to_string()
+                } else {
+                    format!("{} artifacts", report.artifacts.len())
+                };
+                let tl_part = match report.timeline.len() {
+                    0 => String::new(),
+                    1 => " · 1 timeline event".to_string(),
+                    n => format!(" · {n} timeline events"),
+                };
                 strip.push(Span::styled(
                     format!(
-                        "  │  {} art · {} tl · {:.2}s",
-                        report.artifacts.len(),
-                        report.timeline.len(),
+                        "  │  {art_label}{tl_part} · {:.2} seconds",
                         (report.duration_ms as f64) / 1000.0
                     ),
                     self.dim_style(),
