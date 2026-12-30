@@ -309,6 +309,17 @@ pub struct SummaryAnswer {
     pub what_could_not_be_opened: Vec<String>,
 }
 
+/// One chronologically sorted timestamp aggregated across an investigation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineEntry {
+    pub timestamp: String,
+    pub source: String,
+    pub artifact_id: ArtifactId,
+    pub artifact_name: String,
+    pub label: String,
+    pub offset: Option<u64>,
+}
+
 /// Top-level investigation output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InvestigationReport {
@@ -327,6 +338,8 @@ pub struct InvestigationReport {
     pub unresolved: Vec<UnresolvedItem>,
     pub analyses_run: Vec<AnalysisRun>,
     pub stats: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub timeline: Vec<TimelineEntry>,
 }
 
 /// Investigation mode (`default` vs `--deep`).

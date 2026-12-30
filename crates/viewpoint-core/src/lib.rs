@@ -11,6 +11,7 @@ pub mod hash;
 pub mod identify;
 pub mod model;
 pub mod strings;
+pub mod timeline;
 pub mod verdict;
 
 pub use engine::{Analyzer, AnalyzerContext, AnalyzerRegistry, Engine};

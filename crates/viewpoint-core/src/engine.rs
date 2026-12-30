@@ -693,6 +693,8 @@ impl Engine {
         stats.insert("analyses_run".to_string(), analyses_run.len());
         stats.insert("limits_hit".to_string(), limits_hit.len());
 
+        let timeline = crate::timeline::build_timeline(&artifacts, &findings);
+        stats.insert("timeline".to_string(), timeline.len());
         let finished_wall = Utc::now();
         InvestigationReport {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -710,6 +712,7 @@ impl Engine {
             unresolved,
             analyses_run,
             stats,
+            timeline,
         }
     }
 }

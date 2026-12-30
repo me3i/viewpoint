@@ -57,6 +57,7 @@ pub enum Tab {
     Findings,
     Hex,
     Report,
+    Timeline,
     Spectrogram,
     Crack,
 }
@@ -105,6 +106,7 @@ impl Tab {
             Tab::Findings => "FINDINGS",
             Tab::Hex => "HEX",
             Tab::Report => "REPORT",
+            Tab::Timeline => "TIMELINE",
             Tab::Spectrogram => "SPECTROGRAM",
             Tab::Crack => "CRACK",
         }
@@ -112,8 +114,11 @@ impl Tab {
 
     /// Return visible tabs for the current report state.
     #[must_use]
-    pub fn visible_for(has_spec: bool, has_crack: bool) -> Vec<Tab> {
+    pub fn visible_for(has_spec: bool, has_crack: bool, has_timeline: bool) -> Vec<Tab> {
         let mut tabs = Self::ALL.to_vec();
+        if has_timeline {
+            tabs.push(Tab::Timeline);
+        }
         if has_spec {
             tabs.push(Tab::Spectrogram);
         }
@@ -937,7 +942,8 @@ impl App {
     }
 
     fn handle_inv_key(&mut self, code: KeyCode) {
-        let tabs = Tab::visible_for(self.has_spectrogram(), self.crack.is_some());
+        let has_tl = self.report.as_ref().is_some_and(|r| !r.timeline.is_empty());
+        let tabs = Tab::visible_for(self.has_spectrogram(), self.crack.is_some(), has_tl);
         let idx = tabs.iter().position(|&t| t == self.tab).unwrap_or(0);
         match code {
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
@@ -1796,7 +1802,8 @@ impl App {
 
         let has_crack = self.crack.is_some();
         let has_spec = self.has_spectrogram();
-        let visible_tabs = Tab::visible_for(has_spec, has_crack);
+        let has_tl = self.report.as_ref().is_some_and(|r| !r.timeline.is_empty());
+        let visible_tabs = Tab::visible_for(has_spec, has_crack, has_tl);
         let tab_idx = visible_tabs
             .iter()
             .position(|&t| t == self.tab)
@@ -1827,6 +1834,7 @@ impl App {
                         Tab::Findings => "FIND",
                         Tab::Hex => "HEX",
                         Tab::Report => "RPT",
+                        Tab::Timeline => "TIME",
                         Tab::Spectrogram => "SPEC",
                         Tab::Crack => "CRACK",
                     }
@@ -2482,6 +2490,33 @@ impl App {
                         format!("  {}", clip_plain(line, text_w)),
                         self.text_style(),
                     )));
+                }
+            }
+            Tab::Timeline => {
+                if report.timeline.is_empty() {
+                    out.push(Line::from(Span::styled(
+                        "  [i] No timestamps extracted in this investigation.",
+                        self.dim_style(),
+                    )));
+                } else {
+                    out.push(Line::from(Span::styled(
+                        format!(
+                            "  [TIMELINE] {} chronological event(s)",
+                            report.timeline.len()
+                        ),
+                        self.accent_style(),
+                    )));
+                    out.push(Line::from(""));
+                    for ev in &report.timeline {
+                        let line = format!(
+                            "  {}  {:<11}  {} ({})",
+                            ev.timestamp, ev.source, ev.label, ev.artifact_name
+                        );
+                        out.push(Line::from(Span::styled(
+                            clip_plain(&line, text_w),
+                            self.text_style(),
+                        )));
+                    }
                 }
             }
             Tab::Spectrogram => {

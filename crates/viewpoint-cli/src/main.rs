@@ -828,6 +828,28 @@ fn format_report(
     }
 
     // 5. FINDINGS (severity, one plain sentence, offset; `Next:` only for medium and above)
+    if !report.timeline.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  {}TIMELINE{}", theme.accent_bold, theme.reset);
+        for ev in report.timeline.iter().take(30) {
+            let safe_label = escape_terminal_text(&ev.label, 120);
+            let _ = writeln!(
+                out,
+                "    {}{}{}  {:<11}  {} ({})",
+                theme.dim, ev.timestamp, theme.reset, ev.source, safe_label, ev.artifact_name
+            );
+        }
+        if report.timeline.len() > 30 {
+            let _ = writeln!(
+                out,
+                "    {}... ({} more timeline entries; see --out JSON){}",
+                theme.dim,
+                report.timeline.len() - 30,
+                theme.reset
+            );
+        }
+    }
+
     if !report.findings.is_empty() {
         let _ = writeln!(out);
         let _ = writeln!(out, "  {}FINDINGS{}", theme.accent_bold, theme.reset);
