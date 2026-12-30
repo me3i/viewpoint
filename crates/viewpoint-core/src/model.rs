@@ -459,3 +459,40 @@ pub struct ProgressEvent {
     pub current_analyzer: String,
     pub elapsed_ms: u64,
 }
+
+/// Returns `true` only for analyzer stages that can be genuinely slow on real files
+/// (disk images, large EVTX/registry hives, large PCAP reassembly, large archives, memory dumps).
+#[must_use]
+pub fn is_slow_progress_stage(analyzer: &str) -> bool {
+    matches!(
+        analyzer,
+        "iso9660"
+            | "fat"
+            | "ntfs"
+            | "vhd"
+            | "mbr"
+            | "evtx"
+            | "registry"
+            | "network"
+            | "archive"
+            | "memory_dump"
+    )
+}
+
+/// Format a calm, single-line progress status for slow operations.
+#[must_use]
+pub fn format_progress_line(ev: &ProgressEvent, frame: usize, ascii_only: bool) -> String {
+    const ASCII_SPIN: [char; 4] = ['|', '/', '-', '\\'];
+    const BRAILLE_SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let ch = if ascii_only {
+        ASCII_SPIN[frame % ASCII_SPIN.len()]
+    } else {
+        BRAILLE_SPIN[frame % BRAILLE_SPIN.len()]
+    };
+    let secs = (ev.elapsed_ms as f64) / 1000.0;
+    let total = ev.artifacts_done.saturating_add(ev.artifacts_queued).max(1);
+    format!(
+        "{ch} Analyzing [{}] ({}/{total}) · {secs:.1}s",
+        ev.current_analyzer, ev.artifacts_done
+    )
+}

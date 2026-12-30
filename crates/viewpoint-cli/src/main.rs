@@ -324,7 +324,44 @@ fn run_investigate(
         return run_directory(&path, mode, out, width, color_support, cancel);
     }
 
-    let mut report = engine.investigate_path(&path, mode, Some(cancel), None)?;
+    let show_tty_progress =
+        out != Some("-") && io::stdout().is_terminal() && io::stderr().is_terminal();
+    let ascii_spin = color_support == ColorSupport::None;
+    let shown_any = std::sync::atomic::AtomicBool::new(false);
+    let last_ms = std::sync::atomic::AtomicU64::new(0);
+    let frame = std::sync::atomic::AtomicUsize::new(0);
+    let on_progress = |ev: viewpoint_core::ProgressEvent| {
+        if !show_tty_progress
+            || ev.elapsed_ms < 250
+            || !viewpoint_core::is_slow_progress_stage(&ev.current_analyzer)
+        {
+            return;
+        }
+        let prev = last_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if ev.elapsed_ms.saturating_sub(prev) < 100 {
+            return;
+        }
+        last_ms.store(ev.elapsed_ms, std::sync::atomic::Ordering::Relaxed);
+        let idx = frame.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        shown_any.store(true, std::sync::atomic::Ordering::Relaxed);
+        let line = viewpoint_core::format_progress_line(&ev, idx, ascii_spin);
+        eprint!("\r  {line}   ");
+        let _ = io::Write::flush(&mut io::stderr());
+    };
+    let mut report = engine.investigate_path(
+        &path,
+        mode,
+        Some(cancel),
+        if show_tty_progress {
+            Some(&on_progress)
+        } else {
+            None
+        },
+    )?;
+    if shown_any.load(std::sync::atomic::Ordering::Relaxed) {
+        eprint!("\r\x1b[2K");
+        let _ = io::Write::flush(&mut io::stderr());
+    }
     // If the file is an encrypted ZIP and we're on a real terminal (not `--out -`),
     // prompt once for the password using hidden input (never stored or logged).
     if out != Some("-")

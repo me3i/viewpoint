@@ -506,7 +506,26 @@ impl App {
 
     fn investigate(&mut self, path: &Path) {
         let engine = default_engine();
-        match engine.investigate_path(path, self.mode, None, None) {
+        let last_ms = std::sync::atomic::AtomicU64::new(0);
+        let frame = std::sync::atomic::AtomicUsize::new(0);
+        let on_progress = |ev: viewpoint_core::ProgressEvent| {
+            if ev.elapsed_ms < 250 || !viewpoint_core::is_slow_progress_stage(&ev.current_analyzer)
+            {
+                return;
+            }
+            let prev = last_ms.load(std::sync::atomic::Ordering::Relaxed);
+            if ev.elapsed_ms.saturating_sub(prev) < 150 {
+                return;
+            }
+            last_ms.store(ev.elapsed_ms, std::sync::atomic::Ordering::Relaxed);
+            let idx = frame.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let line = viewpoint_core::format_progress_line(&ev, idx, false);
+            use std::io::Write as _;
+            let mut out = io::stdout();
+            let _ = write!(out, "\x1b[1;1H\x1b[2K  {line}");
+            let _ = out.flush();
+        };
+        match engine.investigate_path(path, self.mode, None, Some(&on_progress)) {
             Ok(report) => {
                 self.load_report(report);
                 // Fallback detection when the encrypted root file exceeded the hex retention cap.
