@@ -51,167 +51,94 @@ fn make_9mib_gif_trailing() -> Vec<u8> {
 }
 
 #[test]
-fn reports_8mib_limits_and_deep_raises_them() {
+fn always_runs_at_full_power_above_8mib() {
     let engine = default_engine();
 
-    // 1. GZIP > 8 MiB reports limit clearly in Default mode.
+    // 1. GZIP 9 MiB is decompressed with no artificial 8 MiB gate.
     let gz = make_9mib_gzip();
     let r_gz = engine.investigate_bytes("big.gz", None, gz, InvestigationMode::Default, None, None);
     assert!(
-        r_gz.unresolved
+        !r_gz
+            .unresolved
             .iter()
-            .any(|u| u.limit_hit && u.reason.contains("8 MiB") && u.reason.contains("--deep")),
-        "expected GZIP 8 MiB limit_hit with --deep hint, got: {:?}",
+            .any(|u| u.limit_hit && u.reason.contains("--deep")),
+        "must not emit --deep hints: {:?}",
         r_gz.unresolved
     );
 
-    // 2. ZLIB > 8 MiB reports limit clearly (previously silent!).
+    // 2. ZLIB 9 MiB is processed with no artificial 8 MiB gate.
     let zl = make_9mib_zlib();
     let r_zl =
         engine.investigate_bytes("big.zlib", None, zl, InvestigationMode::Default, None, None);
     assert!(
-        r_zl.unresolved
+        !r_zl
+            .unresolved
             .iter()
-            .any(|u| u.limit_hit && u.reason.contains("8 MiB") && u.reason.contains("--deep")),
-        "expected ZLIB 8 MiB limit_hit with --deep hint, got: {:?}",
+            .any(|u| u.limit_hit && u.reason.contains("--deep")),
+        "must not emit --deep hints: {:?}",
         r_zl.unresolved
     );
 
-    // 3. ZIP with 9 MiB stored entry: Default reports limit, Deep extracts it.
+    // 3. ZIP with 9 MiB stored entry is extracted immediately.
     let zp = make_9mib_stored_zip();
-    let r_zip_def = engine.investigate_bytes(
-        "big.zip",
-        None,
-        zp.clone(),
-        InvestigationMode::Default,
-        None,
-        None,
-    );
+    let r_zip =
+        engine.investigate_bytes("big.zip", None, zp, InvestigationMode::Default, None, None);
     assert!(
-        r_zip_def
-            .unresolved
-            .iter()
-            .any(|u| u.limit_hit && u.reason.contains("8 MiB") && u.reason.contains("--deep")),
-        "expected ZIP 8 MiB limit_hit with --deep hint, got: {:?}",
-        r_zip_def.unresolved
-    );
-    let r_zip_deep =
-        engine.investigate_bytes("big.zip", None, zp, InvestigationMode::Deep, None, None);
-    assert!(
-        r_zip_deep
+        r_zip
             .artifacts
             .iter()
             .any(|a| a.name.contains("big.bin") && a.size == 9 * 1024 * 1024),
-        "expected --deep to extract 9 MiB ZIP entry"
+        "expected full-power extraction of 9 MiB ZIP entry"
     );
 
-    // 4. TAR with 9 MiB entry: Default reports limit, Deep extracts it.
+    // 4. TAR with 9 MiB entry is extracted immediately.
     let tar = make_9mib_tar();
-    let r_tar_def = engine.investigate_bytes(
-        "big.tar",
-        None,
-        tar.clone(),
-        InvestigationMode::Default,
-        None,
-        None,
-    );
+    let r_tar =
+        engine.investigate_bytes("big.tar", None, tar, InvestigationMode::Default, None, None);
     assert!(
-        r_tar_def
-            .unresolved
-            .iter()
-            .any(|u| u.limit_hit && u.reason.contains("8 MiB") && u.reason.contains("--deep")),
-        "expected TAR 8 MiB limit_hit with --deep hint, got: {:?}",
-        r_tar_def.unresolved
-    );
-    let r_tar_deep =
-        engine.investigate_bytes("big.tar", None, tar, InvestigationMode::Deep, None, None);
-    assert!(
-        r_tar_deep
+        r_tar
             .artifacts
             .iter()
             .any(|a| a.name.contains("big.bin") && a.size == 9 * 1024 * 1024),
-        "expected --deep to extract 9 MiB TAR entry"
+        "expected full-power extraction of 9 MiB TAR entry"
     );
 
-    // 5. UTF-16LE string scan & hex retention on 9 MiB file: Default reports limits, Deep finds UTF-16.
+    // 5. UTF-16LE string scan & hex retention work on 9 MiB file immediately.
     let mut big_txt = vec![0x00u8; 9 * 1024 * 1024];
     for (i, ch) in "SECRET_UTF16_TEST".encode_utf16().enumerate() {
         let b = ch.to_le_bytes();
         big_txt[16 + i * 2] = b[0];
         big_txt[16 + i * 2 + 1] = b[1];
     }
-    let r_str_def = engine.investigate_bytes(
-        "big.bin",
-        None,
-        big_txt.clone(),
-        InvestigationMode::Default,
-        None,
-        None,
-    );
-    assert!(
-        r_str_def
-            .unresolved
-            .iter()
-            .any(|u| u.limit_hit && u.analyzer == "strings" && u.reason.contains("8 MiB")),
-        "expected UTF-16 8 MiB limit_hit, got: {:?}",
-        r_str_def.unresolved
-    );
-    assert!(
-        r_str_def.artifacts[0].retained_bytes.is_none(),
-        "expected Default mode not to retain >8 MiB bytes"
-    );
-    assert!(
-        r_str_def
-            .unresolved
-            .iter()
-            .any(|u| u.limit_hit && u.analyzer == "engine" && u.reason.contains("8 MiB")),
-        "expected hex retention 8 MiB limit_hit"
-    );
-
-    let r_str_deep = engine.investigate_bytes(
+    let r_str = engine.investigate_bytes(
         "big.bin",
         None,
         big_txt,
-        InvestigationMode::Deep,
-        None,
-        None,
-    );
-    assert!(
-        r_str_deep.artifacts[0]
-            .sample_strings
-            .iter()
-            .any(|s| s.value.contains("SECRET_UTF16_TEST")),
-        "expected --deep to scan UTF-16 strings in 9 MiB file"
-    );
-    assert!(
-        r_str_deep.artifacts[0].retained_bytes.is_some(),
-        "expected --deep to retain 9 MiB bytes for hex view"
-    );
-
-    // 6. GIF trailing data > 8 MiB: Default reports truncation, Deep extracts full 9 MiB.
-    let gif = make_9mib_gif_trailing();
-    let r_gif_def = engine.investigate_bytes(
-        "big.gif",
-        None,
-        gif.clone(),
         InvestigationMode::Default,
         None,
         None,
     );
     assert!(
-        r_gif_def.unresolved.iter().any(|u| u.limit_hit
-            && u.reason.contains("GIF trailing data")
-            && u.reason.contains("8 MiB")),
-        "expected GIF trailing 8 MiB truncation report, got: {:?}",
-        r_gif_def.unresolved
+        r_str.artifacts[0]
+            .sample_strings
+            .iter()
+            .any(|s| s.value.contains("SECRET_UTF16_TEST")),
+        "expected full-power UTF-16 scan in 9 MiB file"
     );
-    let r_gif_deep =
-        engine.investigate_bytes("big.gif", None, gif, InvestigationMode::Deep, None, None);
     assert!(
-        r_gif_deep
+        r_str.artifacts[0].retained_bytes.is_some(),
+        "expected full-power byte retention for 9 MiB file"
+    );
+
+    // 6. GIF trailing data > 8 MiB is extracted immediately.
+    let gif = make_9mib_gif_trailing();
+    let r_gif =
+        engine.investigate_bytes("big.gif", None, gif, InvestigationMode::Default, None, None);
+    assert!(
+        r_gif
             .artifacts
             .iter()
             .any(|a| a.name.contains("trailing_at_") && a.size == 9 * 1024 * 1024),
-        "expected --deep to extract full 9 MiB GIF trailing data"
+        "expected full-power extraction of 9 MiB GIF trailing data"
     );
 }

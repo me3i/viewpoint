@@ -17,17 +17,10 @@ use viewpoint_core::{
 const MAX_CHUNKS: usize = 256;
 const MAX_LSB_SCAN_BYTES: usize = 512 * 1024;
 const MAX_LSB_PAYLOAD_BYTES: usize = 4096;
-const MAX_TRAILING_DEFAULT: usize = 8 * 1024 * 1024;
 const MAX_TRAILING_DEEP: usize = 32 * 1024 * 1024;
 
-fn max_trailing_extract(mode: InvestigationMode) -> (usize, &'static str) {
-    match mode {
-        InvestigationMode::Default => (
-            MAX_TRAILING_DEFAULT,
-            " (rerun with --deep to raise to 32 MiB)",
-        ),
-        InvestigationMode::Deep => (MAX_TRAILING_DEEP, ""),
-    }
+fn max_trailing_extract(_mode: InvestigationMode) -> (usize, &'static str) {
+    (MAX_TRAILING_DEEP, "")
 }
 
 /// Analyzer for GIF, BMP, TIFF, and WebP images plus common steganography extraction.
@@ -521,8 +514,9 @@ fn analyze_bmp(data: &[u8], root_name: &str, mode: InvestigationMode, out: &mut 
             );
         }
 
-        // Per-channel LSB in --deep mode (B=0, G=1, R=2).
-        if mode == InvestigationMode::Deep {
+        // Per-channel LSB (B=0, G=1, R=2).
+        {
+            let _ = mode;
             for (ch_idx, ch_name) in [(0, "B"), (1, "G"), (2, "R")] {
                 let chan: Vec<u8> = flat
                     .iter()

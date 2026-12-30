@@ -9,19 +9,19 @@ use viewpoint_core::{
     UnresolvedDraft,
 };
 
-const MAX_PACKETS: usize = 50_000;
-const MAX_BLOCKS: usize = 100_000;
+const MAX_PACKETS: usize = 500_000;
+const MAX_BLOCKS: usize = 1_000_000;
 const MAX_INTERFACES: usize = 256;
-const MAX_TCP_FLOWS: usize = 1_024;
-const MAX_SEGMENTS_PER_DIR: usize = 4_096;
-const MAX_STREAM_BYTES_PER_DIR: usize = 4 * 1024 * 1024;
-const MAX_TOTAL_STREAM_BYTES: usize = 32 * 1024 * 1024;
-const MAX_DNS_MESSAGES: usize = 500;
+const MAX_TCP_FLOWS: usize = 16_384;
+const MAX_SEGMENTS_PER_DIR: usize = 16_384;
+const MAX_STREAM_BYTES_PER_DIR: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_STREAM_BYTES: usize = 128 * 1024 * 1024;
+const MAX_DNS_MESSAGES: usize = 2_000;
 const MAX_DNS_POINTER_JUMPS: usize = 16;
-const MAX_HTTP_MESSAGES_PER_STREAM: usize = 64;
-const MAX_TLS_HANDSHAKES: usize = 256;
-const MAX_EXTRACTED_FILES: usize = 32;
-const MAX_EXTRACTED_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_MESSAGES_PER_STREAM: usize = 128;
+const MAX_TLS_HANDSHAKES: usize = 512;
+const MAX_EXTRACTED_FILES: usize = 64;
+const MAX_EXTRACTED_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_METADATA_ENTRIES: usize = 256;
 const MAX_STRUCTURE_NODES: usize = 64;
 const MAX_FINDINGS: usize = 64;
@@ -2125,6 +2125,20 @@ fn parse_http_chunk(
                     extracted_count,
                     out,
                 );
+            } else if !body.is_empty()
+                && try_extract_mjpeg_stream(
+                    &body,
+                    content_type.as_deref(),
+                    stream_idx,
+                    msg_idx,
+                    key,
+                    file_offset,
+                    body_truncated || stream_has_gap,
+                    extracted_count,
+                    out,
+                )
+            {
+                // MJPEG multipart/x-mixed-replace stream handled & representative frames extracted.
             } else if !body.is_empty() && *extracted_count < MAX_EXTRACTED_FILES {
                 let should_extract = content_disposition
                     .as_deref()
@@ -3373,9 +3387,167 @@ fn push_structure(out: &mut AnalyzerOutput, node: StructureNode) {
 }
 
 fn push_finding(out: &mut AnalyzerOutput, draft: FindingDraft) {
-    if out.findings.len() < MAX_FINDINGS {
+    if out.findings.len() >= MAX_FINDINGS {
+        return;
+    }
+    let is_dup = out.findings.iter().any(|existing| {
+        existing.title == draft.title
+            && existing.offset == draft.offset
+            && existing.evidence == draft.evidence
+    });
+    if !is_dup {
         out.findings.push(draft);
     }
+}
+
+/// Detect `multipart/x-mixed-replace` MJPEG video/security-camera streams and extract
+/// representative JPEG frames (first, quartiles, last) while reporting total frame count.
+#[allow(clippy::too_many_arguments)]
+fn try_extract_mjpeg_stream(
+    body: &[u8],
+    content_type: Option<&str>,
+    stream_idx: usize,
+    msg_idx: usize,
+    key: &FlowKey,
+    file_offset: u64,
+    incomplete: bool,
+    extracted_count: &mut usize,
+    out: &mut AnalyzerOutput,
+) -> bool {
+    let ct_is_mjpeg = content_type
+        .map(|ct| {
+            ct.to_ascii_lowercase()
+                .contains("multipart/x-mixed-replace")
+        })
+        .unwrap_or(false);
+    let looks_like_boundary_jpeg = body.starts_with(b"--")
+        && body[..body.len().min(512)]
+            .windows(10)
+            .any(|w| w.eq_ignore_ascii_case(b"image/jpeg"));
+    if !ct_is_mjpeg && !looks_like_boundary_jpeg {
+        return false;
+    }
+
+    // Collect JPEG frame slices by locating SOI (\xFF\xD8\xFF) and EOI (\xFF\xD9).
+    let mut frames: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    let max_frames = 5_000usize;
+    while pos + 3 < body.len() && frames.len() < max_frames {
+        let Some(rel_soi) = body[pos..].windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]) else {
+            break;
+        };
+        let soi = pos + rel_soi;
+        let search_start = soi + 3;
+        if search_start + 2 > body.len() {
+            break;
+        }
+        // Scan forward for EOI (0xFF 0xD9) before the next SOI/boundary.
+        let mut eoi_opt = None;
+        let mut j = search_start;
+        while j + 1 < body.len() {
+            if body[j] == 0xFF && body[j + 1] == 0xD9 {
+                eoi_opt = Some(j + 2);
+                break;
+            }
+            if body[j] == 0xFF && j + 2 < body.len() && body[j + 1] == 0xD8 && body[j + 2] == 0xFF {
+                break;
+            }
+            j += 1;
+        }
+        if let Some(eoi) = eoi_opt {
+            if eoi - soi >= 128 {
+                frames.push((soi, eoi));
+            }
+            pos = eoi;
+        } else {
+            break;
+        }
+    }
+
+    if frames.is_empty() {
+        return false;
+    }
+
+    let total_frames = frames.len();
+    push_meta(
+        out,
+        "http",
+        "mjpeg_stream_frames",
+        total_frames.to_string(),
+        Some(file_offset),
+    );
+    push_meta(
+        out,
+        "http",
+        "mjpeg_stream_bytes",
+        body.len().to_string(),
+        Some(file_offset),
+    );
+
+    let trunc_note = if incomplete {
+        " (stream may be incomplete due to TCP gap or cap)"
+    } else {
+        ""
+    };
+    push_finding(
+        out,
+        FindingDraft {
+            title: format!("MJPEG video stream detected ({total_frames} JPEG frames)"),
+            category: "network".to_string(),
+            severity: Severity::Info,
+            confidence: Confidence::High,
+            status: EvidenceStatus::Confirmed,
+            description: format!(
+                "HTTP response in TCP stream {} contains a multipart/x-mixed-replace MJPEG stream with {total_frames} complete JPEG frame(s) ({} bytes){trunc_note}. Representative frames were extracted for EXIF/timestamp/forensic inspection.",
+                key.label(),
+                body.len()
+            ),
+            evidence: format!("frames={total_frames}, bytes={}", body.len()),
+            offset: Some(file_offset),
+            extraction_hint: None,
+        },
+    );
+
+    // Sample up to 5 evenly spaced representative frames (always includes first & last).
+    let sample_indices: Vec<usize> = if total_frames <= 5 {
+        (0..total_frames).collect()
+    } else {
+        let mut idxs = vec![
+            0,
+            total_frames / 4,
+            total_frames / 2,
+            (total_frames * 3) / 4,
+            total_frames - 1,
+        ];
+        idxs.dedup();
+        idxs
+    };
+
+    for idx in sample_indices {
+        if *extracted_count >= MAX_EXTRACTED_FILES {
+            break;
+        }
+        let (s, e) = frames[idx];
+        let name = format!("http_s{stream_idx}_m{msg_idx}_frame_{idx:04}.jpg");
+        out.extracted.push(ExtractedArtifact {
+            name,
+            data: body[s..e].to_vec(),
+            step: TransformationStep {
+                method: "mjpeg_frame_extract".to_string(),
+                detail: format!(
+                    "MJPEG frame {}/{total_frames} from {}",
+                    idx + 1,
+                    key.label()
+                ),
+                offset: Some(file_offset.saturating_add(s as u64)),
+                length: Some((e - s) as u64),
+            },
+            is_decode_step: false,
+        });
+        *extracted_count += 1;
+    }
+
+    true
 }
 
 fn push_unresolved(

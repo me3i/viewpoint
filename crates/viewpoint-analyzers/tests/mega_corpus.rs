@@ -562,6 +562,31 @@ fn mega_corpus_1200_artifacts_and_10000_checks() {
         rng.fill_bytes(&mut noise);
         let _ = run_one(&format!("noise_{i}.bin"), noise);
     }
+    // Windows Minidump (MDMP) artifacts (valid, truncated, and corrupted).
+    for i in 0..20 {
+        let mut mdmp = vec![0u8; 256 + (i % 5) * 64];
+        mdmp[0..4].copy_from_slice(b"MDMP");
+        mdmp[4..8].copy_from_slice(&0xA063_A793u32.to_le_bytes());
+        mdmp[8..12].copy_from_slice(&2u32.to_le_bytes());
+        mdmp[12..16].copy_from_slice(&0x20u32.to_le_bytes());
+        mdmp[20..24].copy_from_slice(&(1_700_000_000u32 + i as u32).to_le_bytes());
+        // SystemInfoStream (type 7) at offset 0x40
+        mdmp[0x20..0x24].copy_from_slice(&7u32.to_le_bytes());
+        mdmp[0x24..0x28].copy_from_slice(&56u32.to_le_bytes());
+        mdmp[0x28..0x2C].copy_from_slice(&0x40u32.to_le_bytes());
+        mdmp[0x40..0x42].copy_from_slice(&9u16.to_le_bytes()); // AMD64
+        mdmp[0x48..0x4C].copy_from_slice(&10u32.to_le_bytes());
+        mdmp[0x50..0x54].copy_from_slice(&17763u32.to_le_bytes());
+        // MiscInfoStream (type 15) at offset 0x80
+        mdmp[0x2C..0x30].copy_from_slice(&15u32.to_le_bytes());
+        mdmp[0x30..0x34].copy_from_slice(&24u32.to_le_bytes());
+        mdmp[0x34..0x38].copy_from_slice(&0x80u32.to_le_bytes());
+        mdmp[0x84..0x88].copy_from_slice(&3u32.to_le_bytes());
+        mdmp[0x88..0x8C].copy_from_slice(&(1000u32 + i as u32).to_le_bytes());
+        let rep = run_one(&format!("dump_{i}.dmp"), mdmp);
+        assert_eq!(rep.artifacts[0].identification.primary.id, "win_minidump");
+        CHECKS.fetch_add(1, Ordering::Relaxed);
+    }
 
     let total_artifacts = ARTIFACTS.load(Ordering::Relaxed);
     let total_checks = CHECKS.load(Ordering::Relaxed);

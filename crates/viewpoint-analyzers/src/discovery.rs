@@ -1,7 +1,7 @@
 use memchr::memmem;
 use viewpoint_core::{
     Analyzer, AnalyzerContext, AnalyzerOutput, Confidence, EvidenceStatus, ExtractedArtifact,
-    FindingDraft, InvestigationMode, Severity, TransformationStep,
+    FindingDraft, Severity, TransformationStep,
 };
 
 struct SignatureSpec {
@@ -84,15 +84,8 @@ impl Analyzer for DiscoveryAnalyzer {
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
         let mut out = AnalyzerOutput::default();
         let data = ctx.data;
-        let (max_carves, max_carve_len) = match ctx.mode {
-            InvestigationMode::Default => (6usize, 8 * 1024 * 1024usize),
-            InvestigationMode::Deep => (24usize, 32 * 1024 * 1024usize),
-        };
-        let deep_hint = if ctx.mode == InvestigationMode::Default {
-            " (rerun with --deep to raise to 32 MiB)"
-        } else {
-            ""
-        };
+        let (max_carves, max_carve_len) = (24usize, 32 * 1024 * 1024usize);
+        let deep_hint = "";
         let mut carved = 0usize;
         let mut covered_zip_ranges: Vec<(usize, usize)> = Vec::new();
 
@@ -466,7 +459,39 @@ fn find_carve_end(data: &[u8], off: usize, id: &str, max_len: usize) -> usize {
             }
             max_end
         }
+        "gzip" => {
+            if let Some(end) = find_gzip_end(slice, max_len) {
+                return off.saturating_add(end).min(max_end);
+            }
+            max_end
+        }
         _ => max_end,
+    }
+}
+
+/// Decode a single RFC 1952 GZIP member bounded by `max_out` bytes and return
+/// the exact number of compressed input bytes consumed (including the 8-byte trailer).
+fn find_gzip_end(slice: &[u8], max_out: usize) -> Option<usize> {
+    use std::io::{Cursor, Read as _};
+    let mut cursor = Cursor::new(slice);
+    let mut decoder = flate2::bufread::GzDecoder::new(&mut cursor);
+    let mut buf = [0u8; 8192];
+    let mut total_out = 0usize;
+    let out_cap = max_out.min(64 * 1024 * 1024);
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => {
+                let consumed = cursor.position() as usize;
+                return (consumed >= 18 && consumed <= slice.len()).then_some(consumed);
+            }
+            Ok(n) => {
+                total_out = total_out.saturating_add(n);
+                if total_out >= out_cap {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
     }
 }
 
@@ -534,6 +559,7 @@ fn find_gif_end(slice: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use viewpoint_core::InvestigationMode;
     use viewpoint_core::{ArtifactId, Limits, identify::identify};
 
     #[test]

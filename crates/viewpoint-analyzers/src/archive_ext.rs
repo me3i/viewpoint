@@ -7,16 +7,11 @@ use viewpoint_core::{
 
 const MAX_ZSTD_BLOCKS: usize = 4096;
 const MAX_ZSTD_WINDOW: u64 = 16 * 1024 * 1024;
-const MAX_DECOMPRESS_DEFAULT: usize = 8 * 1024 * 1024;
 const MAX_DECOMPRESS_DEEP: usize = 32 * 1024 * 1024;
-const MAX_TOTAL_EXTRACT_DEFAULT: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_EXTRACT_DEEP: usize = 128 * 1024 * 1024;
 
-fn decompress_limits(mode: InvestigationMode) -> (usize, usize) {
-    match mode {
-        InvestigationMode::Default => (MAX_DECOMPRESS_DEFAULT, MAX_TOTAL_EXTRACT_DEFAULT),
-        InvestigationMode::Deep => (MAX_DECOMPRESS_DEEP, MAX_TOTAL_EXTRACT_DEEP),
-    }
+fn decompress_limits(_mode: InvestigationMode) -> (usize, usize) {
+    (MAX_DECOMPRESS_DEEP, MAX_TOTAL_EXTRACT_DEEP)
 }
 const MAX_ARCHIVE_ENTRIES: usize = 256;
 const MAX_BOMB_RATIO: u64 = 100;
@@ -115,14 +110,9 @@ impl Write for BoundedWriter {
 fn record_bounded_error(format: &str, err: BoundedError, out: &mut AnalyzerOutput) {
     match err {
         BoundedError::SizeLimit(limit) => {
-            let hint = if limit <= MAX_DECOMPRESS_DEFAULT {
-                " (rerun with --deep to raise to 32 MiB)"
-            } else {
-                ""
-            };
             out.unresolved.push(UnresolvedDraft {
                 reason: format!(
-                    "{format} decompression exceeded {} MiB ({limit}-byte) safety limit{hint}.",
+                    "{format} decompression exceeded {} MiB ({limit}-byte) safety limit.",
                     limit / (1024 * 1024)
                 ),
                 offset: Some(0),
@@ -1612,7 +1602,7 @@ mod tests {
         data.extend_from_slice(&[0x17, 0x72, 0x45, 0x38, 0x50, 0x90]);
         data.extend_from_slice(&0xDEADBEEFu32.to_be_bytes());
         let mut out = AnalyzerOutput::default();
-        analyze_bzip2(&data, "test.bz2", MAX_DECOMPRESS_DEFAULT, &mut out);
+        analyze_bzip2(&data, "test.bz2", MAX_DECOMPRESS_DEEP, &mut out);
         assert!(out.metadata.iter().any(|m| m.value.contains("900 KiB")));
         assert!(out.metadata.iter().any(|m| m.value == "0xdeadbeef"));
         assert!(!out.findings.iter().any(|f| f.severity >= Severity::High));
@@ -1641,7 +1631,7 @@ mod tests {
         xz.extend_from_slice(b"YZ");
 
         let mut out = AnalyzerOutput::default();
-        analyze_xz(&xz, "test.xz", MAX_DECOMPRESS_DEFAULT, &mut out);
+        analyze_xz(&xz, "test.xz", MAX_DECOMPRESS_DEEP, &mut out);
         assert!(
             out.metadata
                 .iter()
@@ -1673,7 +1663,7 @@ mod tests {
         zstd.extend_from_slice(payload);
 
         let mut out = AnalyzerOutput::default();
-        analyze_zstd(&zstd, "test.zst", MAX_DECOMPRESS_DEFAULT, &mut out);
+        analyze_zstd(&zstd, "test.zst", MAX_DECOMPRESS_DEEP, &mut out);
         assert!(out.extracted.iter().any(|e| e.data == payload));
         assert!(!out.findings.iter().any(|f| f.severity >= Severity::High));
     }
@@ -1709,8 +1699,8 @@ mod tests {
         analyze_7z(
             &arc,
             "test.7z",
-            MAX_DECOMPRESS_DEFAULT,
-            MAX_TOTAL_EXTRACT_DEFAULT,
+            MAX_DECOMPRESS_DEEP,
+            MAX_TOTAL_EXTRACT_DEEP,
             &mut out,
         );
         assert!(
@@ -1762,8 +1752,8 @@ mod tests {
         analyze_cab(
             &cab,
             "test.cab",
-            MAX_DECOMPRESS_DEFAULT,
-            MAX_TOTAL_EXTRACT_DEFAULT,
+            MAX_DECOMPRESS_DEEP,
+            MAX_TOTAL_EXTRACT_DEEP,
             &mut out_cab,
         );
         assert!(

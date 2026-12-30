@@ -10,21 +10,12 @@ use crate::archive_ext;
 use crate::decode::{DecompressResult, bounded_deflate_checked, bounded_read_checked};
 
 const MAX_ARCHIVE_ENTRIES: usize = 256;
-const MAX_ENTRY_EXTRACT_DEFAULT: usize = 8 * 1024 * 1024;
-const MAX_ENTRY_EXTRACT_DEEP: usize = 32 * 1024 * 1024;
-const MAX_TOTAL_EXTRACT_DEFAULT: usize = 32 * 1024 * 1024;
-const MAX_TOTAL_EXTRACT_DEEP: usize = 128 * 1024 * 1024;
+const MAX_ENTRY_EXTRACT_DEEP: usize = 512 * 1024 * 1024;
+const MAX_TOTAL_EXTRACT_DEEP: usize = 1024 * 1024 * 1024;
 const MAX_BOMB_RATIO: u64 = 100;
 
-fn extract_limits(mode: InvestigationMode) -> (usize, usize, &'static str) {
-    match mode {
-        InvestigationMode::Default => (
-            MAX_ENTRY_EXTRACT_DEFAULT,
-            MAX_TOTAL_EXTRACT_DEFAULT,
-            " (rerun with --deep to raise to 32 MiB)",
-        ),
-        InvestigationMode::Deep => (MAX_ENTRY_EXTRACT_DEEP, MAX_TOTAL_EXTRACT_DEEP, ""),
-    }
+fn extract_limits(_mode: InvestigationMode) -> (usize, usize, &'static str) {
+    (MAX_ENTRY_EXTRACT_DEEP, MAX_TOTAL_EXTRACT_DEEP, "")
 }
 
 /// Archive inspector & safe bounded extractor for ZIP, TAR, GZIP, BZIP2, XZ, Zstd, and 7z.

@@ -753,6 +753,17 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
     }
 
     // Windows forensic artifacts
+    if data.len() >= 32 && data.starts_with(b"MDMP") && data[4] == 0x93 && data[5] == 0xA7 {
+        push(
+            out,
+            "win_minidump",
+            "Windows minidump (MDMP)",
+            "application/x-windows-minidump",
+            FormatCategory::Data,
+            98,
+            "MDMP Windows Minidump signature (0x504D444D, v0xA793)",
+        );
+    }
     if data.len() >= 16 && (data.starts_with(b"PAGEDUMP") || data.starts_with(b"PAGEDU64")) {
         push(
             out,

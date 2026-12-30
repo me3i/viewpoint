@@ -372,31 +372,20 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// Choose safe defaults bounded by host memory/cores.
+    /// Choose full-power limits bounded safely by host cores.
     #[must_use]
-    pub fn for_mode(mode: InvestigationMode) -> Self {
+    pub fn for_mode(_mode: InvestigationMode) -> Self {
         let cores = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(2);
-        match mode {
-            InvestigationMode::Default => Self {
-                max_depth: 6,
-                max_artifacts: 128,
-                max_artifact_bytes: 64 * 1024 * 1024,
-                max_total_extracted_bytes: 128 * 1024 * 1024,
-                max_decode_chain: 5,
-                max_strings_per_artifact: 400,
-                max_time_ms: (30_000 + (cores as u64 * 2_000)).min(60_000),
-            },
-            InvestigationMode::Deep => Self {
-                max_depth: 12,
-                max_artifacts: 512,
-                max_artifact_bytes: 128 * 1024 * 1024,
-                max_total_extracted_bytes: 512 * 1024 * 1024,
-                max_decode_chain: 10,
-                max_strings_per_artifact: 1_500,
-                max_time_ms: (120_000 + (cores as u64 * 10_000)).min(300_000),
-            },
+        Self {
+            max_depth: 12,
+            max_artifacts: 512,
+            max_artifact_bytes: 512 * 1024 * 1024,
+            max_total_extracted_bytes: 1024 * 1024 * 1024,
+            max_decode_chain: 10,
+            max_strings_per_artifact: 1_500,
+            max_time_ms: (120_000 + (cores as u64 * 10_000)).min(300_000),
         }
     }
 

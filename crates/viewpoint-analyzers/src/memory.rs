@@ -11,13 +11,51 @@ use viewpoint_core::{
     FindingDraft, MetadataEntry, Severity, TransformationStep,
 };
 
-const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SCAN_BYTES: usize = 512 * 1024 * 1024;
 const MAX_CARVED_PE: usize = 6;
 const MAX_CARVED_ELF: usize = 6;
 const MAX_CARVED_REGF: usize = 4;
 const MAX_CARVED_SLICE: usize = 2 * 1024 * 1024;
 const MAX_PROCESS_NAMES: usize = 50;
 const MAX_NET_CONNS: usize = 40;
+const MAX_MDMP_STREAMS: u32 = 256;
+const MAX_MDMP_MODULES: usize = 256;
+const MAX_PS_HITS: usize = 40;
+const MAX_CRED_HITS: usize = 30;
+const MAX_URL_HITS: usize = 40;
+
+const POWERSHELL_KEYWORDS: &[&str] = &[
+    "invoke-expression",
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "invoke-mimikatz",
+    "invoke-command",
+    "downloadstring",
+    "downloaddata",
+    "downloadfile",
+    "frombase64string",
+    "-encodedcommand",
+    "net.webclient",
+    "start-process",
+    "amsiutils",
+    "virtualalloc",
+    "set-mppreference",
+    "bypass",
+    "hidden",
+];
+
+const CRED_KEYWORDS: &[&str] = &[
+    "sekurlsa",
+    "logonpasswords",
+    "wdigest",
+    "mimikatz",
+    "kerberos",
+    "lsasrv",
+    "msv1_0",
+    "tspkg",
+    "ntlm",
+    "procdump",
+];
 
 const KNOWN_PROCESS_SUBSTRS: &[&str] = &[
     "system.exe",
@@ -63,7 +101,7 @@ impl Analyzer for MemoryDumpAnalyzer {
     fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
         if matches!(
             ctx.identification.primary.id.as_str(),
-            "win_crashdump" | "win_hiberfil" | "elf_core"
+            "win_minidump" | "win_crashdump" | "win_hiberfil" | "elf_core"
         ) {
             return true;
         }
@@ -77,12 +115,18 @@ impl Analyzer for MemoryDumpAnalyzer {
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
         let mut out = AnalyzerOutput::default();
-        let data = &ctx.data[..ctx.data.len().min(MAX_SCAN_BYTES)];
+        let max_scan = MAX_SCAN_BYTES;
+        let data = &ctx.data[..ctx.data.len().min(max_scan)];
         if data.is_empty() {
             return out;
         }
 
-        let dump_kind = if data.starts_with(b"PAGEDU64") {
+        let is_mdmp = ctx.identification.primary.id == "win_minidump"
+            || (data.len() >= 32 && data.starts_with(b"MDMP"));
+
+        let dump_kind = if is_mdmp {
+            "Windows minidump (MDMP)"
+        } else if data.starts_with(b"PAGEDU64") {
             "Windows 64-bit crash dump (PAGEDU64)"
         } else if data.starts_with(b"PAGEDUMP") {
             "Windows 32-bit crash dump (PAGEDUMP)"
@@ -103,10 +147,18 @@ impl Analyzer for MemoryDumpAnalyzer {
         out.metadata.push(MetadataEntry {
             group: "memory".to_string(),
             key: "scope".to_string(),
-            value: "indicator extraction and carving only (not full memory reconstruction)"
-                .to_string(),
+            value: if is_mdmp {
+                "structured MDMP header/streams + indicator extraction and carving".to_string()
+            } else {
+                "indicator extraction and carving only (not full memory reconstruction)".to_string()
+            },
             offset: None,
         });
+
+        if is_mdmp {
+            parse_minidump(ctx.data, &mut out);
+            scan_minidump_forensics(data, &mut out);
+        }
 
         // 1. Extract process-name-like strings (ASCII)
         let proc_names = find_process_names(data);
@@ -380,6 +432,413 @@ fn is_valid_ipv4_port(s: &str) -> bool {
     octets
         .iter()
         .all(|o| !o.is_empty() && o.parse::<u8>().is_ok())
+}
+
+fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
+    let b = data.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
+    let b = data.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_u64_le(data: &[u8], off: usize) -> Option<u64> {
+    let b = data.get(off..off.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+fn read_mdmp_string(data: &[u8], rva: u32) -> Option<String> {
+    let off = usize::try_from(rva).ok()?;
+    let byte_len = usize::try_from(read_u32_le(data, off)?).ok()?;
+    if byte_len == 0 || byte_len > 2048 {
+        return None;
+    }
+    let start = off.checked_add(4)?;
+    let end = start.checked_add(byte_len)?;
+    let raw = data.get(start..end)?;
+    let units: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let s = String::from_utf16_lossy(&units);
+    let trimmed = s.trim_end_matches('\0').trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn parse_minidump(data: &[u8], out: &mut AnalyzerOutput) {
+    if data.len() < 32 || !data.starts_with(b"MDMP") {
+        return;
+    }
+    let version = read_u32_le(data, 4).unwrap_or(0);
+    let num_streams = read_u32_le(data, 8).unwrap_or(0).min(MAX_MDMP_STREAMS);
+    let dir_rva = read_u32_le(data, 12).unwrap_or(0) as usize;
+    let timestamp = read_u32_le(data, 20).unwrap_or(0);
+    let flags = read_u64_le(data, 24).unwrap_or(0);
+
+    out.metadata.push(MetadataEntry {
+        group: "minidump".to_string(),
+        key: "version".to_string(),
+        value: format!("0x{version:08x}"),
+        offset: Some(4),
+    });
+    out.metadata.push(MetadataEntry {
+        group: "minidump".to_string(),
+        key: "stream_count".to_string(),
+        value: num_streams.to_string(),
+        offset: Some(8),
+    });
+    out.metadata.push(MetadataEntry {
+        group: "minidump".to_string(),
+        key: "flags".to_string(),
+        value: format!("0x{flags:016x}"),
+        offset: Some(24),
+    });
+    if timestamp > 0
+        && let Some(dt) = chrono::DateTime::from_timestamp(i64::from(timestamp), 0)
+    {
+        out.metadata.push(MetadataEntry {
+            group: "minidump".to_string(),
+            key: "capture_timestamp".to_string(),
+            value: dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            offset: Some(20),
+        });
+    }
+
+    for i in 0..num_streams as usize {
+        let Some(entry_off) = dir_rva.checked_add(i.saturating_mul(12)) else {
+            break;
+        };
+        let (Some(stream_type), Some(data_size), Some(rva)) = (
+            read_u32_le(data, entry_off),
+            read_u32_le(data, entry_off + 4),
+            read_u32_le(data, entry_off + 8),
+        ) else {
+            break;
+        };
+        let Some(off) = usize::try_from(rva).ok() else {
+            continue;
+        };
+        let Some(size) = usize::try_from(data_size).ok() else {
+            continue;
+        };
+        if off.saturating_add(size) > data.len() {
+            continue;
+        }
+        match stream_type {
+            // ModuleListStream
+            4 if size >= 4 => {
+                let count = read_u32_le(data, off).unwrap_or(0) as usize;
+                let mut modules = Vec::new();
+                let mut unusual = Vec::new();
+                for m in 0..count.min(MAX_MDMP_MODULES) {
+                    let Some(m_off) = off.checked_add(4 + m.saturating_mul(108)) else {
+                        break;
+                    };
+                    if m_off + 108 > data.len() {
+                        break;
+                    }
+                    let base = read_u64_le(data, m_off).unwrap_or(0);
+                    let img_size = read_u32_le(data, m_off + 8).unwrap_or(0);
+                    let name_rva = read_u32_le(data, m_off + 20).unwrap_or(0);
+                    if let Some(name) = read_mdmp_string(data, name_rva) {
+                        let lc = name.to_ascii_lowercase();
+                        if lc.contains("\\temp\\")
+                            || lc.contains("\\appdata\\")
+                            || lc.contains("\\programdata\\")
+                            || lc.contains("\\users\\public\\")
+                            || lc.contains("mimikatz")
+                            || lc.contains("procdump")
+                        {
+                            unusual.push(format!("{name} (base=0x{base:x}, size={img_size})"));
+                        }
+                        modules.push(name);
+                    }
+                }
+                if !modules.is_empty() {
+                    out.metadata.push(MetadataEntry {
+                        group: "minidump".to_string(),
+                        key: "module_count".to_string(),
+                        value: count.to_string(),
+                        offset: Some(off as u64),
+                    });
+                    let sample = modules
+                        .iter()
+                        .take(25)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.metadata.push(MetadataEntry {
+                        group: "minidump".to_string(),
+                        key: "modules_sample".to_string(),
+                        value: sample,
+                        offset: Some(off as u64),
+                    });
+                    if !unusual.is_empty() {
+                        out.findings.push(FindingDraft {
+                            title: format!(
+                                "Minidump loads {} module(s) from unusual path(s)",
+                                unusual.len()
+                            ),
+                            category: "memory_dump".to_string(),
+                            severity: Severity::High,
+                            confidence: Confidence::High,
+                            status: EvidenceStatus::Confirmed,
+                            description: format!(
+                                "Loaded modules from temp/user/suspicious locations: {}",
+                                unusual
+                                    .iter()
+                                    .take(10)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            ),
+                            evidence: unusual
+                                .iter()
+                                .take(5)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                            offset: Some(off as u64),
+                            extraction_hint: None,
+                        });
+                    }
+                }
+            }
+            // ExceptionStream
+            6 if size >= 40 => {
+                let thread_id = read_u32_le(data, off).unwrap_or(0);
+                let exc_code = read_u32_le(data, off + 8).unwrap_or(0);
+                let exc_addr = read_u64_le(data, off + 24).unwrap_or(0);
+                out.metadata.push(MetadataEntry {
+                    group: "minidump".to_string(),
+                    key: "exception".to_string(),
+                    value: format!(
+                        "thread={thread_id}, code=0x{exc_code:08x}, addr=0x{exc_addr:016x}"
+                    ),
+                    offset: Some(off as u64),
+                });
+            }
+            // SystemInfoStream
+            7 if size >= 24 => {
+                let arch = match read_u16_le(data, off).unwrap_or(0) {
+                    0 => "x86",
+                    5 => "ARM",
+                    6 => "IA64",
+                    9 => "AMD64 (x86_64)",
+                    12 => "ARM64",
+                    other => {
+                        out.metadata.push(MetadataEntry {
+                            group: "minidump".to_string(),
+                            key: "architecture_id".to_string(),
+                            value: other.to_string(),
+                            offset: Some(off as u64),
+                        });
+                        "unknown"
+                    }
+                };
+                let major = read_u32_le(data, off + 8).unwrap_or(0);
+                let minor = read_u32_le(data, off + 12).unwrap_or(0);
+                let build = read_u32_le(data, off + 16).unwrap_or(0);
+                let csd_rva = read_u32_le(data, off + 24).unwrap_or(0);
+                let csd = read_mdmp_string(data, csd_rva).unwrap_or_default();
+                let os_info = if csd.is_empty() {
+                    format!("Windows {major}.{minor} build {build} ({arch})")
+                } else {
+                    format!("Windows {major}.{minor} build {build} {csd} ({arch})")
+                };
+                out.metadata.push(MetadataEntry {
+                    group: "minidump".to_string(),
+                    key: "system_info".to_string(),
+                    value: os_info,
+                    offset: Some(off as u64),
+                });
+            }
+            // Memory64ListStream
+            9 if size >= 16 => {
+                let num_ranges = read_u64_le(data, off).unwrap_or(0);
+                out.metadata.push(MetadataEntry {
+                    group: "minidump".to_string(),
+                    key: "memory64_ranges".to_string(),
+                    value: num_ranges.to_string(),
+                    offset: Some(off as u64),
+                });
+            }
+            // MiscInfoStream
+            15 if size >= 16 => {
+                let misc_flags = read_u32_le(data, off + 4).unwrap_or(0);
+                if (misc_flags & 0x1) != 0
+                    && let Some(pid) = read_u32_le(data, off + 8)
+                {
+                    out.metadata.push(MetadataEntry {
+                        group: "minidump".to_string(),
+                        key: "process_id".to_string(),
+                        value: pid.to_string(),
+                        offset: Some((off + 8) as u64),
+                    });
+                }
+                if (misc_flags & 0x2) != 0
+                    && let Some(create_ts) = read_u32_le(data, off + 12)
+                    && create_ts > 0
+                    && let Some(dt) = chrono::DateTime::from_timestamp(i64::from(create_ts), 0)
+                {
+                    out.metadata.push(MetadataEntry {
+                        group: "minidump".to_string(),
+                        key: "process_create_time".to_string(),
+                        value: dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                        offset: Some((off + 12) as u64),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_mdmp_string(
+    s: &str,
+    ps_hits: &mut BTreeSet<String>,
+    cred_hits: &mut BTreeSet<String>,
+    url_hits: &mut BTreeSet<String>,
+) {
+    if s.len() < 8 {
+        return;
+    }
+    let lc = s.to_ascii_lowercase();
+    if ps_hits.len() < MAX_PS_HITS
+        && POWERSHELL_KEYWORDS.iter().any(|kw| lc.contains(kw))
+        && s.len() <= 320
+    {
+        ps_hits.insert(s.trim().to_string());
+    }
+    if cred_hits.len() < MAX_CRED_HITS && CRED_KEYWORDS.iter().any(|kw| lc.contains(kw)) {
+        for kw in CRED_KEYWORDS {
+            if lc.contains(kw) {
+                cred_hits.insert((*kw).to_string());
+            }
+        }
+    }
+    if url_hits.len() < MAX_URL_HITS
+        && let Some(pos) = lc.find("http://").or_else(|| lc.find("https://"))
+    {
+        let tail = &s[pos..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')'))
+            .unwrap_or(tail.len())
+            .min(200);
+        if end >= 12 {
+            url_hits.insert(tail[..end].to_string());
+        }
+    }
+}
+
+/// Chunked ASCII & UTF-16LE forensic keyword scan across large minidumps
+/// (PowerShell script blocks/commands, credential tools, URLs) without copying the full dump.
+fn scan_minidump_forensics(data: &[u8], out: &mut AnalyzerOutput) {
+    let mut ps_hits: BTreeSet<String> = BTreeSet::new();
+    let mut cred_hits: BTreeSet<String> = BTreeSet::new();
+    let mut url_hits: BTreeSet<String> = BTreeSet::new();
+
+    // Pass 1: ASCII printable runs across entire bounded dump
+    let mut i = 0usize;
+    while i < data.len() {
+        if (0x20..=0x7E).contains(&data[i]) {
+            let start = i;
+            while i < data.len() && (0x20..=0x7E).contains(&data[i]) && i - start < 512 {
+                i += 1;
+            }
+            if i - start >= 8
+                && let Ok(s) = std::str::from_utf8(&data[start..i])
+            {
+                record_mdmp_string(s, &mut ps_hits, &mut cred_hits, &mut url_hits);
+            }
+        } else {
+            i += 1;
+        }
+        if ps_hits.len() >= MAX_PS_HITS
+            && cred_hits.len() >= MAX_CRED_HITS
+            && url_hits.len() >= MAX_URL_HITS
+        {
+            break;
+        }
+    }
+
+    // Pass 2: UTF-16LE printable ASCII runs (critical for PowerShell & LSASS memory dumps!)
+    if ps_hits.len() < MAX_PS_HITS || url_hits.len() < MAX_URL_HITS {
+        let mut j = 0usize;
+        let mut buf = String::with_capacity(256);
+        while j + 1 < data.len() {
+            if (0x20..=0x7E).contains(&data[j]) && data[j + 1] == 0 {
+                buf.clear();
+                while j + 1 < data.len()
+                    && (0x20..=0x7E).contains(&data[j])
+                    && data[j + 1] == 0
+                    && buf.len() < 512
+                {
+                    buf.push(data[j] as char);
+                    j += 2;
+                }
+                if buf.len() >= 8 {
+                    record_mdmp_string(&buf, &mut ps_hits, &mut cred_hits, &mut url_hits);
+                }
+            } else {
+                j += 2;
+            }
+        }
+    }
+
+    if !ps_hits.is_empty() {
+        let sample: Vec<String> = ps_hits.iter().take(15).cloned().collect();
+        out.metadata.push(MetadataEntry {
+            group: "minidump".to_string(),
+            key: "powershell_hits".to_string(),
+            value: format!("{} matched command/script string(s)", ps_hits.len()),
+            offset: None,
+        });
+        out.findings.push(FindingDraft {
+            title: format!(
+                "Minidump contains {} PowerShell/script indicator string(s)",
+                ps_hits.len()
+            ),
+            category: "memory_dump".to_string(),
+            severity: Severity::High,
+            confidence: Confidence::High,
+            status: EvidenceStatus::Confirmed,
+            description: format!(
+                "Suspicious PowerShell/script strings in memory: {}",
+                sample.join(" | ")
+            ),
+            evidence: sample
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" | "),
+            offset: None,
+            extraction_hint: None,
+        });
+    }
+    if !cred_hits.is_empty() {
+        let list: Vec<String> = cred_hits.into_iter().collect();
+        out.metadata.push(MetadataEntry {
+            group: "minidump".to_string(),
+            key: "credential_keywords".to_string(),
+            value: list.join(", "),
+            offset: None,
+        });
+    }
+    if !url_hits.is_empty() {
+        let list: Vec<String> = url_hits.iter().take(20).cloned().collect();
+        out.metadata.push(MetadataEntry {
+            group: "minidump".to_string(),
+            key: "url_hits".to_string(),
+            value: list.join(", "),
+            offset: None,
+        });
+    }
 }
 
 #[cfg(test)]

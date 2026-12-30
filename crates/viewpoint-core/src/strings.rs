@@ -258,8 +258,59 @@ const EXCLUDED_FLAG_PREFIXES: &[&str] = &[
     "error",
 ];
 
+const KNOWN_CTF_FLAG_PREFIXES: &[&str] = &[
+    "flag",
+    "ctf",
+    "thm",
+    "htb",
+    "picoctf",
+    "tryhackme",
+    "hackthebox",
+    "ductf",
+    "bctf",
+    "sctf",
+    "actf",
+    "pctf",
+    "gctf",
+    "nctf",
+    "ictf",
+    "uactf",
+    "lactf",
+    "corctf",
+    "utflag",
+    "tjctf",
+    "bcctf",
+    "sunctf",
+    "shctf",
+    "wctf",
+    "dvctf",
+    "csaw",
+    "seccon",
+    "defcon",
+    "flare",
+    "cyber",
+    "sec",
+];
+
+fn is_plausible_unknown_prefix(prefix: &str) -> bool {
+    if prefix.len() < 3 {
+        return false;
+    }
+    let has_upper = prefix.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = prefix.bytes().any(|b| b.is_ascii_lowercase());
+    let has_digit = prefix.bytes().any(|b| b.is_ascii_digit());
+    // Reject random binary mixed-case+digit short tokens like `JfI`, `w7F`, `F1D`, `Elq`.
+    if has_upper && has_lower && prefix.len() <= 5 {
+        return false;
+    }
+    if has_digit && prefix.len() <= 4 {
+        return false;
+    }
+    true
+}
+
 /// Returns `true` when `candidate` looks like a genuine `WORD{...}` CTF flag
-/// rather than ordinary code, CSS, LaTeX, or JSON.
+/// rather than ordinary code, CSS, LaTeX, JSON, or random binary noise.
 #[must_use]
 pub fn is_valid_flag_token(candidate: &str) -> bool {
     let Some((prefix, rest)) = candidate.split_once('{') else {
@@ -282,10 +333,14 @@ pub fn is_valid_flag_token(candidate: &str) -> bool {
     if EXCLUDED_FLAG_PREFIXES.contains(&prefix_lc.as_str()) {
         return false;
     }
-    is_valid_flag_body(inner)
+    let is_known = KNOWN_CTF_FLAG_PREFIXES.contains(&prefix_lc.as_str());
+    if !is_known && !is_plausible_unknown_prefix(prefix) {
+        return false;
+    }
+    is_valid_flag_body(inner, is_known)
 }
 
-fn is_valid_flag_body(inner: &str) -> bool {
+fn is_valid_flag_body(inner: &str, is_known_prefix: bool) -> bool {
     if inner.len() < 3 || inner.len() > 128 {
         return false;
     }
@@ -322,6 +377,31 @@ fn is_valid_flag_body(inner: &str) -> bool {
     // Reject pure placeholder ellipses/dashes like `foo{...}`.
     if inner.chars().all(|c| matches!(c, '.' | '-' | '_')) {
         return false;
+    }
+    // For unknown prefixes, require a clean flag body to avoid random compressed/binary noise.
+    if !is_known_prefix {
+        if inner.len() < 4 {
+            return false;
+        }
+        if inner.bytes().any(|b| {
+            !matches!(
+                b,
+                b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'0'..=b'9'
+                    | b'_'
+                    | b'-'
+                    | b'!'
+                    | b'@'
+                    | b'.'
+                    | b'?'
+                    | b'='
+                    | b'+'
+                    | b' '
+            )
+        }) {
+            return false;
+        }
     }
     true
 }

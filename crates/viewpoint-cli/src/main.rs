@@ -33,7 +33,6 @@ USAGE:\n\
   viewpoint                     Open the interactive terminal environment\n\
   viewpoint <path>              Full automatic discovery of a file or directory\n\
   viewpoint <a> <b>             Investigate and compare two files\n\
-  viewpoint <path> --deep       Alias for default maximum analysis capacity\n\
   viewpoint <path> --out <dir>  Save HTML, Markdown, JSON reports and extracted files\n\
   viewpoint <path> --out -      Print JSON report to stdout\n\
   viewpoint -                   Read artifact from stdin\n\
@@ -750,8 +749,16 @@ fn emit_report(
     width: usize,
     color_support: ColorSupport,
 ) -> anyhow::Result<()> {
+    use std::io::Write as _;
     if out == Some("-") {
-        println!("{}", render_json(report)?);
+        let json = render_json(report)?;
+        let mut stdout = std::io::stdout().lock();
+        if let Err(err) = writeln!(stdout, "{json}") {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(err.into());
+        }
         return Ok(());
     }
 
@@ -760,7 +767,13 @@ fn emit_report(
         eprintln!("Saved {} report/artifact files to {}", written.len(), dir);
     }
 
-    print!("{}", format_report(report, width, color_support));
+    let rendered = format_report(report, width, color_support);
+    let mut stdout = std::io::stdout().lock();
+    if let Err(err) = write!(stdout, "{rendered}")
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(err.into());
+    }
     Ok(())
 }
 

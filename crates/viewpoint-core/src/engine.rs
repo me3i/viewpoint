@@ -244,14 +244,8 @@ impl Engine {
                 identification.extension_mismatch = None;
             }
             let entropy = entropy_profile(&item.data);
-            let max_utf16_bytes = match mode {
-                InvestigationMode::Default => 8 * 1024 * 1024,
-                InvestigationMode::Deep => 32 * 1024 * 1024,
-            };
-            let max_retained_bytes = match mode {
-                InvestigationMode::Default => 8 * 1024 * 1024,
-                InvestigationMode::Deep => 32 * 1024 * 1024,
-            };
+            let max_utf16_bytes = 32 * 1024 * 1024;
+            let max_retained_bytes = 32 * 1024 * 1024;
             let (strings, utf16_skipped) = extract_strings_with_limit(
                 &item.data,
                 4,
@@ -259,13 +253,8 @@ impl Engine {
                 max_utf16_bytes,
             );
             if utf16_skipped {
-                let hint = if mode == InvestigationMode::Default {
-                    " (rerun with --deep to raise to 32 MiB)"
-                } else {
-                    ""
-                };
                 let msg = format!(
-                    "UTF-16 string scan limit ({} MiB) exceeded{hint}",
+                    "UTF-16 string scan limit ({} MiB) exceeded",
                     max_utf16_bytes / (1024 * 1024)
                 );
                 push_unique(&mut limits_hit, msg.clone());
@@ -287,13 +276,8 @@ impl Engine {
             };
             let retain_bytes = item.data.len() <= max_retained_bytes;
             if !retain_bytes {
-                let hint = if mode == InvestigationMode::Default {
-                    " (rerun with --deep to raise to 32 MiB)"
-                } else {
-                    ""
-                };
                 let msg = format!(
-                    "Hex-view byte retention limit ({} MiB) exceeded{hint}",
+                    "Hex-view byte retention limit ({} MiB) exceeded",
                     max_retained_bytes / (1024 * 1024)
                 );
                 push_unique(&mut limits_hit, msg.clone());

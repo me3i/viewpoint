@@ -424,7 +424,7 @@ pub fn explain_finding(finding: &Finding) -> (String, String) {
         (
             "This data looks highly random, which usually means it is compressed or encrypted."
                 .to_string(),
-            "Check for encryption headers or embedded archives; run --deep for XOR checks."
+            "Check for encryption headers, embedded archives, or XOR-obfuscated payloads."
                 .to_string(),
         )
     } else if t.contains("embedded") {
@@ -518,8 +518,10 @@ pub fn suggested_next_steps(
                 .to_string(),
         );
     }
-    if !report.limits_hit.is_empty() && report.mode == crate::model::InvestigationMode::Default {
-        steps.push("Some limits were reached; re-run with --deep for larger budgets.".to_string());
+    if !report.limits_hit.is_empty() {
+        steps.push(
+            "Some safety limits were reached; check the unresolved items for details.".to_string(),
+        );
     }
     steps
 }

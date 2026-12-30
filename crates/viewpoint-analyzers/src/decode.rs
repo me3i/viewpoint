@@ -10,11 +10,8 @@ use viewpoint_core::{
     identify::is_mostly_printable_utf8,
 };
 
-const MAX_DECOMPRESS_OUT_DEFAULT: usize = 8 * 1024 * 1024;
 const MAX_DECOMPRESS_OUT_DEEP: usize = 32 * 1024 * 1024;
-const MAX_TEXT_DECODE_DEFAULT: usize = 4 * 1024 * 1024;
 const MAX_TEXT_DECODE_DEEP: usize = 16 * 1024 * 1024;
-const MAX_CANDIDATES_DEFAULT: usize = 8;
 const MAX_CANDIDATES_DEEP: usize = 24;
 const MAX_BOMB_RATIO: u64 = 100;
 const MAX_BOMB_MIN_OUTPUT: usize = 1024 * 1024;
@@ -52,23 +49,12 @@ impl Analyzer for DecodeAnalyzer {
             }
             return out;
         }
-        let (max_candidates, max_decompress_out, max_text_cap) = match ctx.mode {
-            InvestigationMode::Default => (
-                MAX_CANDIDATES_DEFAULT,
-                MAX_DECOMPRESS_OUT_DEFAULT,
-                MAX_TEXT_DECODE_DEFAULT,
-            ),
-            InvestigationMode::Deep => (
-                MAX_CANDIDATES_DEEP,
-                MAX_DECOMPRESS_OUT_DEEP,
-                MAX_TEXT_DECODE_DEEP,
-            ),
-        };
-        let deep_hint = if ctx.mode == InvestigationMode::Default {
-            " (rerun with --deep to raise to 32 MiB)"
-        } else {
-            ""
-        };
+        let (max_candidates, max_decompress_out, max_text_cap) = (
+            MAX_CANDIDATES_DEEP,
+            MAX_DECOMPRESS_OUT_DEEP,
+            MAX_TEXT_DECODE_DEEP,
+        );
+        let deep_hint = "";
         let mut emitted = 0usize;
 
         // 1. Decompression for raw gzip/zlib streams (whole artifact)
