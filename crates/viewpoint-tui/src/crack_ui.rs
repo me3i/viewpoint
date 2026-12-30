@@ -34,12 +34,17 @@ pub enum AttemptLogLine {
 pub enum CrackModeChoice {
     Wordlist,
     Mask,
+    Combinator,
+    Hybrid,
+    Context,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrackField {
     Mode,
     WordlistPath,
+    RightWordlistPath,
+    Separator,
     MangleRules,
     Charset,
     Pattern,
@@ -63,6 +68,24 @@ impl CrackField {
                 Self::MaxLength => Self::Action,
                 _ => Self::Mode,
             },
+            CrackModeChoice::Combinator => match self {
+                Self::Mode => Self::WordlistPath,
+                Self::WordlistPath => Self::RightWordlistPath,
+                Self::RightWordlistPath => Self::Separator,
+                Self::Separator => Self::Action,
+                _ => Self::Mode,
+            },
+            CrackModeChoice::Hybrid => match self {
+                Self::Mode => Self::WordlistPath,
+                Self::WordlistPath => Self::Pattern,
+                Self::Pattern => Self::Action,
+                _ => Self::Mode,
+            },
+            CrackModeChoice::Context => match self {
+                Self::Mode => Self::MangleRules,
+                Self::MangleRules => Self::Action,
+                _ => Self::Mode,
+            },
         }
     }
 
@@ -80,6 +103,24 @@ impl CrackField {
                 Self::Pattern => Self::Charset,
                 Self::MaxLength => Self::Pattern,
                 _ => Self::MaxLength,
+            },
+            CrackModeChoice::Combinator => match self {
+                Self::Mode => Self::Action,
+                Self::WordlistPath => Self::Mode,
+                Self::RightWordlistPath => Self::WordlistPath,
+                Self::Separator => Self::RightWordlistPath,
+                _ => Self::Separator,
+            },
+            CrackModeChoice::Hybrid => match self {
+                Self::Mode => Self::Action,
+                Self::WordlistPath => Self::Mode,
+                Self::Pattern => Self::WordlistPath,
+                _ => Self::Pattern,
+            },
+            CrackModeChoice::Context => match self {
+                Self::Mode => Self::Action,
+                Self::MangleRules => Self::Mode,
+                _ => Self::MangleRules,
             },
         }
     }
@@ -114,6 +155,10 @@ pub struct CrackUiState {
     pub editing: bool,
 
     pub wordlist_path: String,
+    pub right_wordlist_path: String,
+    pub separator: String,
+    pub hybrid_prepend: bool,
+    pub context_strings: Vec<String>,
     pub rule_file_path: String,
     pub rule_count: usize,
     pub use_markov: bool,
@@ -162,6 +207,10 @@ impl CrackUiState {
             focused: CrackField::WordlistPath,
             editing: false,
             wordlist_path: String::new(),
+            right_wordlist_path: String::new(),
+            separator: String::new(),
+            hybrid_prepend: false,
+            context_strings: Vec::new(),
             rule_file_path: String::new(),
             rule_count: 0,
             use_markov: false,
@@ -403,6 +452,48 @@ impl CrackUiState {
                     max_length,
                 }
             }
+            CrackModeChoice::Combinator => {
+                let left = self.wordlist_path.trim();
+                let right = self.right_wordlist_path.trim();
+                if left.is_empty() || right.is_empty() {
+                    return Err(
+                        "Combinator mode needs both left and right wordlist paths.".to_string()
+                    );
+                }
+                CrackMode::Combinator {
+                    left_path: PathBuf::from(left),
+                    right_path: PathBuf::from(right),
+                    separator: self.separator.clone(),
+                }
+            }
+            CrackModeChoice::Hybrid => {
+                let wl = self.wordlist_path.trim();
+                let pat = self.pattern.trim();
+                if wl.is_empty() {
+                    return Err("Select a wordlist file first ([b] Browse).".to_string());
+                }
+                if pat.is_empty() {
+                    return Err(
+                        "Hybrid mode requires a non-empty mask pattern (e.g. ?d?d).".to_string()
+                    );
+                }
+                CrackMode::Hybrid {
+                    wordlist_path: PathBuf::from(wl),
+                    pattern: pat.to_string(),
+                    prepend: self.hybrid_prepend,
+                }
+            }
+            CrackModeChoice::Context => {
+                if self.context_strings.is_empty() {
+                    return Err(
+                        "No context strings harvested from this investigation yet.".to_string()
+                    );
+                }
+                CrackMode::Context {
+                    strings: self.context_strings.clone(),
+                    apply_rules: self.apply_rules,
+                }
+            }
         };
 
         let verifier = extract_target(&self.target_bytes).map_err(|e| e.to_string())?;
@@ -634,7 +725,10 @@ impl CrackUiState {
                             CrackUiAction::None
                         }
                         CrackField::Action => self.start_with_status(),
-                        CrackField::WordlistPath | CrackField::MangleRules => {
+                        CrackField::WordlistPath
+                        | CrackField::RightWordlistPath
+                        | CrackField::Separator
+                        | CrackField::MangleRules => {
                             self.focused = CrackField::Charset;
                             CrackUiAction::None
                         }
@@ -642,6 +736,49 @@ impl CrackUiState {
                 }
                 _ => CrackUiAction::None,
             },
+            CrackModeChoice::Combinator | CrackModeChoice::Hybrid | CrackModeChoice::Context => {
+                match key.code {
+                    KeyCode::Tab => {
+                        self.focused = self.focused.next(self.mode);
+                        CrackUiAction::None
+                    }
+                    KeyCode::BackTab => {
+                        self.focused = self.focused.prev(self.mode);
+                        CrackUiAction::None
+                    }
+                    KeyCode::Char(' ') if self.mode == CrackModeChoice::Hybrid => {
+                        self.hybrid_prepend = !self.hybrid_prepend;
+                        CrackUiAction::None
+                    }
+                    KeyCode::Char(' ') if self.mode == CrackModeChoice::Context => {
+                        self.apply_rules = !self.apply_rules;
+                        CrackUiAction::None
+                    }
+                    KeyCode::Enter => {
+                        if self.found_password.is_some() {
+                            if !self.decrypt_applied && self.decrypted_entries.is_some() {
+                                return CrackUiAction::StartPostCrackAnalysis;
+                            }
+                            return CrackUiAction::OpenInvestigation;
+                        }
+                        match self.focused {
+                            CrackField::Mode => {
+                                self.toggle_mode();
+                                CrackUiAction::None
+                            }
+                            CrackField::WordlistPath
+                            | CrackField::RightWordlistPath
+                            | CrackField::Separator
+                            | CrackField::Pattern => {
+                                self.editing = true;
+                                CrackUiAction::None
+                            }
+                            _ => self.start_with_status(),
+                        }
+                    }
+                    _ => CrackUiAction::None,
+                }
+            }
         }
     }
 
@@ -660,7 +797,10 @@ impl CrackUiState {
     fn toggle_mode(&mut self) {
         self.mode = match self.mode {
             CrackModeChoice::Wordlist => CrackModeChoice::Mask,
-            CrackModeChoice::Mask => CrackModeChoice::Wordlist,
+            CrackModeChoice::Mask => CrackModeChoice::Combinator,
+            CrackModeChoice::Combinator => CrackModeChoice::Hybrid,
+            CrackModeChoice::Hybrid => CrackModeChoice::Context,
+            CrackModeChoice::Context => CrackModeChoice::Wordlist,
         };
         self.focused = match self.mode {
             CrackModeChoice::Wordlist => {
@@ -670,7 +810,8 @@ impl CrackUiState {
                     CrackField::WordlistPath
                 }
             }
-            CrackModeChoice::Mask => CrackField::Mode,
+            CrackModeChoice::Context => CrackField::Action,
+            _ => CrackField::Mode,
         };
         self.editing = false;
         self.last_error = None;
@@ -678,6 +819,9 @@ impl CrackUiState {
 
     fn active_text_field_mut(&mut self) -> Option<&mut String> {
         match self.focused {
+            CrackField::WordlistPath => Some(&mut self.wordlist_path),
+            CrackField::RightWordlistPath => Some(&mut self.right_wordlist_path),
+            CrackField::Separator => Some(&mut self.separator),
             CrackField::Charset => Some(&mut self.charset),
             CrackField::Pattern => Some(&mut self.pattern),
             CrackField::MaxLength => Some(&mut self.max_length),
@@ -828,6 +972,9 @@ impl CrackUiState {
         let cfg_title = match self.mode {
             CrackModeChoice::Wordlist => " Wordlist Attack ",
             CrackModeChoice::Mask => " Mask / Brute-force Attack ",
+            CrackModeChoice::Combinator => " Combinator Attack ",
+            CrackModeChoice::Hybrid => " Hybrid Wordlist + Mask Attack ",
+            CrackModeChoice::Context => " Case-Context Dictionary Attack ",
         };
 
         match self.mode {
@@ -1018,6 +1165,127 @@ impl CrackUiState {
                     Span::styled(" Action:   ", dim_style),
                     Span::styled(action_label, action_style),
                     Span::styled("   Tab: next field   Enter: edit/start", dim_style),
+                ]));
+            }
+            CrackModeChoice::Combinator => {
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Mode [m]:  ", dim_style),
+                    Span::styled("Combinator (left + sep + right)", highlight_style),
+                ]));
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Left:      ", dim_style),
+                    Span::styled(
+                        if self.wordlist_path.is_empty() {
+                            "(press Enter to type or [b] browse)"
+                        } else {
+                            &self.wordlist_path
+                        },
+                        if self.focused == CrackField::WordlistPath {
+                            highlight_style
+                        } else {
+                            text_style
+                        },
+                    ),
+                ]));
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Right:     ", dim_style),
+                    Span::styled(
+                        if self.right_wordlist_path.is_empty() {
+                            "(press Enter to type right wordlist path)"
+                        } else {
+                            &self.right_wordlist_path
+                        },
+                        if self.focused == CrackField::RightWordlistPath {
+                            highlight_style
+                        } else {
+                            text_style
+                        },
+                    ),
+                ]));
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Separator: ", dim_style),
+                    Span::styled(
+                        if self.separator.is_empty() {
+                            "(none)"
+                        } else {
+                            &self.separator
+                        },
+                        if self.focused == CrackField::Separator {
+                            highlight_style
+                        } else {
+                            text_style
+                        },
+                    ),
+                    Span::styled("   [Enter/s] Start   [m] Next mode", dim_style),
+                ]));
+            }
+            CrackModeChoice::Hybrid => {
+                let placement = if self.hybrid_prepend {
+                    "PREFIX"
+                } else {
+                    "SUFFIX"
+                };
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Mode [m]:  ", dim_style),
+                    Span::styled(
+                        format!("Hybrid wordlist + mask ({placement})"),
+                        highlight_style,
+                    ),
+                ]));
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Wordlist:  ", dim_style),
+                    Span::styled(
+                        if self.wordlist_path.is_empty() {
+                            "(press [b] browse or Enter to type)"
+                        } else {
+                            &self.wordlist_path
+                        },
+                        if self.focused == CrackField::WordlistPath {
+                            highlight_style
+                        } else {
+                            text_style
+                        },
+                    ),
+                ]));
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Pattern:   ", dim_style),
+                    Span::styled(
+                        if self.pattern.is_empty() {
+                            "(e.g. ?d?d or !?d?d)"
+                        } else {
+                            &self.pattern
+                        },
+                        if self.focused == CrackField::Pattern {
+                            highlight_style
+                        } else {
+                            text_style
+                        },
+                    ),
+                    Span::styled("   [Space] Prefix/Suffix   [Enter/s] Start", dim_style),
+                ]));
+            }
+            CrackModeChoice::Context => {
+                let rules_state = if self.apply_rules { "ON" } else { "OFF" };
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Mode [m]:  ", dim_style),
+                    Span::styled("Case-context dictionary (Bloom-deduped)", highlight_style),
+                ]));
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Harvested: ", dim_style),
+                    Span::styled(
+                        format!(
+                            "{} source string(s) from investigation",
+                            self.context_strings.len()
+                        ),
+                        text_style,
+                    ),
+                ]));
+                cfg_lines.push(Line::from(vec![
+                    Span::styled(" Rules:     ", dim_style),
+                    Span::styled(
+                        format!("{rules_state}   [Space] Toggle   [Enter/s] Start"),
+                        dim_style,
+                    ),
                 ]));
             }
         }

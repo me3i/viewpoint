@@ -440,8 +440,11 @@ fn probe_spectral_bands(mono: &[f64], sample_rate: u32, out: &mut AnalyzerOutput
         let coeff = 2.0 * omega.cos();
         let mut q1 = 0.0f64;
         let mut q2 = 0.0f64;
-        for &s in slice {
-            let q0 = coeff * q1 - q2 + s;
+        let denom = (win - 1).max(1) as f64;
+        for (idx, &s) in slice.iter().enumerate() {
+            // Apply Hann window so off-bin narrowband tones are still detected accurately.
+            let w = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * idx as f64 / denom).cos());
+            let q0 = coeff * q1 - q2 + s * w;
             q2 = q1;
             q1 = q0;
         }
@@ -452,7 +455,10 @@ fn probe_spectral_bands(mono: &[f64], sample_rate: u32, out: &mut AnalyzerOutput
     let voice = probe(1_000.0).max(probe(2_000.0));
     let high = probe(8_000.0).max(probe(12_000.0));
     let ultra = if nyquist > 17_000.0 {
-        probe(17_500.0).max(probe(19_000.0))
+        [17_000.0, 17_500.0, 18_000.0, 18_500.0, 19_000.0]
+            .into_iter()
+            .map(probe)
+            .fold(0.0f64, f64::max)
     } else {
         0.0
     };

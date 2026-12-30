@@ -35,8 +35,9 @@ pub use markov::MarkovModel;
 pub use office_crack::{OfficeCrackTarget, decrypt_office_package};
 pub use pdf_crack::{PdfCrackTarget, decrypt_pdf_streams};
 pub use rules::{
-    MaskSpec, RuleChain, RuleOp, WordDeduper, apply_rule_chains, estimated_variants_per_word,
-    mangle_word, mangle_word_if,
+    BloomDeduper, MaskSpec, RuleChain, RuleOp, WordDeduper, apply_rule_chains,
+    combinator_candidates, context_wordlist_from_strings, estimated_variants_per_word,
+    hybrid_wordlist_mask, mangle_word, mangle_word_if,
 };
 pub use session::{CrackSession, SessionMode};
 pub use sevenz_crack::{SevenZipCrackTarget, decrypt_7z_entries};
@@ -53,6 +54,12 @@ const WORK_QUEUE_BATCHES_PER_THREAD: usize = 4;
 pub const MAX_RULE_LINES: usize = 4096;
 /// Maximum wordlist lines sampled when training a runtime Markov model.
 const MAX_MARKOV_TRAIN_LINES: usize = 50_000;
+/// Maximum generated candidates for Combinator, Hybrid, and Context modes.
+const MAX_GENERATED_CANDIDATES: usize = 2_000_000;
+/// Fixed Bloom filter fallback size (16 MiB) once `WordDeduper` reaches 64 MiB.
+const BLOOM_FALLBACK_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum base words loaded into memory for Combinator/Hybrid generators.
+const MAX_LOADED_WORDS: usize = 50_000;
 
 /// Compute the default per-target session file path under `XDG_DATA_HOME`
 /// (or `$HOME/.local/share/viewpoint/sessions`, falling back to temp dir).
@@ -138,6 +145,7 @@ impl CrackHandle {
                     next_index: next_idx.to_string(),
                 }
             }
+            types::SessionJobSpec::NonResumable => return None,
         };
         Some(CrackSession {
             version: session::SESSION_VERSION,
@@ -546,6 +554,117 @@ pub fn spawn_crack_job(
                 .map_err(|e| CrackError::Io(format!("failed to spawn crack coordinator: {e}")))?;
             (estimate, spec_for_sess, handle)
         }
+        CrackMode::Combinator {
+            left_path,
+            right_path,
+            separator,
+        } => {
+            let left = load_word_list(&left_path, MAX_LOADED_WORDS)?;
+            let right = load_word_list(&right_path, MAX_LOADED_WORDS)?;
+            let candidates =
+                combinator_candidates(&left, &right, &separator, MAX_GENERATED_CANDIDATES);
+            let estimate = Some(candidates.len() as u64);
+            let cancel_c = Arc::clone(&cancel);
+            let attempts_c = Arc::clone(&attempts);
+            let handle = thread::Builder::new()
+                .name("viewpoint-crack-combinator".to_string())
+                .spawn(move || {
+                    run_candidate_list_job(
+                        verifier,
+                        candidates,
+                        num_threads,
+                        cancel_c,
+                        attempts_c,
+                        log_tx,
+                        outcome_tx,
+                    );
+                })
+                .map_err(|e| CrackError::Io(format!("failed to spawn combinator worker: {e}")))?;
+            (estimate, types::SessionJobSpec::NonResumable, handle)
+        }
+        CrackMode::Hybrid {
+            wordlist_path,
+            pattern,
+            prepend,
+        } => {
+            let words = load_word_list(&wordlist_path, MAX_LOADED_WORDS)?;
+            if pattern.is_empty() {
+                return Err(CrackError::Malformed(
+                    "hybrid mode requires a non-empty mask pattern".to_string(),
+                ));
+            }
+            let candidates =
+                hybrid_wordlist_mask(&words, &pattern, prepend, MAX_GENERATED_CANDIDATES);
+            if candidates.is_empty() {
+                return Err(CrackError::Malformed(format!(
+                    "hybrid pattern '{pattern}' produced no valid candidates"
+                )));
+            }
+            let estimate = Some(candidates.len() as u64);
+            let cancel_c = Arc::clone(&cancel);
+            let attempts_c = Arc::clone(&attempts);
+            let handle = thread::Builder::new()
+                .name("viewpoint-crack-hybrid".to_string())
+                .spawn(move || {
+                    run_candidate_list_job(
+                        verifier,
+                        candidates,
+                        num_threads,
+                        cancel_c,
+                        attempts_c,
+                        log_tx,
+                        outcome_tx,
+                    );
+                })
+                .map_err(|e| CrackError::Io(format!("failed to spawn hybrid worker: {e}")))?;
+            (estimate, types::SessionJobSpec::NonResumable, handle)
+        }
+        CrackMode::Context {
+            strings,
+            apply_rules,
+        } => {
+            let base =
+                context_wordlist_from_strings(strings.iter().map(String::as_str), MAX_LOADED_WORDS);
+            let mut candidates = Vec::new();
+            let mut bloom = BloomDeduper::with_bytes(BLOOM_FALLBACK_BYTES);
+            for w in &base {
+                if apply_rules {
+                    let mut expanded = Vec::new();
+                    mangle_word_if(w, true, &mut expanded);
+                    for v in expanded {
+                        if bloom.insert(&v) {
+                            candidates.push(v);
+                            if candidates.len() >= MAX_GENERATED_CANDIDATES {
+                                break;
+                            }
+                        }
+                    }
+                } else if bloom.insert(w) {
+                    candidates.push(w.clone());
+                }
+                if candidates.len() >= MAX_GENERATED_CANDIDATES {
+                    break;
+                }
+            }
+            let estimate = Some(candidates.len() as u64);
+            let cancel_c = Arc::clone(&cancel);
+            let attempts_c = Arc::clone(&attempts);
+            let handle = thread::Builder::new()
+                .name("viewpoint-crack-context".to_string())
+                .spawn(move || {
+                    run_candidate_list_job(
+                        verifier,
+                        candidates,
+                        num_threads,
+                        cancel_c,
+                        attempts_c,
+                        log_tx,
+                        outcome_tx,
+                    );
+                })
+                .map_err(|e| CrackError::Io(format!("failed to spawn context worker: {e}")))?;
+            (estimate, types::SessionJobSpec::NonResumable, handle)
+        }
     };
 
     Ok(CrackHandle {
@@ -752,6 +871,7 @@ fn run_wordlist_job(
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut raw_line = Vec::with_capacity(128);
         let mut deduper = WordDeduper::new();
+        let mut bloom_fallback: Option<BloomDeduper> = None;
         let mut variants = Vec::with_capacity(384);
         let mut batch = Vec::with_capacity(batch_size);
         let mut cur_line = start_line;
@@ -811,6 +931,13 @@ fn run_wordlist_job(
                     if !deduper.insert(&v) {
                         continue;
                     }
+                    if deduper.is_capped() {
+                        let bloom = bloom_fallback
+                            .get_or_insert_with(|| BloomDeduper::with_bytes(BLOOM_FALLBACK_BYTES));
+                        if !bloom.insert(&v) {
+                            continue;
+                        }
+                    }
                     batch.push(v);
                     if batch.len() >= batch_size {
                         let to_push = std::mem::replace(&mut batch, Vec::with_capacity(batch_size));
@@ -822,6 +949,13 @@ fn run_wordlist_job(
             } else {
                 if !deduper.insert(&word) {
                     continue;
+                }
+                if deduper.is_capped() {
+                    let bloom = bloom_fallback
+                        .get_or_insert_with(|| BloomDeduper::with_bytes(BLOOM_FALLBACK_BYTES));
+                    if !bloom.insert(&word) {
+                        continue;
+                    }
                 }
                 batch.push(word.into_owned());
                 if batch.len() >= batch_size {
@@ -989,6 +1123,118 @@ fn run_mask_job(
                     if local_count > 0 {
                         attempts_w.fetch_add(local_count, Ordering::Relaxed);
                     }
+                }
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let found = match found_pw.lock() {
+        Ok(mut g) => g.take(),
+        Err(p) => p.into_inner().take(),
+    };
+    let state = if let Some(pw) = found {
+        CrackState::Found(pw)
+    } else if cancel.load(Ordering::Acquire) {
+        CrackState::Cancelled
+    } else {
+        CrackState::Exhausted
+    };
+    let _ = outcome_tx.send(state);
+}
+
+fn load_word_list(path: &std::path::Path, max_words: usize) -> Result<Vec<String>, CrackError> {
+    if !path.is_file() {
+        return Err(CrackError::Io(format!(
+            "wordlist path is not a readable file: {}",
+            path.display()
+        )));
+    }
+    let file = File::open(path)
+        .map_err(|e| CrackError::Io(format!("failed to open '{}': {e}", path.display())))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut raw = Vec::with_capacity(128);
+    let mut words = Vec::new();
+    while words.len() < max_words {
+        raw.clear();
+        let n = reader
+            .read_until(b'\n', &mut raw)
+            .map_err(|e| CrackError::Io(format!("failed to read '{}': {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        while raw.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+            raw.pop();
+        }
+        if raw.is_empty() || raw.len() > MAX_WORD_LINE_BYTES {
+            continue;
+        }
+        words.push(String::from_utf8_lossy(&raw).into_owned());
+    }
+    Ok(words)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_candidate_list_job(
+    verifier: Arc<dyn PasswordVerifier>,
+    candidates: Vec<String>,
+    num_threads: usize,
+    cancel: Arc<AtomicBool>,
+    attempts: Arc<AtomicU64>,
+    log_tx: SyncSender<String>,
+    outcome_tx: mpsc::Sender<CrackState>,
+) {
+    let total = candidates.len();
+    let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let found_pw: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cands_arc = Arc::new(candidates);
+
+    thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(num_threads);
+        for _ in 0..num_threads {
+            let v = Arc::clone(&verifier);
+            let c = Arc::clone(&cancel);
+            let a = Arc::clone(&attempts);
+            let l = log_tx.clone();
+            let f = Arc::clone(&found_pw);
+            let cur = Arc::clone(&cursor);
+            let list = Arc::clone(&cands_arc);
+            workers.push(scope.spawn(move || {
+                let mut local_count = 0u64;
+                loop {
+                    if c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = cur.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let cand = &list[idx];
+                    let matched = v.verify(cand);
+                    local_count += 1;
+                    if matched {
+                        c.store(true, Ordering::Release);
+                        let mut slot = match f.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if slot.is_none() {
+                            *slot = Some(cand.clone());
+                        }
+                        break;
+                    }
+                    if !c.load(Ordering::Acquire) {
+                        let _ = l.try_send(cand.clone());
+                    }
+                    if local_count >= 8 {
+                        a.fetch_add(local_count, Ordering::Relaxed);
+                        local_count = 0;
+                    }
+                }
+                if local_count > 0 {
+                    a.fetch_add(local_count, Ordering::Relaxed);
                 }
             }));
         }

@@ -193,6 +193,34 @@ pub struct App {
     pub should_quit: bool,
 }
 
+fn harvest_report_context_strings(report: &InvestigationReport) -> Vec<String> {
+    let mut out = Vec::new();
+    out.push(report.root_name.clone());
+    for art in &report.artifacts {
+        out.push(art.name.clone());
+        for m in &art.metadata {
+            if !m.value.is_empty() && m.value.len() <= 256 {
+                out.push(m.value.clone());
+            }
+        }
+        for ind in &art.indicators {
+            if !ind.value.is_empty() && ind.value.len() <= 256 {
+                out.push(ind.value.clone());
+            }
+        }
+        for s in art.sample_strings.iter().take(200) {
+            if !s.value.is_empty() && s.value.len() <= 256 {
+                out.push(s.value.clone());
+            }
+        }
+        if out.len() >= 10_000 {
+            out.truncate(10_000);
+            break;
+        }
+    }
+    out
+}
+
 impl App {
     #[must_use]
     pub fn new(initial_path: Option<PathBuf>, mode: InvestigationMode) -> Self {
@@ -273,12 +301,10 @@ impl App {
             && let Some(info) = detect_crack_info(bytes)
         {
             let target_path = report.root_path.as_ref().map(PathBuf::from);
-            self.crack = Some(CrackUiState::new(
-                report.root_name.clone(),
-                target_path,
-                info,
-                bytes.clone(),
-            ));
+            let mut crack_state =
+                CrackUiState::new(report.root_name.clone(), target_path, info, bytes.clone());
+            crack_state.context_strings = harvest_report_context_strings(&report);
+            self.crack = Some(crack_state);
         }
         self.status_msg = format!(
             "Loaded {} ({} artifacts, {} findings, {} ms)",
@@ -543,7 +569,12 @@ impl App {
                         .and_then(|n| n.to_str())
                         .unwrap_or("artifact")
                         .to_string();
-                    self.crack = Some(CrackUiState::new(name, Some(path.to_path_buf()), info, raw));
+                    let mut crack_state =
+                        CrackUiState::new(name, Some(path.to_path_buf()), info, raw);
+                    if let Some(rep) = &self.report {
+                        crack_state.context_strings = harvest_report_context_strings(rep);
+                    }
+                    self.crack = Some(crack_state);
                 }
             }
             Err(err) => {

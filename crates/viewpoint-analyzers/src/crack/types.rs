@@ -66,6 +66,25 @@ pub enum CrackMode {
         pattern: String,
         max_length: usize,
     },
+    /// Combinator attack joining words from `left_path` and `right_path` with `separator`.
+    Combinator {
+        left_path: PathBuf,
+        right_path: PathBuf,
+        separator: String,
+    },
+    /// Hybrid attack combining each word from `wordlist_path` with a [`crate::crack::MaskSpec`]
+    /// suffix (`prepend = false`) or prefix (`prepend = true`).
+    Hybrid {
+        wordlist_path: PathBuf,
+        pattern: String,
+        prepend: bool,
+    },
+    /// Case-context dictionary attack harvesting candidate passphrases directly from
+    /// extracted strings, metadata, filenames, and indicators of the current investigation.
+    Context {
+        strings: Vec<String>,
+        apply_rules: bool,
+    },
 }
 
 /// Full configuration for launching a crack job.
@@ -112,6 +131,7 @@ pub(crate) enum SessionJobSpec {
         pattern: String,
         max_length: usize,
     },
+    NonResumable,
 }
 
 /// Thread-safe handle returned when spawning a crack job.
