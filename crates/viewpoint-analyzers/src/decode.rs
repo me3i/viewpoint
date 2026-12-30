@@ -10,8 +10,8 @@ use viewpoint_core::{
     identify::is_mostly_printable_utf8,
 };
 
-const MAX_DECOMPRESS_OUT_DEEP: usize = 32 * 1024 * 1024;
-const MAX_TEXT_DECODE_DEEP: usize = 16 * 1024 * 1024;
+const MAX_DECOMPRESS_OUT_DEEP: usize = 256 * 1024 * 1024;
+const MAX_TEXT_DECODE_DEEP: usize = 64 * 1024 * 1024;
 const MAX_CANDIDATES_DEEP: usize = 24;
 const MAX_BOMB_RATIO: u64 = 100;
 const MAX_BOMB_MIN_OUTPUT: usize = 1024 * 1024;

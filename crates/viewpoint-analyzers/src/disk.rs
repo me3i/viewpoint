@@ -17,8 +17,8 @@ use viewpoint_core::{
 
 const MAX_FS_FILES: usize = 200;
 const MAX_FS_DEPTH: usize = 16;
-const MAX_FS_FILE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_FS_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FS_FILE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_FS_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 const MAX_VHD_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Default)]

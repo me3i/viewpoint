@@ -11,10 +11,10 @@ use viewpoint_core::{
     FindingDraft, MetadataEntry, Severity, TransformationStep,
 };
 
-const MAX_SCAN_BYTES: usize = 512 * 1024 * 1024;
-const MAX_CARVED_PE: usize = 6;
-const MAX_CARVED_ELF: usize = 6;
-const MAX_CARVED_REGF: usize = 4;
+const MAX_SCAN_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_CARVED_PE: usize = 24;
+const MAX_CARVED_ELF: usize = 24;
+const MAX_CARVED_REGF: usize = 12;
 const MAX_CARVED_SLICE: usize = 2 * 1024 * 1024;
 const MAX_PROCESS_NAMES: usize = 50;
 const MAX_NET_CONNS: usize = 40;

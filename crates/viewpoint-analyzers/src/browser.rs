@@ -20,7 +20,7 @@ use viewpoint_core::{
     MetadataEntry, Severity, UnresolvedDraft,
 };
 
-const MAX_DB_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ROWS_PER_TABLE: usize = 50;
 const MAX_FINDINGS: usize = 40;
 

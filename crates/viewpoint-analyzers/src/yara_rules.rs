@@ -17,7 +17,7 @@ use viewpoint_core::{
 };
 use yara_x::{Compiler, MetaValue, Rules, Scanner};
 
-const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SCAN_BYTES: usize = 128 * 1024 * 1024;
 const MAX_USER_RULE_FILES: usize = 64;
 const MAX_RULE_FILE_BYTES: u64 = 256 * 1024;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(5);

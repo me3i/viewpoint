@@ -7,8 +7,8 @@ use viewpoint_core::{
 
 const MAX_ZSTD_BLOCKS: usize = 4096;
 const MAX_ZSTD_WINDOW: u64 = 16 * 1024 * 1024;
-const MAX_DECOMPRESS_DEEP: usize = 32 * 1024 * 1024;
-const MAX_TOTAL_EXTRACT_DEEP: usize = 128 * 1024 * 1024;
+const MAX_DECOMPRESS_DEEP: usize = 256 * 1024 * 1024;
+const MAX_TOTAL_EXTRACT_DEEP: usize = 1024 * 1024 * 1024;
 
 fn decompress_limits(_mode: InvestigationMode) -> (usize, usize) {
     (MAX_DECOMPRESS_DEEP, MAX_TOTAL_EXTRACT_DEEP)

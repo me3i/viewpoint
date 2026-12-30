@@ -17,7 +17,7 @@ use viewpoint_core::{
 const MAX_CHUNKS: usize = 256;
 const MAX_LSB_SCAN_BYTES: usize = 512 * 1024;
 const MAX_LSB_PAYLOAD_BYTES: usize = 4096;
-const MAX_TRAILING_DEEP: usize = 32 * 1024 * 1024;
+const MAX_TRAILING_DEEP: usize = 256 * 1024 * 1024;
 
 fn max_trailing_extract(_mode: InvestigationMode) -> (usize, &'static str) {
     (MAX_TRAILING_DEEP, "")

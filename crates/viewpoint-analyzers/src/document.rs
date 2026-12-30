@@ -12,7 +12,7 @@ use viewpoint_core::{
 
 const MAX_ZIP_PARTS: usize = 512;
 const MAX_XML_PART_BYTES: usize = 4 * 1024 * 1024;
-const MAX_JSON_DEEP: usize = 32 * 1024 * 1024;
+const MAX_JSON_DEEP: usize = 128 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_DOC_TEXT_BYTES: usize = 4 * 1024;
 

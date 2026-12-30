@@ -244,8 +244,8 @@ impl Engine {
                 identification.extension_mismatch = None;
             }
             let entropy = entropy_profile(&item.data);
-            let max_utf16_bytes = 32 * 1024 * 1024;
-            let max_retained_bytes = 32 * 1024 * 1024;
+            let max_utf16_bytes = limits.max_artifact_bytes as usize;
+            let max_retained_bytes = 64 * 1024 * 1024;
             let (strings, utf16_skipped) = extract_strings_with_limit(
                 &item.data,
                 4,
@@ -276,18 +276,12 @@ impl Engine {
             };
             let retain_bytes = item.data.len() <= max_retained_bytes;
             if !retain_bytes {
+                // Only affects in-memory hex-view browsing; full analysis still ran on the artifact.
                 let msg = format!(
                     "Hex-view byte retention limit ({} MiB) exceeded",
                     max_retained_bytes / (1024 * 1024)
                 );
                 push_unique(&mut limits_hit, msg.clone());
-                unresolved.push(UnresolvedItem {
-                    artifact_id: item.id.clone(),
-                    analyzer: "engine".to_string(),
-                    reason: format!("{msg} on '{}'", item.name),
-                    offset: None,
-                    limit_hit: true,
-                });
             }
 
             let mut record = ArtifactRecord {

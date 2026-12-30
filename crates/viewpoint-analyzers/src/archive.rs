@@ -9,9 +9,9 @@ use viewpoint_core::{
 use crate::archive_ext;
 use crate::decode::{DecompressResult, bounded_deflate_checked, bounded_read_checked};
 
-const MAX_ARCHIVE_ENTRIES: usize = 256;
-const MAX_ENTRY_EXTRACT_DEEP: usize = 512 * 1024 * 1024;
-const MAX_TOTAL_EXTRACT_DEEP: usize = 1024 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 1_024;
+const MAX_ENTRY_EXTRACT_DEEP: usize = 1024 * 1024 * 1024;
+const MAX_TOTAL_EXTRACT_DEEP: usize = 2 * 1024 * 1024 * 1024;
 const MAX_BOMB_RATIO: u64 = 100;
 
 fn extract_limits(_mode: InvestigationMode) -> (usize, usize, &'static str) {

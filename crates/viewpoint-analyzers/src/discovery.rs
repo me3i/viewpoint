@@ -84,7 +84,7 @@ impl Analyzer for DiscoveryAnalyzer {
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
         let mut out = AnalyzerOutput::default();
         let data = ctx.data;
-        let (max_carves, max_carve_len) = (24usize, 32 * 1024 * 1024usize);
+        let (max_carves, max_carve_len) = (128usize, 256 * 1024 * 1024usize);
         let deep_hint = "";
         let mut carved = 0usize;
         let mut covered_zip_ranges: Vec<(usize, usize)> = Vec::new();
@@ -477,7 +477,7 @@ fn find_gzip_end(slice: &[u8], max_out: usize) -> Option<usize> {
     let mut decoder = flate2::bufread::GzDecoder::new(&mut cursor);
     let mut buf = [0u8; 8192];
     let mut total_out = 0usize;
-    let out_cap = max_out.min(64 * 1024 * 1024);
+    let out_cap = max_out.min(256 * 1024 * 1024);
     loop {
         match decoder.read(&mut buf) {
             Ok(0) => {

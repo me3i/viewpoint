@@ -9,19 +9,19 @@ use viewpoint_core::{
     UnresolvedDraft,
 };
 
-const MAX_PACKETS: usize = 500_000;
-const MAX_BLOCKS: usize = 1_000_000;
-const MAX_INTERFACES: usize = 256;
-const MAX_TCP_FLOWS: usize = 16_384;
-const MAX_SEGMENTS_PER_DIR: usize = 16_384;
-const MAX_STREAM_BYTES_PER_DIR: usize = 16 * 1024 * 1024;
-const MAX_TOTAL_STREAM_BYTES: usize = 128 * 1024 * 1024;
-const MAX_DNS_MESSAGES: usize = 2_000;
+const MAX_PACKETS: usize = 2_000_000;
+const MAX_BLOCKS: usize = 4_000_000;
+const MAX_INTERFACES: usize = 512;
+const MAX_TCP_FLOWS: usize = 65_536;
+const MAX_SEGMENTS_PER_DIR: usize = 65_536;
+const MAX_STREAM_BYTES_PER_DIR: usize = 128 * 1024 * 1024;
+const MAX_TOTAL_STREAM_BYTES: usize = 512 * 1024 * 1024;
+const MAX_DNS_MESSAGES: usize = 10_000;
 const MAX_DNS_POINTER_JUMPS: usize = 16;
-const MAX_HTTP_MESSAGES_PER_STREAM: usize = 128;
-const MAX_TLS_HANDSHAKES: usize = 512;
-const MAX_EXTRACTED_FILES: usize = 64;
-const MAX_EXTRACTED_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_MESSAGES_PER_STREAM: usize = 256;
+const MAX_TLS_HANDSHAKES: usize = 2_048;
+const MAX_EXTRACTED_FILES: usize = 256;
+const MAX_EXTRACTED_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_METADATA_ENTRIES: usize = 256;
 const MAX_STRUCTURE_NODES: usize = 64;
 const MAX_FINDINGS: usize = 64;

@@ -68,6 +68,7 @@ const EXCLUDED_FLAG_PREFIXES: &[&str] = &[
     "var",
     "const",
     "return",
+    "nruter",
     "import",
     "from",
     "export",
