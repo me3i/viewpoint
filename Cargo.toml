@@ -51,6 +51,7 @@ prefetch-core = "0.1.1"
 fatfs = "0.3.6"
 ntfs = "0.4.0"
 vhd = "0.1.1"
+x509-parser = "0.18.1"
 viewpoint-core = { path = "crates/viewpoint-core" }
 viewpoint-analyzers = { path = "crates/viewpoint-analyzers" }
 viewpoint-report = { path = "crates/viewpoint-report" }

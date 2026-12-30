@@ -100,6 +100,14 @@ Support levels:
 | MP4 / MOV / M4A | `PARTIAL` | ISOBMFF boxes, mvhd duration, udta GPS (©xyz ISO 6709), meta/ilst atoms, covr cover art, ©lyr lyrics, and trailing data; no video or audio decoding. |
 | MKV / WebM | `PARTIAL` | EBML container structure; no video or audio decoding. |
 
+## Crypto & certificates
+
+| Format | Support | Notes |
+|---|---|---|
+| X.509 certificates (PEM / DER / PE / PDF) | `FULL` | Parses subject, issuer, serial, validity, key algorithm/size, and signature algorithm via x509-parser (standalone PEM/DER, PE Authenticode, PDF /Contents); flags expired, not-yet-valid, self-signed, weak signature (MD2/MD5/SHA-1), and RSA<2048. |
+| JWT | `FULL` | Decodes header and claims JSON; flags alg:none as a High finding. |
+| OpenSSH public / private keys | `FULL` | Parses key type, cipher/kdf header (openssh-key-v1), RSA bit length, and SHA256 fingerprint matching ssh-keygen -lf. |
+
 ## Scripts
 
 | Format | Support | Notes |

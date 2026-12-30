@@ -490,6 +490,36 @@ run_case "script_py_clean" "$FIX/clean.py"       "Python|script|text"
 run_case "script_js_susp"  "$FIX/suspicious.js"  "eval|atob|viewpoint_js_eval_atob"
 run_case "script_ps_susp"  "$FIX/suspicious.ps1" "PowerShell|EncodedCommand|viewpoint_powershell_encoded_download"
 
+# Crypto / certificates / JWT / SSH keys (Group C)
+if command -v openssl >/dev/null 2>&1; then
+  openssl req -x509 -newkey rsa:1024 -sha1 -nodes -keyout "$FIX/weak.key" -out "$FIX/weak.pem" -days 365 -subj "/CN=vp-weak-test" >/dev/null 2>&1 || true
+  openssl x509 -in "$FIX/weak.pem" -outform DER -out "$FIX/weak.der" >/dev/null 2>&1 || true
+  run_case "crypto_x509_pem_weak" "$FIX/weak.pem" "weak signature|RSA.*1024|self-signed"
+  run_case "crypto_x509_der_weak" "$FIX/weak.der" "weak signature|RSA.*1024|self-signed"
+else
+  log_result "NOT_TESTED" "crypto_x509_pem_weak" "openssl not installed"
+  log_result "NOT_TESTED" "crypto_x509_der_weak" "openssl not installed"
+fi
+python3 - "$FIX" <<'PY'
+import base64, json, os, sys
+fix = sys.argv[1]
+def b64u(obj):
+    return base64.urlsafe_b64encode(json.dumps(obj, separators=(",", ":")).encode()).rstrip(b"=").decode()
+jwt = f"{b64u({'alg': 'none', 'typ': 'JWT'})}.{b64u({'sub': 'alice', 'role': 'admin'})}."
+with open(os.path.join(fix, "alg_none.jwt"), "w") as f:
+    f.write(jwt + "\n")
+PY
+run_case "crypto_jwt_alg_none" "$FIX/alg_none.jwt" "alg: none|signature bypass"
+if command -v ssh-keygen >/dev/null 2>&1; then
+  ssh-keygen -t ed25519 -N "" -C "vp-verify" -f "$FIX/id_ed25519_verify" >/dev/null 2>&1 || true
+  SSH_FP="$(ssh-keygen -lf "$FIX/id_ed25519_verify.pub" | awk '{print $2}' | sed 's/[.+*?^$()[\]{}|\\]/\\&/g')"
+  run_case "crypto_ssh_pubkey" "$FIX/id_ed25519_verify.pub" "$SSH_FP"
+  run_case "crypto_ssh_privkey" "$FIX/id_ed25519_verify" "$SSH_FP"
+else
+  log_result "NOT_TESTED" "crypto_ssh_pubkey" "ssh-keygen not installed"
+  log_result "NOT_TESTED" "crypto_ssh_privkey" "ssh-keygen not installed"
+fi
+
 # ---------------------------------------------------------------------------
 # 3. CLI features: doctor, --deep, --out <dir>, --out -, compare, stdin, NO_COLOR
 # ---------------------------------------------------------------------------

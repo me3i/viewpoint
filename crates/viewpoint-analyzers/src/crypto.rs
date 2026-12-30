@@ -107,15 +107,65 @@ impl Analyzer for CryptoAnalyzer {
                     )
             }) {
                 if is_likely_jwt(raw_tok) {
+                    let parts: Vec<&str> = raw_tok.split('.').collect();
+                    let header_json = base64::Engine::decode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        parts[0].trim_end_matches('='),
+                    )
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+                    let payload_json = base64::Engine::decode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        parts[1].trim_end_matches('='),
+                    )
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+                    let alg = header_json
+                        .as_ref()
+                        .and_then(|h| h.get("alg"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let is_alg_none = alg.eq_ignore_ascii_case("none");
+                    let off = text.find(raw_tok).map(|o| o as u64);
+
+                    if let Some(ref h) = header_json {
+                        out.metadata.push(MetadataEntry {
+                            group: "crypto".to_string(),
+                            key: "jwt_header".to_string(),
+                            value: h.to_string(),
+                            offset: off,
+                        });
+                    }
+                    if let Some(ref p) = payload_json {
+                        out.metadata.push(MetadataEntry {
+                            group: "crypto".to_string(),
+                            key: "jwt_claims".to_string(),
+                            value: p.to_string(),
+                            offset: off,
+                        });
+                    }
                     out.findings.push(FindingDraft {
-                        title: "JWT token detected".to_string(),
+                        title: if is_alg_none {
+                            "JWT uses insecure 'alg: none' signature bypass".to_string()
+                        } else {
+                            format!("JWT token detected (alg={alg})")
+                        },
                         category: "crypto".to_string(),
-                        severity: Severity::Medium,
-                        confidence: Confidence::High,
+                        severity: if is_alg_none {
+                            Severity::High
+                        } else {
+                            Severity::Medium
+                        },
+                        confidence: Confidence::Confirmed,
                         status: EvidenceStatus::Confirmed,
-                        description: "Found a three-part base64url JSON Web Token.".to_string(),
+                        description: format!(
+                            "Decoded JSON Web Token: alg={alg}{}",
+                            payload_json
+                                .as_ref()
+                                .map_or(String::new(), |p| format!(", claims={p}"))
+                        ),
                         evidence: raw_tok.chars().take(128).collect(),
-                        offset: text.find(raw_tok).map(|o| o as u64),
+                        offset: off,
                         extraction_hint: None,
                     });
                     break;

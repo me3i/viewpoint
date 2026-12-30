@@ -16,11 +16,12 @@ pub enum CapabilityGroup {
     WindowsArtifacts,
     NetworkCaptures,
     Media,
+    Crypto,
     Scripts,
 }
 
 impl CapabilityGroup {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Images,
         Self::Documents,
         Self::Email,
@@ -30,6 +31,7 @@ impl CapabilityGroup {
         Self::WindowsArtifacts,
         Self::NetworkCaptures,
         Self::Media,
+        Self::Crypto,
         Self::Scripts,
     ];
 
@@ -46,6 +48,7 @@ impl CapabilityGroup {
             Self::WindowsArtifacts => "windows artifacts",
             Self::NetworkCaptures => "network captures",
             Self::Media => "media",
+            Self::Crypto => "crypto & certificates",
             Self::Scripts => "scripts",
         }
     }
@@ -63,6 +66,7 @@ impl CapabilityGroup {
             Self::WindowsArtifacts => "Windows artifacts",
             Self::NetworkCaptures => "Network captures",
             Self::Media => "Media",
+            Self::Crypto => "Crypto & certificates",
             Self::Scripts => "Scripts",
         }
     }
@@ -389,6 +393,25 @@ pub const CAPABILITIES: &[CapabilityEntry] = &[
         format: "MKV / WebM",
         level: SupportLevel::Partial,
         notes: "EBML container structure; no video or audio decoding.",
+    },
+    // Crypto & certificates
+    CapabilityEntry {
+        group: CapabilityGroup::Crypto,
+        format: "X.509 certificates (PEM / DER / PE / PDF)",
+        level: SupportLevel::Full,
+        notes: "Parses subject, issuer, serial, validity, key algorithm/size, and signature algorithm via x509-parser (standalone PEM/DER, PE Authenticode, PDF /Contents); flags expired, not-yet-valid, self-signed, weak signature (MD2/MD5/SHA-1), and RSA<2048.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Crypto,
+        format: "JWT",
+        level: SupportLevel::Full,
+        notes: "Decodes header and claims JSON; flags alg:none as a High finding.",
+    },
+    CapabilityEntry {
+        group: CapabilityGroup::Crypto,
+        format: "OpenSSH public / private keys",
+        level: SupportLevel::Full,
+        notes: "Parses key type, cipher/kdf header (openssh-key-v1), RSA bit length, and SHA256 fingerprint matching ssh-keygen -lf.",
     },
     // Scripts
     CapabilityEntry {
