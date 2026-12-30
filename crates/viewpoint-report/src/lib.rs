@@ -298,19 +298,36 @@ pub fn render_html(report: &InvestigationReport) -> String {
     let _ = writeln!(
         out,
         "<style>
-:root{{color-scheme:dark;--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--hi:#f85149;--med:#d29922;--low:#3fb950;}}
-*{{box-sizing:border-box}}body{{margin:0;padding:24px;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg);line-height:1.5}}
-h1,h2,h3{{margin:0 0 10px}}header{{border-bottom:1px solid var(--border);padding-bottom:16px;margin-bottom:24px}}
-.tag{{color:var(--accent);font-size:12px;letter-spacing:2px;text-transform:uppercase}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-bottom:24px}}
-.card{{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:16px}}
-table{{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden;margin-bottom:24px}}
-th,td{{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top;font-size:13px}}
-th{{background:#1c2128;color:var(--muted);font-weight:600}}code,pre{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;word-break:break-all}}
+:root{{--crimson:#c0303a;--ink:#14171c;--muted:#5b6472;--border:#d8dde6;--panel:#f7f8fa;--hi:#b42318;--med:#b54708;--low:#067647;}}
+@page{{size:A4;margin:14mm;}}
+*{{box-sizing:border-box}}
+body{{margin:0;padding:24px;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#eef0f4;color:var(--ink);line-height:1.45;font-size:13px}}
+.print-bar{{max-width:860px;margin:0 auto 14px;padding:10px 16px;background:#14171c;color:#f5f7fa;border-left:4px solid var(--crimson);border-radius:6px;display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:12px}}
+.print-bar strong{{color:#f4a7b9}}
+.print-bar kbd{{background:#262b33;border:1px solid #444c56;border-radius:4px;padding:1px 6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#fff}}
+.sheet{{max-width:860px;margin:0 auto;background:#fff;border:1px solid var(--border);border-radius:6px;padding:28px 32px;box-shadow:0 4px 18px rgba(0,0,0,.08)}}
+h1,h2,h3{{margin:0 0 8px;color:var(--ink)}}
+h1{{font-size:20px;word-break:break-word}}
+h2{{font-size:14px;text-transform:uppercase;letter-spacing:.8px;color:var(--crimson);border-bottom:1px solid var(--border);padding-bottom:4px;margin-top:20px}}
+header{{border-top:4px solid var(--crimson);border-bottom:1px solid var(--border);padding:12px 0 14px;margin-bottom:18px}}
+.tag{{color:var(--crimson);font-size:11px;font-weight:700;letter-spacing:2px;text-transform:uppercase;margin-bottom:4px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;margin-bottom:18px}}
+.card{{background:var(--panel);border:1px solid var(--border);border-left:3px solid var(--crimson);border-radius:4px;padding:12px 16px;margin-bottom:14px;break-inside:avoid;page-break-inside:avoid}}
+table{{width:100%;border-collapse:collapse;background:#fff;border:1px solid var(--border);margin-bottom:18px}}
+tr{{break-inside:avoid;page-break-inside:avoid}}
+th,td{{padding:6px 9px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top;font-size:12px}}
+th{{background:#f0f2f5;color:#2c3340;font-weight:700}}
+code,pre{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;word-break:break-all}}
 .sev-critical,.sev-high{{color:var(--hi);font-weight:700}}.sev-medium{{color:var(--med);font-weight:600}}.sev-low{{color:var(--low)}}.sev-info{{color:var(--muted)}}
 ul{{margin:6px 0;padding-left:20px}}
+@media print{{.no-print{{display:none !important}}body{{background:#fff;padding:0}}.sheet{{max-width:none;border:none;border-radius:0;padding:0;box-shadow:none}}}}
 </style></head><body>"
     );
+    let _ = writeln!(
+        out,
+        "<div class=\"print-bar no-print\"><div><strong>VIEWPOINT</strong> &mdash; Print-ready forensic report (matches PDF layout)</div><div>Save as PDF: press <kbd>Ctrl</kbd>+<kbd>P</kbd> (or <kbd>Cmd</kbd>+<kbd>P</kbd> on macOS) and choose <strong>Save as PDF</strong></div></div>"
+    );
+    let _ = writeln!(out, "<main class=\"sheet\">");
 
     let _ = writeln!(out, "<header>");
     let _ = writeln!(
@@ -545,7 +562,7 @@ ul{{margin:6px 0;padding-left:20px}}
         let _ = writeln!(out, "</ul>");
     }
 
-    let _ = writeln!(out, "</body></html>");
+    let _ = writeln!(out, "</main></body></html>");
     out
 }
 

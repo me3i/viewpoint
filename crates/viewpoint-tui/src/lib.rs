@@ -34,7 +34,9 @@ use viewpoint_core::verdict::{VerdictLevel, collect_flags, compute_verdict, expl
 use viewpoint_core::{
     ArtifactRecord, EvidenceStatus, InvestigationMode, InvestigationReport, Limits, Severity,
 };
-use viewpoint_report::{sanitize_filename, write_bundle};
+use viewpoint_report::{
+    render_html, render_json, render_markdown, render_pdf, sanitize_filename, write_bundle,
+};
 use viewpoint_store::{HistoryEntry, WorkspaceStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,6 +552,64 @@ impl App {
         }
     }
 
+    fn export_single_format(&mut self, fmt: &str) {
+        let Some(report) = &self.report else {
+            self.set_status("No investigation loaded to export.".to_string());
+            self.show_export = false;
+            return;
+        };
+        let base = self
+            .export_dir_override
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        if let Err(err) = fs::create_dir_all(&base) {
+            self.set_status(format!("[!!] Export failed: {err}"));
+            self.show_export = false;
+            return;
+        }
+        let stem = sanitize_filename(&report.root_name);
+        let (fname, res): (String, Result<Vec<u8>, String>) = match fmt {
+            "json" => (
+                format!("{stem}.report.json"),
+                render_json(report)
+                    .map(String::into_bytes)
+                    .map_err(|e| e.to_string()),
+            ),
+            "html" => (
+                format!("{stem}.report.html"),
+                Ok(render_html(report).into_bytes()),
+            ),
+            "pdf" => (format!("{stem}.report.pdf"), Ok(render_pdf(report))),
+            "md" => (
+                format!("{stem}.report.md"),
+                Ok(render_markdown(report).into_bytes()),
+            ),
+            _ => {
+                self.show_export = false;
+                return;
+            }
+        };
+        let target_path = base.join(fname);
+        match res.and_then(|bytes| {
+            fs::write(&target_path, &bytes)
+                .map(|()| bytes.len())
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(len) => {
+                self.set_status(format!(
+                    "[ok] Saved {} ({}) to {}",
+                    fmt.to_uppercase(),
+                    format_human_size(len as u64),
+                    target_path.display()
+                ));
+            }
+            Err(err) => {
+                self.set_status(format!("[!!] Export failed: {err}"));
+            }
+        }
+        self.show_export = false;
+    }
+
     fn export_report_bundle(&mut self) {
         let Some(report) = &self.report else {
             self.set_status("No investigation loaded to export.".to_string());
@@ -646,6 +706,10 @@ impl App {
         if self.show_export {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => self.show_export = false,
+                KeyCode::Char('j') => self.export_single_format("json"),
+                KeyCode::Char('h') => self.export_single_format("html"),
+                KeyCode::Char('p') => self.export_single_format("pdf"),
+                KeyCode::Char('m') => self.export_single_format("md"),
                 KeyCode::Char('r') => self.export_report_bundle(),
                 KeyCode::Char('a') => self.export_selected_artifact(),
                 _ => {}
@@ -2747,8 +2811,12 @@ impl App {
     }
 
     fn render_export_overlay(&self, frame: &mut Frame<'_>, area: Rect) {
-        let popup = centered_rect(area, 66, 9);
+        let popup = centered_rect(area, 68, 13);
         frame.render_widget(Clear, popup);
+        let save_dir = self
+            .export_dir_override
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
         let art_label = self
             .report
             .as_ref()
@@ -2760,13 +2828,35 @@ impl App {
             .map(|a| format!("{} ({})", a.id, a.name))
             .unwrap_or_else(|| "none".to_string());
         let lines = vec![
+            Line::from(Span::styled(
+                format!(
+                    "  Save directory: {}",
+                    shorten_middle(
+                        &save_dir.display().to_string(),
+                        popup.width.saturating_sub(20) as usize
+                    )
+                ),
+                self.dim_style(),
+            )),
             Line::from(""),
             Line::from(Span::styled(
-                if popup.width < 58 {
-                    " [r] Bundle (JSON/MD/HTML)"
-                } else {
-                    "  [r]  Export report bundle (JSON, MD, HTML + extracted)"
-                },
+                "  [j]  Export report as JSON (.report.json)",
+                self.text_style(),
+            )),
+            Line::from(Span::styled(
+                "  [h]  Export report as HTML (.report.html, print-to-PDF ready)",
+                self.text_style(),
+            )),
+            Line::from(Span::styled(
+                "  [p]  Export report as PDF  (.report.pdf)",
+                self.text_style(),
+            )),
+            Line::from(Span::styled(
+                "  [m]  Export report as Markdown (.report.md)",
+                self.text_style(),
+            )),
+            Line::from(Span::styled(
+                "  [r]  Export full bundle folder (all formats + extracted/)",
                 self.text_style(),
             )),
             Line::from(Span::styled(
@@ -2778,7 +2868,7 @@ impl App {
                 self.text_style(),
             )),
             Line::from(""),
-            Line::from(Span::styled(" [Esc] Cancel", self.dim_style())),
+            Line::from(Span::styled("  [Esc] Cancel", self.dim_style())),
         ];
         let exp = Paragraph::new(lines)
             .wrap(Wrap { trim: false })
