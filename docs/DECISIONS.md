@@ -28,3 +28,14 @@
 - **Context:** Forensic investigators routinely encounter password-protected ZIP, 7z, PDF, and Office files whose inner contents cannot be inspected until unlocked.
 - **Decision:** Reimplement standard offline password-recovery techniques (hash extraction, rule-based mangling, mask iteration, multi-threaded work-stealing) cleanly in pure safe Rust (`#![forbid(unsafe_code)]`) with zero copied/vendored external code (in particular, no GPL code from John the Ripper), zero network use, zero bundled wordlists, and **no new CLI command or flag**. It lives exclusively inside the interactive TUI (`[x]` from Home/Investigation once an encrypted file is detected).
 - **Honesty:** Unsupported ciphers (e.g., PKWARE Strong Encryption bit 6, PDF `/Adobe.PubSec`, 7z `numCyclesPower > 24` / PPMd / BCJ2, Office XOR obfuscation / 3DES) are reported directly instead of hanging or failing silently. Docs and UI never claim to replace or outperform John the Ripper.
+
+## Round 6 (v1.13.0) — DFIR/CTF Gaps & Crate Choices
+
+- **Registry hives (`notatin 1.0.2`, Apache-2.0)** chosen over `nt-hive 0.3.0` (GPL-2.0-or-later) to preserve VIEWPOINT's MIT license compatibility.
+- **EVTX (`evtx 0.18.0`, MIT/Apache-2.0)** added with `default-features = false` (no `evtx_dump`, `rayon`, `libc`, or `rustix`).
+- **Prefetch (`.pf`)** uses `prefetch-core 0.1.1` (Apache-2.0, `#![forbid(unsafe_code)]`) for MAM/Xpress-Huffman + SCCA v30/31, guarded with an explicit 16 MiB pre-allocation cap on the declared MAM decompressed size, plus a bounded pure-Rust fallback for legacy SCCA v17/23/26 headers.
+- **Disk & filesystem images:** `fatfs 0.3.6` (MIT), `ntfs 0.4.0` (MIT/Apache-2.0, extracts unnamed `$DATA` and named Alternate Data Streams), `vhd 0.1.1` (Apache-2.0, Fixed/Dynamic only with 128 MiB cap), plus bounded pure-Rust walkers for ISO9660 (ECMA-119) and MBR partition tables.
+- **X.509 certificates (`x509-parser 0.18.1`, MIT/Apache-2.0, zero default features)** parses PEM, DER, PE Authenticode `WIN_CERTIFICATE`, and PDF `/Contents` PKCS#7 blobs.
+- **RTF** uses a bounded pure-Rust tokenizer/parser (no external crate) covering `\'xx` hex escapes, `\uN?` Unicode escapes, `\objdata` OLE2 extraction, `\objupdate`/`\objautlink`, and `DDE`/`DDEAUTO`.
+- **RAR4/RAR5 full decompression — OUT-OF-SCOPE for 1.13.0:** `rar-reader 0.1.0` (BSD-2-Clause, safe-Rust port of libarchive's RAR readers) exists and may be evaluated later, but it is brand-new (`0.1.0`) and no `rar` binary is installed locally to verify compressed fixtures against.
+- **OCR for pixel-drawn flags — OUT-OF-SCOPE:** Checked `ocr 0.1.6` and `franken_ocr 0.10.0`; both are neural model runners requiring large external model weights, incompatible with VIEWPOINT's self-contained offline binary.
