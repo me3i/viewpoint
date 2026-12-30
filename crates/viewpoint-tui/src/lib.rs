@@ -2110,9 +2110,62 @@ impl App {
                     VerdictLevel::NoThreatsFound => self.green_style(),
                 };
 
-                // 1. Verdict first (no extra box)
+                // 1. Verdict first (with crisp severity & telemetry strip)
                 let v_text = format!(" {} {}", verdict.level.symbol(), verdict.level.label());
                 out.push(Line::from(Span::styled(v_text, v_style)));
+                let (mut c_crit, mut c_high, mut c_med, mut c_low, mut c_info) =
+                    (0usize, 0, 0, 0, 0);
+                for f in &report.findings {
+                    match f.severity {
+                        Severity::Critical => c_crit += 1,
+                        Severity::High => c_high += 1,
+                        Severity::Medium => c_med += 1,
+                        Severity::Low => c_low += 1,
+                        Severity::Info => c_info += 1,
+                    }
+                }
+                let mut strip = vec![Span::styled("  ", self.dim_style())];
+                strip.push(Span::styled(
+                    format!("CRIT {c_crit}"),
+                    if c_crit > 0 {
+                        self.red_style()
+                    } else {
+                        self.dim_style()
+                    },
+                ));
+                strip.push(Span::styled(" · ", self.dim_style()));
+                strip.push(Span::styled(
+                    format!("HIGH {c_high}"),
+                    if c_high > 0 {
+                        self.red_style()
+                    } else {
+                        self.dim_style()
+                    },
+                ));
+                strip.push(Span::styled(" · ", self.dim_style()));
+                strip.push(Span::styled(
+                    format!("MED {c_med}"),
+                    if c_med > 0 {
+                        self.yellow_style()
+                    } else {
+                        self.dim_style()
+                    },
+                ));
+                strip.push(Span::styled(" · ", self.dim_style()));
+                strip.push(Span::styled(
+                    format!("LOW {c_low} · INFO {c_info}"),
+                    self.dim_style(),
+                ));
+                strip.push(Span::styled(
+                    format!(
+                        "  │  {} art · {} tl · {:.2}s",
+                        report.artifacts.len(),
+                        report.timeline.len(),
+                        (report.duration_ms as f64) / 1000.0
+                    ),
+                    self.dim_style(),
+                ));
+                out.push(Line::from(strip));
                 if verdict.level != VerdictLevel::NoThreatsFound {
                     for r in verdict.reasons.iter().take(3) {
                         out.push(Line::from(Span::styled(
@@ -2347,23 +2400,56 @@ impl App {
             }
             Tab::Contents => {
                 out.push(Line::from(Span::styled(
-                    format!(" Artifact Tree ({} total)", report.artifacts.len()),
+                    format!(" ▸ Artifact Tree ({} total)", report.artifacts.len()),
                     accent,
                 )));
-                for a in &report.artifacts {
-                    let pad = "  ".repeat(a.depth);
+                out.push(Line::from(""));
+                for (idx, a) in report.artifacts.iter().enumerate() {
+                    let is_last = idx + 1 == report.artifacts.len();
+                    let pad = "  ".repeat(a.depth.saturating_sub(1));
+                    let branch = if a.depth == 0 {
+                        ""
+                    } else if is_last {
+                        "└─ "
+                    } else {
+                        "├─ "
+                    };
                     let via = a
                         .transformation_chain
                         .last()
                         .map(|s| format!(" [{}]", s.method))
                         .unwrap_or_default();
-                    out.push(Line::from(Span::styled(
-                        format!(
-                            "  {pad}{} {} — {} ({} B){via}",
-                            a.id, a.name, a.identification.primary.label, a.size
+                    let has_high = report
+                        .findings
+                        .iter()
+                        .any(|f| f.artifact_id == a.id && f.severity >= Severity::High);
+                    out.push(Line::from(vec![
+                        Span::styled(format!("  {pad}{branch}"), self.dim_style()),
+                        Span::styled(
+                            format!("{} ", a.id),
+                            if has_high {
+                                self.red_style()
+                            } else {
+                                self.accent_style()
+                            },
                         ),
-                        self.text_style(),
-                    )));
+                        Span::styled(
+                            format!("{} ", a.name),
+                            if has_high {
+                                self.red_style()
+                            } else {
+                                self.text_style()
+                            },
+                        ),
+                        Span::styled(
+                            format!(
+                                "— {} ({}){via}",
+                                a.identification.primary.label,
+                                format_human_size(a.size)
+                            ),
+                            self.dim_style(),
+                        ),
+                    ]));
                 }
             }
             Tab::Decode => {
@@ -2520,21 +2606,26 @@ impl App {
                 } else {
                     out.push(Line::from(Span::styled(
                         format!(
-                            "  [TIMELINE] {} chronological event(s)",
+                            " ▸ TIMELINE ({} chronological event(s))",
                             report.timeline.len()
                         ),
                         self.accent_style(),
                     )));
                     out.push(Line::from(""));
                     for ev in &report.timeline {
-                        let line = format!(
-                            "  {}  {:<11}  {} ({})",
-                            ev.timestamp, ev.source, ev.label, ev.artifact_name
-                        );
-                        out.push(Line::from(Span::styled(
-                            clip_plain(&line, text_w),
-                            self.text_style(),
-                        )));
+                        let badge = format!("[{}]", ev.source);
+                        out.push(Line::from(vec![
+                            Span::styled("  ● ", self.red_style()),
+                            Span::styled(format!("{} ", ev.timestamp), self.dim_style()),
+                            Span::styled(format!("{badge:<13} "), self.accent_style()),
+                            Span::styled(
+                                clip_plain(
+                                    &format!("{} ({})", ev.label, ev.artifact_name),
+                                    text_w.saturating_sub(38),
+                                ),
+                                self.text_style(),
+                            ),
+                        ]));
                     }
                 }
             }

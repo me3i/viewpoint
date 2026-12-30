@@ -176,24 +176,52 @@ fn main() -> ExitCode {
 }
 
 fn print_header(out: &mut String, width: usize, theme: ThemeAnsi) {
-    let header = if display_width(BANNER_PLAIN) <= width {
-        BANNER_PLAIN
-    } else {
-        "[X] VIEWPOINT"
-    };
-    if theme.reset.is_empty() {
+    let ver = env!("CARGO_PKG_VERSION");
+    let use_utf8 = !theme.reset.is_empty();
+    let rule_ch = if use_utf8 { "─" } else { "-" };
+    let rule_w = width.clamp(16, 72);
+    if !use_utf8 {
+        let header = if display_width(BANNER_PLAIN) + ver.len() + 3 <= width {
+            format!("{BANNER_PLAIN}  v{ver}")
+        } else if display_width("[X] VIEWPOINT") + ver.len() + 2 <= width {
+            format!("[X] VIEWPOINT v{ver}")
+        } else {
+            "[X] VIEWPOINT".to_string()
+        };
         let _ = writeln!(out, "{header}");
-    } else if header == BANNER_PLAIN {
+        let _ = writeln!(out, "{}", rule_ch.repeat(rule_w));
+    } else if display_width(BANNER_PLAIN) + ver.len() + 3 <= width {
         let _ = writeln!(
             out,
-            "{}[X]{} {}VIEWPOINT{} {}// THE OMNISCIENT EYE{}",
-            theme.crimson, theme.reset, theme.accent_bold, theme.reset, theme.accent, theme.reset
+            "{}[X]{} {}VIEWPOINT{} {}// THE OMNISCIENT EYE{}  {}v{ver}{}",
+            theme.crimson,
+            theme.reset,
+            theme.accent_bold,
+            theme.reset,
+            theme.accent,
+            theme.reset,
+            theme.dim,
+            theme.reset
+        );
+        let _ = writeln!(
+            out,
+            "{}{}{}",
+            theme.crimson,
+            rule_ch.repeat(rule_w),
+            theme.reset
         );
     } else {
         let _ = writeln!(
             out,
-            "{}[X]{} {}VIEWPOINT{}",
-            theme.crimson, theme.reset, theme.accent_bold, theme.reset
+            "{}[X]{} {}VIEWPOINT{} {}v{ver}{}",
+            theme.crimson, theme.reset, theme.accent_bold, theme.reset, theme.dim, theme.reset
+        );
+        let _ = writeln!(
+            out,
+            "{}{}{}",
+            theme.crimson,
+            rule_ch.repeat(rule_w),
+            theme.reset
         );
     }
 }
@@ -763,11 +791,88 @@ fn format_report(
     for wrapped in wrap_text(&v_headline, text_w) {
         let _ = writeln!(out, "{v_col}{wrapped}{}", theme.reset);
     }
+    let use_utf8 = !theme.reset.is_empty();
+    let sec_mark = if use_utf8 { "▸" } else { ">" };
+    let (mut c_crit, mut c_high, mut c_med, mut c_low, mut c_info) = (0usize, 0, 0, 0, 0);
+    for f in &report.findings {
+        match f.severity {
+            Severity::Critical => c_crit += 1,
+            Severity::High => c_high += 1,
+            Severity::Medium => c_med += 1,
+            Severity::Low => c_low += 1,
+            Severity::Info => c_info += 1,
+        }
+    }
     if verdict.level != VerdictLevel::NoThreatsFound {
         for reason in verdict.reasons.iter().take(4) {
             let safe_reason = escape_terminal_text(reason, 256);
             for wrapped in wrap_text(&format!("- {safe_reason}"), effective_w.saturating_sub(2)) {
                 let _ = writeln!(out, "  {}{wrapped}{}", theme.white, theme.reset);
+            }
+        }
+    }
+    // Compact severity & telemetry bar for instant researcher triage
+    {
+        let sep = if use_utf8 { " · " } else { " | " };
+        let mut parts = Vec::new();
+        if c_crit > 0 {
+            parts.push(format!("{}CRIT {c_crit}{}", theme.red, theme.reset));
+        }
+        if c_high > 0 {
+            parts.push(format!("{}HIGH {c_high}{}", theme.red, theme.reset));
+        }
+        if c_med > 0 {
+            parts.push(format!("{}MED {c_med}{}", theme.yellow, theme.reset));
+        }
+        if c_low > 0 {
+            parts.push(format!("{}LOW {c_low}{}", theme.dim, theme.reset));
+        }
+        if c_info > 0 {
+            parts.push(format!("{}INFO {c_info}{}", theme.dim, theme.reset));
+        }
+        let sev_summary = if parts.is_empty() {
+            format!("{}0 findings{}", theme.green, theme.reset)
+        } else {
+            parts.join(&format!("{}{sep}{}", theme.dim, theme.reset))
+        };
+        let tl_part = if report.timeline.is_empty() {
+            String::new()
+        } else {
+            format!("{sep}{} timeline", report.timeline.len())
+        };
+        let dur_s = (report.duration_ms as f64) / 1000.0;
+        let plain_bar = format!(
+            "{}  {}  {} artifacts{tl_part}{sep}{dur_s:.2}s",
+            if parts.is_empty() {
+                "0 findings".to_string()
+            } else {
+                parts
+                    .iter()
+                    .map(|p| {
+                        p.replace(theme.red, "")
+                            .replace(theme.yellow, "")
+                            .replace(theme.dim, "")
+                            .replace(theme.green, "")
+                            .replace(theme.reset, "")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(sep)
+            },
+            if use_utf8 { "│" } else { "|" },
+            report.artifacts.len()
+        );
+        if display_width(&plain_bar) + 2 <= effective_w {
+            let _ = writeln!(
+                out,
+                "  {sev_summary}{}{}  {} artifacts{tl_part}{sep}{dur_s:.2}s{}",
+                theme.dim,
+                if use_utf8 { "  │" } else { "  |" },
+                report.artifacts.len(),
+                theme.reset
+            );
+        } else {
+            for wrapped in wrap_text(&plain_bar, effective_w.saturating_sub(2)) {
+                let _ = writeln!(out, "  {}{wrapped}{}", theme.dim, theme.reset);
             }
         }
     }
@@ -838,7 +943,11 @@ fn format_report(
     let who_when = viewpoint_core::verdict::build_who_and_when(report);
     if !who_when.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "  {}WHO & WHEN{}", theme.accent_bold, theme.reset);
+        let _ = writeln!(
+            out,
+            "  {}{sec_mark} WHO & WHEN{}",
+            theme.accent_bold, theme.reset
+        );
         for (label, val) in who_when {
             let line = format!("{label:<7} {val}");
             for wrapped in wrap_text(&line, effective_w.saturating_sub(4)) {
@@ -847,33 +956,75 @@ fn format_report(
         }
     }
 
-    // 4. INSIDE (grouped routine children; individual lines for any child with flag/finding)
+    // 4. INSIDE (tree view of child artifacts; flagged children highlighted)
     let inside_lines = summarize_inside(report);
     if !inside_lines.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "  {}INSIDE{}", theme.accent_bold, theme.reset);
-        for (line, is_flagged) in inside_lines {
+        let _ = writeln!(
+            out,
+            "  {}{sec_mark} INSIDE ({}){}",
+            theme.accent_bold,
+            report.artifacts.len().saturating_sub(1),
+            theme.reset
+        );
+        let total = inside_lines.len();
+        for (idx, (line, is_flagged)) in inside_lines.into_iter().enumerate() {
+            let branch = match (use_utf8, idx + 1 == total) {
+                (true, true) => "└─ ",
+                (true, false) => "├─ ",
+                (false, true) => "`- ",
+                (false, false) => "|- ",
+            };
             let col = if is_flagged {
                 theme.yellow
             } else {
                 theme.white
             };
-            for wrapped in wrap_text(&line, effective_w.saturating_sub(4)) {
-                let _ = writeln!(out, "    {col}{wrapped}{}", theme.reset);
+            for (li, wrapped) in wrap_text(&line, effective_w.saturating_sub(7))
+                .into_iter()
+                .enumerate()
+            {
+                if li == 0 {
+                    let _ = writeln!(
+                        out,
+                        "    {}{branch}{}{col}{wrapped}{}",
+                        theme.dim, theme.reset, theme.reset
+                    );
+                } else {
+                    let _ = writeln!(out, "       {col}{wrapped}{}", theme.reset);
+                }
             }
         }
     }
 
-    // 5. FINDINGS (severity, one plain sentence, offset; `Next:` only for medium and above)
+    // 5. TIMELINE (chronological rail with source badges)
     if !report.timeline.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "  {}TIMELINE{}", theme.accent_bold, theme.reset);
+        let _ = writeln!(
+            out,
+            "  {}{sec_mark} TIMELINE ({}){}",
+            theme.accent_bold,
+            report.timeline.len(),
+            theme.reset
+        );
+        let dot = if use_utf8 { "●" } else { "*" };
         for ev in report.timeline.iter().take(30) {
             let safe_label = escape_terminal_text(&ev.label, 120);
+            let src_badge = format!("[{}]", ev.source);
             let _ = writeln!(
                 out,
-                "    {}{}{}  {:<11}  {} ({})",
-                theme.dim, ev.timestamp, theme.reset, ev.source, safe_label, ev.artifact_name
+                "    {}{dot}{} {}{}{} {}{:<13}{} {safe_label} {}({}){}",
+                theme.crimson,
+                theme.reset,
+                theme.dim,
+                ev.timestamp,
+                theme.reset,
+                theme.accent,
+                src_badge,
+                theme.reset,
+                theme.dim,
+                ev.artifact_name,
+                theme.reset
             );
         }
         if report.timeline.len() > 30 {
@@ -887,9 +1038,16 @@ fn format_report(
         }
     }
 
+    // 6. FINDINGS (severity badges, evidence, offset; drop repetitive generic Next: line)
     if !report.findings.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "  {}FINDINGS{}", theme.accent_bold, theme.reset);
+        let _ = writeln!(
+            out,
+            "  {}{sec_mark} FINDINGS ({}){}",
+            theme.accent_bold,
+            report.findings.len(),
+            theme.reset
+        );
         let limit = 25;
         for f in report.findings.iter().take(limit) {
             let sym = severity_symbol(f.severity);
