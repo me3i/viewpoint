@@ -47,6 +47,12 @@ viewpoint
 ### Uninstall
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/me3i/viewpoint/main/uninstall.sh | bash
+```
+
+Or from a local clone:
+
+```bash
 ./uninstall.sh
 ```
 
