@@ -263,10 +263,12 @@ fn crack_tab_wordlist_flow_runs_end_to_end_and_decrypts() {
         "expected decrypted artifact in investigation:\n{inv_txt}"
     );
 
-    // Tab cycling in Wordlist mode wraps cleanly across CRACK and Overview.
+    // Cycle through all 5 CRACK modes back to Wordlist, then confirm Tab wraps cleanly.
     app.handle_key_event(KeyEvent::from(KeyCode::Char('9')));
     assert_eq!(app.tab, Tab::Crack);
-    app.handle_key_event(KeyEvent::from(KeyCode::Char('m'))); // back to Wordlist
+    for _ in 0..4 {
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('m')));
+    }
     app.handle_key_event(KeyEvent::from(KeyCode::Tab));
     assert_eq!(app.tab, Tab::Overview);
     app.handle_key_event(KeyEvent::from(KeyCode::BackTab));
