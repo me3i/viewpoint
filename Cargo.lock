@@ -3479,7 +3479,7 @@ dependencies = [
 
 [[package]]
 name = "viewpoint-analyzers"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "base64 0.21.7",
  "bzip2-rs",
@@ -3513,7 +3513,7 @@ dependencies = [
 
 [[package]]
 name = "viewpoint-cli"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3529,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "viewpoint-core"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "blake2",
  "blake3",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "viewpoint-report"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "serde_json",
  "thiserror 2.0.24",
@@ -3557,7 +3557,7 @@ dependencies = [
 
 [[package]]
 name = "viewpoint-store"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -3567,7 +3567,7 @@ dependencies = [
 
 [[package]]
 name = "viewpoint-tui"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "crossterm",
  "ratatui",
