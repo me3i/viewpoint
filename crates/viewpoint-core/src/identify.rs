@@ -298,19 +298,26 @@ fn detect_magic(data: &[u8], out: &mut Vec<FormatDetection>) {
             99,
             "%PDF- header",
         );
-    } else if data[..data.len().min(1024)]
+    } else if let Some(pdf_off) = data[..data.len().min(1024)]
         .windows(5)
-        .any(|w| w == b"%PDF-")
+        .position(|w| w == b"%PDF-")
     {
-        push(
-            out,
-            "pdf",
-            "PDF document",
-            "application/pdf",
-            FormatCategory::Document,
-            95,
-            "%PDF- header within first 1024 bytes (ISO 32000-2)",
-        );
+        let preamble = &data[..pdf_off];
+        let has_non_ws_text = preamble.iter().any(|&b| b.is_ascii_alphabetic());
+        let looks_like_markdown_or_prose = preamble.starts_with(b"# ")
+            || preamble.windows(3).any(|w| w == b"```")
+            || (has_non_ws_text && is_mostly_printable_utf8(preamble) && preamble.len() >= 16);
+        if !looks_like_markdown_or_prose {
+            push(
+                out,
+                "pdf",
+                "PDF document",
+                "application/pdf",
+                FormatCategory::Document,
+                95,
+                "%PDF- header within first 1024 bytes (ISO 32000-2)",
+            );
+        }
     }
     if data.starts_with(b"{\\rtf") {
         push(

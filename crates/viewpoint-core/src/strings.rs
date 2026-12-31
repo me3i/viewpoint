@@ -69,6 +69,7 @@ const EXCLUDED_FLAG_PREFIXES: &[&str] = &[
     "const",
     "return",
     "nruter",
+    "xam",
     "import",
     "from",
     "export",
@@ -307,6 +308,14 @@ fn is_plausible_unknown_prefix(prefix: &str) -> bool {
     if has_digit && prefix.len() <= 4 {
         return false;
     }
+    // Reject pure lowercase consonant-only random prefixes (e.g. `chjmrx`, `nqxzwy`, `kcm`, `lfp`).
+    if prefix.bytes().all(|b| b.is_ascii_lowercase())
+        && !prefix
+            .bytes()
+            .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'))
+    {
+        return false;
+    }
     true
 }
 
@@ -353,13 +362,17 @@ fn is_valid_flag_body(inner: &str, is_known_prefix: bool) -> bool {
     if !inner.chars().any(|c| c.is_ascii_alphanumeric()) {
         return false;
     }
-    // Reject characters & patterns strongly indicative of JSON, code, CSS, or markup.
+    // Reject characters & patterns strongly indicative of JSON, code, CSS, markup, or binary noise.
     if inner.chars().any(|c| {
         matches!(
             c,
-            '{' | '}' | '\n' | '\r' | '\t' | '"' | ';' | '\'' | '<' | '>'
+            '{' | '}' | '\n' | '\r' | '\t' | '"' | ';' | '\'' | '<' | '>' | '`' | '|'
         )
     }) {
+        return false;
+    }
+    // Reject reversed `else{...}` fragments (e.g. `rav{esle}`, `UWD73iiuY{esle}`).
+    if inner.eq_ignore_ascii_case("esle") {
         return false;
     }
     for bad in ["=>", "->", "==", "!=", "&&", "||", "//", "/*", ", "] {
@@ -402,6 +415,25 @@ fn is_valid_flag_body(inner: &str, is_known_prefix: bool) -> bool {
             )
         }) {
             return false;
+        }
+        // Reject long pure-lowercase consonant runs typical of Caesar-shifted/random binary text
+        // (e.g. `mis{zvqkhioroiglmkflwzkaj}`).
+        if inner.len() >= 10 && inner.bytes().all(|b| b.is_ascii_lowercase()) {
+            let mut max_cons = 0usize;
+            let mut cur_cons = 0usize;
+            for &b in inner.as_bytes() {
+                if matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y') {
+                    cur_cons = 0;
+                } else {
+                    cur_cons += 1;
+                    if cur_cons > max_cons {
+                        max_cons = cur_cons;
+                    }
+                }
+            }
+            if max_cons >= 7 {
+                return false;
+            }
         }
     }
     true

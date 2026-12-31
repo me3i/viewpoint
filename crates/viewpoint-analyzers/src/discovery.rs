@@ -78,7 +78,21 @@ impl Analyzer for DiscoveryAnalyzer {
 
     fn applies_to(&self, ctx: &AnalyzerContext<'_>) -> bool {
         // Avoid carving recursively inside tiny buffers, already-carved raw slices, or deep layers.
-        ctx.data.len() >= 16 && ctx.depth < ctx.limits.max_depth && !ctx.name.contains(".carved_")
+        if ctx.data.len() < 16 || ctx.depth >= ctx.limits.max_depth || ctx.name.contains(".carved_")
+        {
+            return false;
+        }
+        // Small HTTP-extracted JPEGs/GIFs are already inspected for trailing data & embedded
+        // metadata by jpeg.rs / image_ext.rs; skipping redundant full-file signature scans keeps
+        // captures with 500+ web assets fast without losing coverage.
+        if ctx.depth >= 1
+            && ctx.name.starts_with("http_")
+            && matches!(ctx.identification.primary.id.as_str(), "jpeg" | "gif")
+            && ctx.data.len() < 128 * 1024
+        {
+            return false;
+        }
+        true
     }
 
     fn analyze(&self, ctx: &AnalyzerContext<'_>) -> AnalyzerOutput {
