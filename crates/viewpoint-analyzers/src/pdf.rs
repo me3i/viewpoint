@@ -71,12 +71,20 @@ impl Analyzer for PdfAnalyzer {
                 offset: None,
             });
         }
+        let is_encrypted = find_pdf_name(data, b"/Encrypt").is_some();
         out.metadata.push(MetadataEntry {
             group: "pdf".to_string(),
             key: "encrypted".to_string(),
-            value: (find_pdf_name(data, b"/Encrypt").is_some()).to_string(),
+            value: is_encrypted.to_string(),
             offset: None,
         });
+        if is_encrypted {
+            out.unresolved.push(UnresolvedDraft {
+                reason: "PDF is encrypted (/Encrypt dictionary); encrypted streams and metadata were not inspected without the password".to_string(),
+                offset: None,
+                limit_hit: false,
+            });
+        }
 
         // 1. Locate all `stream..endstream` binary ranges and inflate `/FlateDecode` streams.
         let mut stream_ranges: Vec<(usize, usize)> = Vec::new();
@@ -767,17 +775,29 @@ fn decode_pdf_text_bytes(raw: &[u8]) -> String {
 
 fn format_pdf_date(raw: &str) -> Option<String> {
     let s = raw.strip_prefix("D:").unwrap_or(raw);
-    if s.len() < 8 || !s[..8].bytes().all(|b| b.is_ascii_digit()) {
+    let bytes = s.as_bytes();
+    let date_bytes = bytes.get(..8)?;
+    if !date_bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let y = &s[0..4];
-    let mo = &s[4..6];
-    let d = &s[6..8];
-    if s.len() >= 14 && s[8..14].bytes().all(|b| b.is_ascii_digit()) {
-        let h = &s[8..10];
-        let mi = &s[10..12];
-        let sec = &s[12..14];
-        let tz = s[14..].replace('\'', ":").trim_end_matches(':').to_string();
+    let y = std::str::from_utf8(&date_bytes[0..4]).ok()?;
+    let mo = std::str::from_utf8(&date_bytes[4..6]).ok()?;
+    let d = std::str::from_utf8(&date_bytes[6..8]).ok()?;
+    if let Some(time_bytes) = bytes.get(8..14)
+        && time_bytes.iter().all(u8::is_ascii_digit)
+    {
+        let h = std::str::from_utf8(&time_bytes[0..2]).ok()?;
+        let mi = std::str::from_utf8(&time_bytes[2..4]).ok()?;
+        let sec = std::str::from_utf8(&time_bytes[4..6]).ok()?;
+        let tz = bytes
+            .get(14..)
+            .map(|rest| {
+                String::from_utf8_lossy(rest)
+                    .replace('\'', ":")
+                    .trim_end_matches(':')
+                    .to_string()
+            })
+            .unwrap_or_default();
         if tz.is_empty() {
             Some(format!("{y}-{mo}-{d} {h}:{mi}:{sec}"))
         } else {
@@ -959,6 +979,37 @@ mod tests {
                 .iter()
                 .any(|f| f.evidence == "/AA" && f.severity == Severity::High),
             "expected /AA with benign /O and dangerous /E to report High severity"
+        );
+    }
+
+    #[test]
+    fn encrypted_pdf_with_non_utf8_creation_date_does_not_panic() {
+        // 7 ASCII bytes followed by invalid UTF-8 produces U+FFFD at byte range 7..10,
+        // which previously panicked on `&s[..8]` inside format_pdf_date().
+        let lossy = String::from_utf8_lossy(b"D:2024010\xff\xfeXYZ");
+        assert_eq!(format_pdf_date(&lossy), None);
+
+        let lossy_time = String::from_utf8_lossy(b"D:2024010212\xff\xfe99");
+        assert_eq!(format_pdf_date(&lossy_time).as_deref(), Some("2024-01-02"));
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n1 0 obj\n<< /Encrypt 2 0 R /CreationDate (D:2024010");
+        pdf.extend_from_slice(&[0xFF, 0xFE, 0x80, 0x81]);
+        pdf.extend_from_slice(
+            b") >>\nendobj\n2 0 obj\n<< /Filter /Standard /V 4 /R 4 >>\nendobj\n%%EOF",
+        );
+        let out = run_pdf(&pdf);
+        assert!(
+            out.findings.iter().any(|f| f.evidence == "/Encrypt"),
+            "expected /Encrypt finding, got: {:?}",
+            out.findings
+        );
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|u| u.reason.to_ascii_lowercase().contains("encrypt")),
+            "expected encrypted PDF to report unresolved/encrypted, got: {:?}",
+            out.unresolved
         );
     }
 }
